@@ -12,6 +12,8 @@ pandalabs-env run --repo panda-auth-server --storage docker --workspace-root "$w
   bash tests/run-pandesk-app-issuer-handoff.sh
 ```
 
+For a Sales CRM window test, append `--sales-crm` to the same launcher. This supplies `oasis.pandesk.sales.actions` for t9876 and `oasis.pandesk.sales.read` for t9877, with one business scope per issuer. The manifest records the scope on each issuer entry. Use the matched Oasis host and TLS inputs for each organization. Convert each public CA to DER for native dossiers and hash the exact file bytes. Use `--sales-crm-check` to verify both real scopes through the password challenge, TOTP, PKCE and introspection and exit without keeping the issuer listeners open.
+
 The launcher prints the location of `handoff.json` before the issuer tests start. Read it after the file appears. Each entry gives the exact issuer, its actual loopback port, the public CA file and its SHA-256 fingerprint. Use the issuer URL for TLS and discovery, and direct the connection to that issuer's loopback listener. For example, with values read from one entry:
 
 ```bash

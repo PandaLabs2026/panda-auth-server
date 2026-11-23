@@ -2,6 +2,7 @@ using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using PandaAuth.Shared;
 using Xunit;
 
@@ -36,6 +37,9 @@ public sealed class PandeskAppIssuerHandoffTests
         Assert.False(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES")));
         Assert.False(PostgresTestBoundary.SharedMode);
 
+        const string salesActions = "oasis.pandesk.sales.actions";
+        const string salesRead = "oasis.pandesk.sales.read";
+        var sales = Environment.GetEnvironmentVariable("PANDA_AUTH_PANDESK_APP_HANDOFF_MODE") == "sales-crm";
         const string firstTenant = "t9876";
         const string secondTenant = "t9877";
         using var firstAuthorityKey = RSA.Create(2048);
@@ -48,25 +52,29 @@ public sealed class PandeskAppIssuerHandoffTests
             NativeLoginRouteTests.FixtureHost(firstTenant));
         using var secondServer = NativeLoginDesktopTlsTests.CreateServerCertificate(secondAuthority, secondServerKey,
             NativeLoginRouteTests.FixtureHost(secondTenant));
-        await using var first = await NativeLoginBusinessTokenTests.CreateIssuerAsync(firstTenant, firstServer);
-        await using var second = await NativeLoginBusinessTokenTests.CreateIssuerAsync(secondTenant, secondServer);
+        await using var first = await NativeLoginBusinessTokenTests.CreateIssuerAsync(firstTenant, firstServer, sales, salesActions);
+        await using var second = await NativeLoginBusinessTokenTests.CreateIssuerAsync(secondTenant, secondServer, sales, salesRead);
 
         var ownedFiles = new HashSet<string>(StringComparer.Ordinal);
         try
         {
-            var firstMetadata = await PublishIssuerAsync(firstTenant, firstAuthority, first);
-            var secondMetadata = await PublishIssuerAsync(secondTenant, secondAuthority, second);
+            var firstMetadata = await PublishIssuerAsync(firstTenant, firstAuthority, first, sales ? salesActions : null);
+            var secondMetadata = await PublishIssuerAsync(secondTenant, secondAuthority, second, sales ? salesRead : null);
             var deadline = DateTimeOffset.UtcNow.AddMinutes(15);
             WritePrivate("handoff.json", JsonSerializer.Serialize(new
             {
                 purpose = "synthetic-auth-fixture",
                 expiresAtUtc = deadline,
                 clientId = NativeLoginRouteTests.ClientId,
-                scope = PandeskCustomerRead.Scope,
+                scope = sales ? salesActions : PandeskCustomerRead.Scope,
                 audience = PandeskCustomerRead.Audience,
                 introspectionAudience = PandeskCustomerRead.IntrospectionAudience,
                 issuers = new[] { firstMetadata, secondMetadata },
-            }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+            }, new JsonSerializerOptions
+            {
+                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            }));
 
             var stop = Path.Combine(directory.FullName, "stop");
             while (DateTimeOffset.UtcNow < deadline && !File.Exists(stop))
@@ -82,9 +90,10 @@ public sealed class PandeskAppIssuerHandoffTests
             foreach (var path in ownedFiles) File.Delete(path);
         }
 
-        async Task<IssuerMetadata> PublishIssuerAsync(string tenant, X509Certificate2 authority, SecurityProtocolFixture fixture)
+        async Task<IssuerMetadata> PublishIssuerAsync(string tenant, X509Certificate2 authority,
+            SecurityProtocolFixture fixture, string? resourceScope)
         {
-            var secret = await NativeLoginBusinessTokenTests.RegisterAsync(fixture, tenant);
+            var secret = await NativeLoginBusinessTokenTests.RegisterAsync(fixture, tenant, onlyResourceScope: resourceScope);
             var host = NativeLoginRouteTests.FixtureHost(tenant);
             var ca = tenant + ".pem";
             var totp = tenant + ".totp";
@@ -95,7 +104,7 @@ public sealed class PandeskAppIssuerHandoffTests
             WritePrivate(login, JsonSerializer.Serialize(new { subject = fixture.UserId, username = "security-admin", password = fixture.AdminPassword }));
             WritePrivate(introspection, JsonSerializer.Serialize(new { clientId = PandeskCustomerRead.IntrospectionClientId, clientSecret = secret }));
             return new(tenant, $"https://{host}/", NativeLoginDesktopTlsTests.GetPort(fixture), ca,
-                authority.GetCertHashString(HashAlgorithmName.SHA256), login, totp, introspection);
+                authority.GetCertHashString(HashAlgorithmName.SHA256), login, totp, introspection, resourceScope);
         }
 
         [SupportedOSPlatform("linux")]
@@ -120,5 +129,5 @@ public sealed class PandeskAppIssuerHandoffTests
     }
 
     private sealed record IssuerMetadata(string Tenant, string Issuer, int LoopbackPort, string CaFile, string CaSha256,
-        string LoginFile, string TotpFile, string IntrospectionFile);
+        string LoginFile, string TotpFile, string IntrospectionFile, string? Scope);
 }

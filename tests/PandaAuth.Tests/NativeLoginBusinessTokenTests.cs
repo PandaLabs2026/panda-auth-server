@@ -115,6 +115,22 @@ public sealed class NativeLoginBusinessTokenTests
     }
 
     [PostgresTheory]
+    [InlineData("t9876", "oasis.pandesk.sales.actions")]
+    [InlineData("t9877", "oasis.pandesk.sales.read")]
+    public async Task Sales_handoff_issues_only_the_selected_resource_scope(string tenant, string resourceScope)
+    {
+        using var caKey = RSA.Create(2048);
+        using var serverKey = RSA.Create(2048);
+        using var ca = NativeLoginDesktopTlsTests.CreateAuthority(caKey);
+        using var certificate = NativeLoginDesktopTlsTests.CreateServerCertificate(ca, serverKey, NativeLoginRouteTests.FixtureHost(tenant));
+        await using var issuer = await CreateIssuerAsync(tenant, certificate, true, resourceScope);
+        var secret = await RegisterAsync(issuer, tenant, onlyResourceScope: resourceScope);
+        using var client = CreateClient(tenant, certificate, issuer);
+        var token = await IssueAsync(client, issuer);
+        AssertBusinessToken(await IntrospectAsync(client, secret, token), client.BaseAddress!, issuer.UserId, resourceScope);
+    }
+
+    [PostgresTheory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task Resource_code_exchange_fails_after_registration_changes(bool removeClientPermission)
@@ -152,12 +168,13 @@ public sealed class NativeLoginBusinessTokenTests
         Assert.False(response.TryGetProperty("access_token", out _));
     }
 
-    internal static Task<SecurityProtocolFixture> CreateIssuerAsync(string tenant, X509Certificate2 server, bool resourceAccess = false)
+    internal static Task<SecurityProtocolFixture> CreateIssuerAsync(string tenant, X509Certificate2 server,
+        bool resourceAccess = false, string resourceScope = ResourceScope)
     {
         var settings = NativeLoginRouteTests.Settings(tenant);
         if (resourceAccess)
         {
-            settings["Auth:NativeLogin:ResourceAccess:Scope"] = ResourceScope;
+            settings["Auth:NativeLogin:ResourceAccess:Scope"] = resourceScope;
             settings["Auth:NativeLogin:ResourceAccess:Audiences:0"] = Audience;
             settings["Auth:NativeLogin:ResourceAccess:Audiences:1"] = Introspector;
         }
@@ -200,23 +217,27 @@ public sealed class NativeLoginBusinessTokenTests
         return new HttpClient(handler) { BaseAddress = issuer };
     }
 
-    internal static async Task<string> RegisterAsync(SecurityProtocolFixture fixture, string tenant, string? revocationProbeClient = null, bool permitResourceScope = false)
+    internal static async Task<string> RegisterAsync(SecurityProtocolFixture fixture, string tenant, string? revocationProbeClient = null,
+        bool permitResourceScope = false, string? onlyResourceScope = null)
     {
         await fixture.EnableTotpAsync(administrator: false);
         await NativeLoginRouteTests.RegisterAsync(fixture, ClientId, tenant);
         using var scope = fixture.Host.Services.CreateScope();
         var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
-        await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = ReadScope, Resources = { Audience, Introspector } });
         var apps = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
         var client = (await apps.FindByClientIdAsync(ClientId))!;
         var descriptor = new OpenIddictApplicationDescriptor();
         await apps.PopulateAsync(descriptor, client);
-        descriptor.Permissions.UnionWith([Permissions.Prefixes.Scope + ReadScope, Permissions.Endpoints.Revocation]);
-        if (permitResourceScope)
+        descriptor.Permissions.Add(Permissions.Endpoints.Revocation);
+        await RegisterScopeAsync(onlyResourceScope ?? ReadScope);
+        if (permitResourceScope && onlyResourceScope is null)
+            await RegisterScopeAsync(ResourceScope);
+
+        async Task RegisterScopeAsync(string scopeName)
         {
             await scopes.CreateAsync(new OpenIddictScopeDescriptor
-                { Name = ResourceScope, Resources = { Audience, Introspector } });
-            descriptor.Permissions.Add(Permissions.Prefixes.Scope + ResourceScope);
+                { Name = scopeName, Resources = { Audience, Introspector } });
+            descriptor.Permissions.Add(Permissions.Prefixes.Scope + scopeName);
         }
         await apps.UpdateAsync(client, descriptor);
         if (revocationProbeClient is not null)

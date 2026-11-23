@@ -2,6 +2,19 @@
 set -euo pipefail
 umask 077
 
+filter='FullyQualifiedName~PandeskAppIssuerHandoffTests'
+export PANDA_AUTH_PANDESK_APP_HANDOFF_MODE=
+case "$#" in
+    0) ;;
+    1)
+        case "$1" in
+            --sales-crm) PANDA_AUTH_PANDESK_APP_HANDOFF_MODE=sales-crm ;;
+            --sales-crm-check) filter='FullyQualifiedName~Sales_handoff_issues_only_the_selected_resource_scope' ;;
+            *) printf 'Usage: %s [--sales-crm|--sales-crm-check]\n' "$0" >&2; exit 2 ;;
+        esac ;;
+    *) printf 'Usage: %s [--sales-crm|--sales-crm-check]\n' "$0" >&2; exit 2 ;;
+esac
+
 [[ $(uname -s) == Linux && $(id -u) != 0 ]]
 task_root=$(realpath -e -- "${PANDALABS_TEMP_ROOT:?Use the registered pandalabs-env Docker mode}")
 [[ -O "$task_root" && $(stat -c %a -- "$task_root") == 700 ]]
@@ -58,7 +71,9 @@ docker exec "$container" pg_isready -q -h 127.0.0.1
 export PANDA_AUTH_TEST_POSTGRES="Host=127.0.0.1;Port=43823;Database=postgres;Username=postgres;Password=$POSTGRES_PASSWORD"
 unset POSTGRES_PASSWORD
 
-printf 'Handoff will be ready at %s/handoff.json\n' "$handoff"
+if [[ "$filter" == 'FullyQualifiedName~PandeskAppIssuerHandoffTests' ]]; then
+    printf 'Handoff will be ready at %s/handoff.json\n' "$handoff"
+fi
 dotnet test tests/PandaAuth.Tests/PandaAuth.Tests.csproj --no-restore \
-    -p:NuGetPackageRoot="${NUGET_PACKAGES%/}/" --filter 'FullyQualifiedName~PandeskAppIssuerHandoffTests' \
+    -p:NuGetPackageRoot="${NUGET_PACKAGES%/}/" --filter "$filter" \
     --results-directory "$task_root" --logger "trx;LogFileName=$name.trx"
