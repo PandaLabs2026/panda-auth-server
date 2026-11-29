@@ -44,6 +44,14 @@ static async Task RunServerAsync(string[] args)
         return;
     }
 
+    if (OasisAdminRegistrationCommand.IsRequested(args))
+    {
+        var commandBuilder = WebApplication.CreateBuilder([]);
+        Environment.ExitCode = await OasisAdminRegistrationCommand.RunAsync(args,
+            commandBuilder.Configuration, commandBuilder.Environment, Console.Out);
+        return;
+    }
+
     if (CloudControlRegistrationCommand.IsRequested(args))
     {
         var commandBuilder = WebApplication.CreateBuilder([]);
