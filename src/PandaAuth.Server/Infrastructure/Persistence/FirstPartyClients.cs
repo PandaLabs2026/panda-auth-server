@@ -31,6 +31,9 @@ public static class FirstPartyClients
     public const string FleetApi = "fleet-api";
     public const string MgmtApi = "mgmt-api";
     public const string PandamadeApi = "pandamade-api";
+    public const string OasisAdminManager = "oasis-admin-t0000-manager";
+    public const string OasisAdminIntrospector = "oasis-admin-t0000-introspector";
+    public const string OasisAdminOperatorIntrospector = "oasis-admin-console-operator-introspector";
 
     // ---- Pandy 客户端族（meta ADR-092 并存窗口：asst-* 的双注册目标；DbSeeder 播种，默认关闭）----
     public const string PandyWeb = "pandy-web";
@@ -53,6 +56,7 @@ public static class FirstPartyClients
         PandamadeAdmin, PandaMadeScopes.ProductWebClient, PandaMadeScopes.ProductApi,
         AsstMobile,
         AsstServer, FleetApi, MgmtApi, PandamadeApi,
+        OasisAdminManager, OasisAdminIntrospector, OasisAdminOperatorIntrospector,
         PandyWeb, PandyAdmin, PandyMobile, PandyServer,
         CloudOperationWeb,
         DemoPublic, DemoWeb, DemoService,
