@@ -53,6 +53,7 @@ internal static class TestUserStoreHost
         services.AddScoped<ClaimsPolicyService>();
         services.AddScoped<ExternalIdentityService>();
         services.AddScoped<SecurityEventWriter>();
+        services.AddScoped<TenantTotpPolicyService>();
         services.AddSingleton<ITokenRevoker, NoopTokenRevoker>();
         services.AddScoped<SessionSecurityService>();
         services.AddSingleton<DummyPasswordHash>();
@@ -88,7 +89,8 @@ internal static class TestUserStoreHost
             provider.GetRequiredService<IOptions<AuthOptions>>(),
             mfa,
             loginMfaChallenges,
-            securityEvents)
+            securityEvents,
+            provider.GetRequiredService<TenantTotpPolicyService>())
         {
             // Url.IsLocalUrl（登录 MFA 分支）需要完整 ActionContext，仅有 HttpContext 会在 UrlHelper 构造时 NRE。
             ControllerContext = new ControllerContext(new ActionContext(

@@ -21,7 +21,8 @@ public sealed class AccountController(
     IOptions<AuthOptions> authOptions,
     MfaService? mfa = null,
     LoginMfaChallengeService? loginMfaChallenges = null,
-    SecurityEventWriter? securityEvents = null) : Controller
+    SecurityEventWriter? securityEvents = null,
+    TenantTotpPolicyService? tenantTotp = null) : Controller
 {
     /// <summary>dummy 校验用的占位用户；Argon2 校验只依赖哈希与口令，不读取该实例的状态。</summary>
     private static readonly PandaUser DummyUser = new();
@@ -130,22 +131,39 @@ public sealed class AccountController(
             return ViewWithError("用户名或密码错误。");
         }
 
-        // 登录路径 MFA 挑战（2026-09-30 拍板；AUTH-DELIVERY-002 起 Passkey 退役，挑战因子=TOTP/恢复码）：
-        // 实例开关开启，或登录者是管理员（管理员即使实例未开启也强制「密码＋已验证 TOTP」挑战），
-        // 且已有可验证因子时，签入前先要求第二因子。此时只签发自包含的 pending 挑战 cookie，不签发任何已认证身份。
-        var isAdminLogin = (await userManager.GetRolesAsync(signedInUser!))
+        await using var decision = tenantTotp is null ? null
+            : await tenantTotp.BeginLoginDecisionAsync(cancellationToken);
+        var verifiedUser = signedInUser ?? throw new InvalidOperationException("Verified account is missing.");
+        var isAdminLogin = (await userManager.GetRolesAsync(verifiedUser))
             .Contains(PandaUser.AdminRole, StringComparer.OrdinalIgnoreCase);
-        if ((authOptions.Value.LoginMfa.Enabled || isAdminLogin) &&
-            mfa is not null && loginMfaChallenges is not null &&
-            await mfa.HasVerifiableFactorAsync(signedInUser!.Id, cancellationToken))
+        var (mode, revision) = tenantTotp is null || isAdminLogin ? (TenantTotpMode.Legacy, 0L)
+            : await tenantTotp.StateForAsync(verifiedUser.Id, cancellationToken);
+        var needsChallenge = isAdminLogin || mode == TenantTotpMode.Required
+            || (mode == TenantTotpMode.Legacy && authOptions.Value.LoginMfa.Enabled);
+        if (mode == TenantTotpMode.Required && (mfa is null || loginMfaChallenges is null))
+            return StatusCode(StatusCodes.Status503ServiceUnavailable);
+
+        var hasFactor = needsChallenge && mfa is not null
+            && await mfa.HasVerifiableFactorAsync(verifiedUser.Id, cancellationToken);
+        if (mode == TenantTotpMode.Required && !hasFactor)
         {
-            loginMfaChallenges.Issue(HttpContext, signedInUser.Id, signedInUser.SecurityStamp ?? "");
-            await RecordSecurityEventAsync("login.mfa_challenge_required", signedInUser.Id, cancellationToken);
+            loginMfaChallenges!.IssueEnrollment(HttpContext, verifiedUser.Id, verifiedUser.SecurityStamp!,
+                SafeReturnUrl(model.ReturnUrl), revision);
+            if (decision is not null) await decision.CommitAsync(cancellationToken);
+            return LocalRedirect("/account/mfa/enroll");
+        }
+
+        if (hasFactor && loginMfaChallenges is not null)
+        {
+            loginMfaChallenges.Issue(HttpContext, verifiedUser.Id, verifiedUser.SecurityStamp ?? "");
+            await RecordSecurityEventAsync("login.mfa_challenge_required", verifiedUser.Id, cancellationToken);
+            if (decision is not null) await decision.CommitAsync(cancellationToken);
             return Redirect($"/account/mfa/challenge?returnUrl={Uri.EscapeDataString(SafeReturnUrl(model.ReturnUrl))}");
         }
 
-        await signInManager.SignInAsync(HttpContext, signedInUser!, isPersistent: false);
-        return LocalRedirect(string.IsNullOrWhiteSpace(model.ReturnUrl) ? "/me/" : model.ReturnUrl);
+        await signInManager.SignInAsync(HttpContext, verifiedUser, isPersistent: false);
+        if (decision is not null) await decision.CommitAsync(cancellationToken);
+        return LocalRedirect(SafeReturnUrl(model.ReturnUrl));
 
         // returnUrl 无效/缺失时，MFA 挑战完成后的落点须与直登成功一致（/me/）：
         // 挑战页与断言端各自兜底，旧值 / 是公网形态下的死胡同（根路径被网关指回登录页）。

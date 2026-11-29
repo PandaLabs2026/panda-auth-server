@@ -106,7 +106,7 @@ public sealed class LoginMfaChallengeController(
     private async Task<PandaUser?> ResolveChallengeUserAsync(CancellationToken cancellationToken)
     {
         var challenge = challenges.Read(HttpContext);
-        if (challenge is null)
+        if (challenge is null || challenge.EnrollmentReturnUrl is not null)
         {
             challenges.Clear(HttpContext);
             return null;

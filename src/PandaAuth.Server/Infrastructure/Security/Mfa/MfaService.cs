@@ -13,7 +13,8 @@ public sealed class MfaPolicyException(string message) : InvalidOperationExcepti
 public sealed record MfaStatus(
     bool HasActiveFactor,
     bool RequiresReconfiguration,
-    int RecoveryCodeCount);
+    int RecoveryCodeCount,
+    bool TotpAvailable = true);
 
 public sealed record MfaFactorInfo(
     Guid Id,
@@ -88,6 +89,8 @@ public sealed class MfaService(
     public async Task<IReadOnlyList<string>> GenerateRecoveryCodesAsync(
         string userId, ClaimsPrincipal principal, CancellationToken cancellationToken)
     {
+        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
+        await AccountSecurityTransaction.LockUserAsync(db, userId, cancellationToken);
         await RequireEnrollmentPolicyAsync(userId, principal, cancellationToken);
         var old = await db.MfaRecoveryCodes.Where(x => x.UserId == userId && x.ConsumedAt == null).ToListAsync(cancellationToken);
         db.MfaRecoveryCodes.RemoveRange(old);
@@ -106,11 +109,17 @@ public sealed class MfaService(
             codes.Add(code);
         }
         await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return codes;
     }
 
     public async Task<bool> ConsumeRecoveryCodeAsync(string userId, string code, CancellationToken cancellationToken)
     {
+        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
+        await AccountSecurityTransaction.LockUserAsync(db, userId, cancellationToken);
+        if (await TenantTotpPolicyService.IsDisabledForAsync(db, userId, cancellationToken))
+            return false;
+
         var candidates = await db.MfaRecoveryCodes
             .Where(x => x.UserId == userId && x.ConsumedAt == null)
             .ToListAsync(cancellationToken);
@@ -127,10 +136,12 @@ public sealed class MfaService(
                     WHERE "Id" = {candidate.Id} AND "ConsumedAt" IS NULL
                     """, cancellationToken);
                 db.ChangeTracker.Clear();
+                await transaction.CommitAsync(cancellationToken);
                 return updated == 1;
             }
             candidate.ConsumedAt = consumedAt;
             await db.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
             return true;
         }
         return false;
@@ -162,6 +173,9 @@ public sealed class MfaService(
     public async Task<MfaStatus> GetStatusAsync(string userId, CancellationToken cancellationToken)
     {
         var user = await users.FindByIdAsync(userId) ?? throw new MfaPolicyException("User not found.");
+        if (await TenantTotpPolicyService.IsDisabledForAsync(db, userId, cancellationToken))
+            return new MfaStatus(false, false, 0, TotpAvailable: false);
+
         var totp = await db.TotpFactors.AnyAsync(x => x.UserId == userId && x.RevokedAt == null && x.ConfirmedAt != null, cancellationToken);
         var recovery = await db.MfaRecoveryCodes.CountAsync(x => x.UserId == userId && x.ConsumedAt == null, cancellationToken);
         // 唯一可验证因子=已确认 TOTP（AUTH-DELIVERY-002；表已随删表批移除）。
@@ -171,6 +185,9 @@ public sealed class MfaService(
     /// <summary>自助管理的因子清单（撤销所需的 factorId 来源）。</summary>
     public async Task<IReadOnlyList<MfaFactorInfo>> ListFactorsAsync(string userId, CancellationToken cancellationToken)
     {
+        if (await TenantTotpPolicyService.IsDisabledForAsync(db, userId, cancellationToken))
+            return [];
+
         var totp = await db.TotpFactors
             .Where(x => x.UserId == userId && x.RevokedAt == null && x.ConfirmedAt != null)
             .OrderBy(x => x.CreatedAt)
@@ -183,6 +200,8 @@ public sealed class MfaService(
     {
         var user = await users.FindByIdAsync(userId) ?? throw new MfaPolicyException("User not found.");
         if (!user.EmailConfirmed) throw new MfaPolicyException("Email confirmation is required.");
+        if (await TenantTotpPolicyService.IsDisabledForAsync(db, userId, cancellationToken))
+            throw new MfaPolicyException("Tenant policy has disabled two-step verification.");
         await RequireRecentAuthenticationAsync(userId, principal, cancellationToken);
     }
 

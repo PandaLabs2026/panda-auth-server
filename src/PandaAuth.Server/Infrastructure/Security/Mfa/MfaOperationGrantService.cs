@@ -12,6 +12,7 @@ namespace PandaAuth.Server.Infrastructure.Security.Mfa;
 public static class MfaOperations
 {
     // ---- 管理域（Admin API）----
+    public const string AdminUpdateTenantTotp = "admin.tenant.update-totp";
     public const string AdminUpdateRoles = "admin.users.update-roles";
     public const string AdminSetStatus = "admin.users.set-status";
     public const string AdminResetTwoFactor = "admin.users.reset-2fa";
@@ -31,7 +32,7 @@ public static class MfaOperations
 
     private static readonly HashSet<string> All =
     [
-        AdminUpdateRoles, AdminSetStatus, AdminResetTwoFactor, AdminDeactivate,
+        AdminUpdateTenantTotp, AdminUpdateRoles, AdminSetStatus, AdminResetTwoFactor, AdminDeactivate,
         AdminUpdateRedirectUris, AdminUpdatePermissions, AdminRotateSecret,
         AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
@@ -40,7 +41,7 @@ public static class MfaOperations
     /// <summary>特敏感操作：权限提升与自身 MFA/恢复方式变更，签发时须再核验操作者当前密码。</summary>
     private static readonly HashSet<string> PasswordRequiredOperations =
     [
-        AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
+        AdminUpdateTenantTotp, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
     ];
 

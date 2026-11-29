@@ -3,7 +3,7 @@ using Microsoft.AspNetCore.DataProtection;
 
 namespace PandaAuth.Server.Infrastructure.Security.Mfa;
 
-public sealed record LoginMfaChallenge(string UserId, string SecurityStamp, DateTimeOffset IssuedAt);
+public sealed record LoginMfaChallenge(string UserId, string SecurityStamp, DateTimeOffset IssuedAt, string? EnrollmentReturnUrl = null, long EnrollmentRevision = 0);
 
 /// <summary>
 /// 登录路径 MFA 挑战的 pending 状态：密码验证通过但尚未完成第二因子时签发的自包含受保护 cookie。
@@ -24,14 +24,19 @@ public sealed class LoginMfaChallengeService(IDataProtectionProvider protection,
         protection.CreateProtector("PandaAuth.LoginMfaChallenge.v1");
 
     public void Issue(HttpContext context, string userId, string securityStamp)
+        => Issue(context, new LoginMfaChallenge(userId, securityStamp, clock.GetUtcNow()));
+
+    internal void IssueEnrollment(HttpContext context, string userId, string securityStamp, string returnUrl, long revision)
+        => Issue(context, new LoginMfaChallenge(userId, securityStamp, clock.GetUtcNow(), returnUrl, revision));
+
+    private void Issue(HttpContext context, LoginMfaChallenge challenge)
     {
-        var payload = _protector.Protect(JsonSerializer.Serialize(
-            new LoginMfaChallenge(userId, securityStamp, clock.GetUtcNow()), PayloadOptions));
+        var payload = _protector.Protect(JsonSerializer.Serialize(challenge, PayloadOptions));
         context.Response.Cookies.Append(CookieName, payload, new CookieOptions
         {
             HttpOnly = true,
             SameSite = SameSiteMode.Lax,
-            Secure = context.Request.IsHttps,
+            Secure = challenge.EnrollmentReturnUrl is not null || context.Request.IsHttps,
             MaxAge = Lifetime,
             Expires = clock.GetUtcNow().Add(Lifetime),
             Path = "/account",

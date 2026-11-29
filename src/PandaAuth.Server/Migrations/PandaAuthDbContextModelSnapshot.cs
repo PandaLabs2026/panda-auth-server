@@ -1122,6 +1122,40 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("signing_keys", (string)null);
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.TenantTotpPolicy", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("Mode")
+                        .HasColumnType("integer");
+
+                    b.Property<long>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("Tenant")
+                        .HasMaxLength(5)
+                        .HasColumnType("character varying(5)");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("panda_tenant_totp_policy", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_tenant_totp_singleton", " \"Id\" = 1 ");
+
+                            t.HasCheckConstraint("CK_tenant_totp_state", "(\"Mode\" = 0 AND \"Tenant\" IS NULL AND \"Revision\" = 0)\nOR (\"Mode\" IN (1, 2) AND \"Tenant\" IS NOT NULL AND length(\"Tenant\") = 5\n    AND \"Tenant\" ~ '^t[0-9]{4}$' AND \"Revision\" > 0)");
+                        });
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1,
+                            Mode = 0,
+                            Revision = 0L
+                        });
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.UserProfile", b =>
                 {
                     b.Property<string>("UserId")

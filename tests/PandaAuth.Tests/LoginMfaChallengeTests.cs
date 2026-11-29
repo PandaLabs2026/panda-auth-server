@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using PandaAuth.Server.Configuration;
@@ -13,6 +14,7 @@ using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
+using PandaAuth.Shared;
 using Xunit;
 
 namespace PandaAuth.Tests;
@@ -276,6 +278,114 @@ public class LoginMfaChallengeTests
         var redirect = Assert.IsType<RedirectResult>(action);
         Assert.Equal("/account/login", redirect.Url);
         Assert.Null(Cookie(context, "PandaAuth.Login.v2"));
+    }
+
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ActiveTenantPolicyOverridesLegacyLoginSwitch(bool required)
+    {
+        using var provider = Host(new AuthOptions
+        {
+            Issuer = "https://t0042-auth.pandacloud.cc/",
+            TenantTotpDedicatedTenant = "t0042",
+            LoginMfa = new LoginMfaOptions { Enabled = !required },
+        });
+        var db = provider.GetRequiredService<PandaAuthDbContext>();
+        var state = new TenantTotpPolicy();
+        var tenant = TenantId.Parse("t0042");
+        Assert.True(state.TryActivate(tenant));
+        Assert.True(state.TrySetRequired(tenant, 1, required));
+        db.TenantTotpPolicies.Add(state);
+
+        var (users, user, _) = await SeedUserWithTotpFactorAsync(provider);
+        if (required)
+        {
+            db.TotpFactors.RemoveRange(db.TotpFactors);
+            await db.SaveChangesAsync();
+        }
+
+        var controller = AccountController(provider, withMfa: true);
+        var action = await controller.Login(
+            new LoginViewModel { UserName = user.UserName!, Password = "Strong!Pass123" }, default);
+
+        if (required)
+        {
+            Assert.Equal("/account/mfa/enroll", Assert.IsType<LocalRedirectResult>(action).Url);
+            Assert.Null(Cookie(controller.HttpContext, LoginSessionService.Scheme));
+        }
+        else
+        {
+            Assert.Equal("/me/", Assert.IsType<LocalRedirectResult>(action).Url);
+            Assert.NotNull(Cookie(controller.HttpContext, LoginSessionService.Scheme));
+        }
+    }
+
+    [Fact]
+    public async Task RequiredFirstEnrollmentUsesOnlyItsOwnTicketAndSignsInAfterProof()
+    {
+        using var provider = Host(new AuthOptions
+        {
+            Issuer = "https://t0042-auth.pandacloud.cc/",
+            TenantTotpDedicatedTenant = "t0042",
+        });
+        var db = provider.GetRequiredService<PandaAuthDbContext>();
+        var state = new TenantTotpPolicy();
+        var tenant = TenantId.Parse("t0042");
+        Assert.True(state.TryActivate(tenant));
+        Assert.True(state.TrySetRequired(tenant, 1, required: true));
+        db.TenantTotpPolicies.Add(state);
+
+        var users = provider.GetRequiredService<UserService>();
+        var user = new PandaUser { UserName = "force-enrollment", EmailConfirmed = true };
+        Assert.True((await users.CreateAsync(user, "Strong!Pass123")).Succeeded);
+        var login = AccountController(provider, withMfa: true);
+        login.HttpContext.Request.Scheme = "https";
+        var result = await login.Login(new LoginViewModel
+        {
+            UserName = user.UserName!,
+            Password = "Strong!Pass123",
+            ReturnUrl = "/connect/authorize?state=fixture",
+        }, default);
+        Assert.Equal("/account/mfa/enroll", Assert.IsType<LocalRedirectResult>(result).Url);
+        var ticket = Cookie(login.HttpContext, LoginMfaChallengeService.CookieName);
+        Assert.NotNull(ticket);
+        Assert.Null(Cookie(login.HttpContext, LoginSessionService.Scheme));
+
+        var policy = provider.GetRequiredService<TenantTotpPolicyService>();
+        var factorService = TotpFactors(provider);
+        var proof = provider.GetRequiredService<LoginMfaChallengeService>();
+        var sessions = provider.GetRequiredService<LoginSessionService>();
+        TenantTotpEnrollmentController Enrollment()
+        {
+            var context = new DefaultHttpContext { RequestServices = provider };
+            context.Request.Scheme = "https";
+            context.Request.Headers.Cookie = $"{LoginMfaChallengeService.CookieName}={ticket}";
+            return new TenantTotpEnrollmentController(db, users, policy, factorService, MfaService(provider), proof,
+                sessions, new AccountVerificationService(db, users, null!, TimeProvider.System),
+                provider.GetRequiredService<LoginRateLimiter>(), provider.GetRequiredService<SecurityEventWriter>())
+            {
+                ControllerContext = new ControllerContext(new ActionContext(context, new(),
+                    new Microsoft.AspNetCore.Mvc.Controllers.ControllerActionDescriptor())),
+            };
+        }
+
+        var wrongPurpose = ChallengeController(provider, (DefaultHttpContext)Enrollment().HttpContext);
+        Assert.Equal("/account/login", Assert.IsType<RedirectResult>(await wrongPurpose.Index(null, default)).Url);
+        var page = Assert.IsType<ViewResult>(await Enrollment().Begin(default));
+        var enrollment = Assert.IsType<TenantTotpEnrollmentViewModel>(page.Model).Enrollment;
+        Assert.NotNull(enrollment);
+
+        var factor = await db.TotpFactors.SingleAsync();
+        var secret = new TotpSecretProtector(TotpKey, "v1").Unprotect(user.Id, factor.Id,
+            new ProtectedTotpSecret(factor.KeyVersion, factor.Nonce, factor.Ciphertext, factor.Tag));
+        var confirm = Enrollment();
+        var completed = await confirm.Confirm(enrollment.FactorId, TotpCode(secret), default);
+        Assert.Equal("/connect/authorize?state=fixture", Assert.IsType<LocalRedirectResult>(completed).Url);
+        Assert.NotNull(Cookie(confirm.HttpContext, LoginSessionService.Scheme));
+        Assert.NotNull((await db.TotpFactors.SingleAsync()).ConfirmedAt);
+        Assert.Equal("/account/login", Assert.IsType<LocalRedirectResult>(await Enrollment().Begin(default)).Url);
     }
 
     // ---- 基建 ----

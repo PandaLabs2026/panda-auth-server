@@ -38,6 +38,8 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     public DbSet<SigningKeyRecord> SigningKeys => Set<SigningKeyRecord>();
 
 
+    internal DbSet<TenantTotpPolicy> TenantTotpPolicies => Set<TenantTotpPolicy>();
+
     public DbSet<MfaTotpFactor> TotpFactors => Set<MfaTotpFactor>();
 
     public DbSet<MfaRecoveryEvent> MfaRecoveryEvents => Set<MfaRecoveryEvent>();
@@ -49,6 +51,24 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     protected override void OnModelCreating(ModelBuilder builder)
     {
         base.OnModelCreating(builder);
+
+        builder.Entity<TenantTotpPolicy>(entity =>
+        {
+            entity.ToTable("panda_tenant_totp_policy", table =>
+            {
+                table.HasCheckConstraint("CK_tenant_totp_singleton", """ "Id" = 1 """);
+                table.HasCheckConstraint("CK_tenant_totp_state", """
+                    ("Mode" = 0 AND "Tenant" IS NULL AND "Revision" = 0)
+                    OR ("Mode" IN (1, 2) AND "Tenant" IS NOT NULL AND length("Tenant") = 5
+                        AND "Tenant" ~ '^t[0-9]{4}$' AND "Revision" > 0)
+                    """);
+            });
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Id).ValueGeneratedNever();
+            entity.Property(x => x.Tenant).HasMaxLength(5);
+            entity.Property(x => x.Revision).IsConcurrencyToken();
+            entity.HasData(new TenantTotpPolicy());
+        });
 
         builder.Entity<PandaUser>(entity =>
         {

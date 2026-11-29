@@ -1,0 +1,39 @@
+@model PandaAuth.Server.Features.Account.TenantTotpEnrollmentViewModel
+@{
+    ViewData["Title"] = "绑定两步验证";
+}
+<p>租户要求使用认证器完成两步验证。</p>
+@if (Model.Message is not null)
+{
+    <p role="status">@Model.Message</p>
+}
+@if (!Model.EmailConfirmed)
+{
+    <p>请先确认账户邮箱。</p>
+    <form asp-action="SendEmail" method="post">
+        <button type="submit">发送邮箱验证</button>
+    </form>
+    <form asp-action="ConfirmEmail" method="post">
+        <label for="email-code">邮箱验证令牌</label>
+        <input id="email-code" name="code" autocomplete="one-time-code" required />
+        <button type="submit">确认邮箱</button>
+    </form>
+}
+else if (Model.Enrollment is { } enrollment)
+{
+    <p>将以下密钥录入认证器，然后输入验证码。</p>
+    <p><code>@enrollment.Secret</code></p>
+    <form asp-action="Confirm" method="post">
+        <input name="factorId" type="hidden" value="@enrollment.FactorId" />
+        <label for="enrollment-code">认证器验证码</label>
+        <input id="enrollment-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required />
+        <button type="submit">验证并登录</button>
+    </form>
+}
+else
+{
+    <form asp-action="Begin" method="post">
+        <button type="submit">开始绑定</button>
+    </form>
+}
+<p><a href="/account/login">返回登录</a></p>

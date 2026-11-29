@@ -71,6 +71,13 @@ static async Task RunServerAsync(string[] args)
         return;
     }
 
+    if (args.Contains(TenantTotpActivationCommand.Name, StringComparer.Ordinal))
+    {
+        var activationBuilder = WebApplication.CreateBuilder([]);
+        Environment.ExitCode = await TenantTotpActivationCommand.RunAsync(args, activationBuilder.Configuration, Console.Out);
+        return;
+    }
+
     if (OperationalCommand.IsRequested(args))
     {
         var commandBuilder = WebApplication.CreateBuilder([]);
@@ -374,6 +381,7 @@ static async Task RunServerAsync(string[] args)
         authOptions.Mfa.GetEncryptionKey(builder.Environment.IsProduction()), authOptions.Mfa.TotpKeyVersion));
     builder.Services.AddScoped<TotpFactorService>();
     builder.Services.AddScoped<MfaService>();
+    builder.Services.AddScoped<TenantTotpPolicyService>();
     // 登录路径 MFA 挑战的 pending cookie（自包含受保护载荷，Auth:LoginMfa 默认关闭）。
     builder.Services.AddScoped<LoginMfaChallengeService>();
     builder.Services.AddSingleton<LoginRateLimiter>();
