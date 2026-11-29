@@ -422,6 +422,8 @@ public sealed class AdminUsersController(
                 detail: "移除后你的下一次令牌刷新将被拒绝，且无法再进入管理台。请由另一位管理员操作。");
         }
 
+        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
+        await AccountSecurityTransaction.LockUserAsync(db, user.Id, cancellationToken);
         var currentRoles = await userManager.GetRolesAsync(user);
         var toAdd = targetRoles.Except(currentRoles, StringComparer.OrdinalIgnoreCase).ToArray();
         var toRemove = currentRoles.Except(targetRoles, StringComparer.OrdinalIgnoreCase).ToArray();
@@ -430,7 +432,6 @@ public sealed class AdminUsersController(
             return Ok(await DetailOf(user));
         }
 
-        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
         string? failure = null;
         foreach (var role in toAdd)
         {

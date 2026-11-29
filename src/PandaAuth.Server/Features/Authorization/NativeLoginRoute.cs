@@ -228,6 +228,8 @@ internal static class NativeLoginRoute
             { Status: NativeLoginStatus.InvalidCredentials, Challenge: { } retry } =>
                 Json(http, 401, new { error = "invalid_credentials", challenge = retry.ToString("N") }),
             { Status: NativeLoginStatus.InvalidCredentials } => Json(http, 401, new { error = "invalid_credentials" }),
+            { Status: NativeLoginStatus.BrowserLoginRequired } =>
+                Json(http, 409, new { error = "browser_login_required" }),
             { Status: NativeLoginStatus.InvalidChallenge } => Json(http, 409, new { error = "invalid_challenge" }),
             { Status: NativeLoginStatus.Cancelled } => Json(http, 200, new { status = "cancelled" }),
             { Status: NativeLoginStatus.RateLimited } => Json(http, 429, new { error = "rate_limited" }),

@@ -15,6 +15,7 @@ internal sealed class AccountSecurityTransaction(PandaAuthDbContext db, IDbConte
 
     internal static async Task LockUserAsync(PandaAuthDbContext db, string userId, CancellationToken cancellationToken)
     {
+        await TenantTotpPolicyService.LockForAccountOperationAsync(db, cancellationToken);
         // Serialize TOTP enrollment/proofs and administrative reset before reading factors.
         // The user row also exists before the first factor, unlike a factor-only lock.
         if (db.Database.IsRelational())

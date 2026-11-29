@@ -159,6 +159,8 @@ public class UserService(
 
     public async Task<AccountResult> AddToRolesAsync(PandaUser user, IEnumerable<string> roles)
     {
+        await using var transaction = await AccountSecurityTransaction.BeginAsync(db);
+        await AccountSecurityTransaction.LockUserAsync(db, user.Id, default);
         var names = roles.Select(Normalize).Distinct().ToArray();
         var found = await db.Roles.Where(x => names.Contains(x.NormalizedName)).ToListAsync();
         if (found.Count != names.Length) return AccountResult.Fail("RoleNotFound", "Role does not exist.");
@@ -167,16 +169,31 @@ public class UserService(
             .Select(x => new PandaUserRole { UserId = user.Id, RoleId = x.Id }));
         user.SecurityStamp = Guid.NewGuid().ToString();
         var update = await UpdateAsync(user);
+        if (update.Succeeded) await transaction.CommitAsync();
         return update;
     }
 
     public async Task<AccountResult> RemoveFromRoleAsync(PandaUser user, string role)
     {
+        await using var transaction = await AccountSecurityTransaction.BeginAsync(db);
+        await AccountSecurityTransaction.LockUserAsync(db, user.Id, default);
         var normalized = Normalize(role);
         var ids = db.Roles.Where(x => x.NormalizedName == normalized).Select(x => x.Id);
-        db.UserRoles.RemoveRange(await db.UserRoles.Where(x => x.UserId == user.Id && ids.Contains(x.RoleId)).ToListAsync());
+        var memberships = await db.UserRoles.Where(x => x.UserId == user.Id && ids.Contains(x.RoleId)).ToListAsync();
+        db.UserRoles.RemoveRange(memberships);
+
+        if (memberships.Count > 0 && normalized == Normalize(PandaUser.AdminRole)
+            && await TenantTotpPolicyService.IsDisabledAsync(db, default))
+        {
+            var factors = await db.TotpFactors.Where(factor => factor.UserId == user.Id && factor.RevokedAt == null).ToListAsync();
+            foreach (var factor in factors) factor.RevokedAt = clock.GetUtcNow();
+            db.MfaRecoveryCodes.RemoveRange(await db.MfaRecoveryCodes.Where(code => code.UserId == user.Id).ToListAsync());
+            user.TwoFactorEnabled = false;
+        }
+
         user.SecurityStamp = Guid.NewGuid().ToString();
         var update = await UpdateAsync(user);
+        if (update.Succeeded) await transaction.CommitAsync();
         return update;
     }
 

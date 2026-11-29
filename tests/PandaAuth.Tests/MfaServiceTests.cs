@@ -2,6 +2,7 @@ using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using PandaAuth.Server.Domain;
+using PandaAuth.Shared;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
@@ -11,6 +12,33 @@ namespace PandaAuth.Tests;
 
 public sealed class MfaServiceTests
 {
+    [Fact]
+    public async Task DisabledTenantPolicyRejectsOrdinaryEnrollmentAndRecoveryButKeepsAdminEnrollment()
+    {
+        using var provider = TestUserStoreHost.Create();
+        var users = provider.GetRequiredService<UserService>();
+        var db = provider.GetRequiredService<PandaAuthDbContext>();
+        var ordinary = new PandaUser { UserName = "mfa-off", EmailConfirmed = true };
+        var admin = new PandaUser { UserName = "mfa-admin", EmailConfirmed = true };
+        var role = new PandaRole { Name = "admin", NormalizedName = "ADMIN" };
+        Assert.True((await users.CreateAsync(ordinary, "Strong!Pass123")).Succeeded);
+        Assert.True((await users.CreateAsync(admin, "Strong!Pass123")).Succeeded);
+        db.Roles.Add(role);
+        db.UserRoles.Add(new PandaUserRole { UserId = admin.Id, RoleId = role.Id });
+        var policy = new TenantTotpPolicy();
+        Assert.True(policy.TryActivate(TenantId.Parse("t0042")));
+        db.TenantTotpPolicies.Add(policy);
+        await db.SaveChangesAsync();
+
+        var mfa = CreateService(provider);
+        var ordinaryProof = Principal(ordinary.Id, recentMethod: MfaClaimTypes.Totp);
+        await Assert.ThrowsAsync<MfaPolicyException>(() => mfa.BeginEnrollmentAsync(ordinary.Id, ordinaryProof, default));
+        await Assert.ThrowsAsync<MfaPolicyException>(() => mfa.GenerateRecoveryCodesAsync(ordinary.Id, ordinaryProof, default));
+        Assert.Empty(await mfa.ListFactorsAsync(ordinary.Id, default));
+        var adminProof = Principal(admin.Id, recentMethod: MfaClaimTypes.Totp);
+        Assert.NotEqual(Guid.Empty, (await mfa.BeginEnrollmentAsync(admin.Id, adminProof, default)).FactorId);
+    }
+
     [Fact]
     public async Task BeginEnrollment_RequiresConfirmedEmailAndRecentAuthentication()
     {

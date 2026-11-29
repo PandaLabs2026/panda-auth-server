@@ -39,6 +39,7 @@ internal sealed record NativeLoginBinding(
 internal enum NativeLoginStatus
 {
     TotpRequired,
+    BrowserLoginRequired,
     InvalidCredentials,
     InvalidChallenge,
     RateLimited,
@@ -59,7 +60,8 @@ internal sealed class NativeLoginChallengeService(
     LoginAuditWriter loginAudit,
     TimeProvider clock,
     NativeLoginRoute.Settings settings,
-    IConfiguration configuration)
+    IConfiguration configuration,
+    TenantTotpPolicyService? tenantTotp = null)
 {
     private const string Purpose = "native-login-totp";
     private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
@@ -86,6 +88,7 @@ internal sealed class NativeLoginChallengeService(
             FailureReason = failure,
         }, ct);
         if (verified is null) return new(NativeLoginStatus.InvalidCredentials);
+        if (failure == "browser_login_required") return new(NativeLoginStatus.BrowserLoginRequired);
 
         var pending = new PendingUser(verified.Id, AccountSecurityVersion.From(verified));
         var value = JsonSerializer.SerializeToUtf8Bytes(pending);
@@ -146,8 +149,17 @@ internal sealed class NativeLoginChallengeService(
         var passwordResult = await sessions.CheckPasswordSignInAsync(account, password, lockoutOnFailure: true);
         if (!passwordResult.Succeeded && !passwordResult.RequiresMfaReconfiguration)
             return (null, passwordResult.IsLockedOut ? "locked_out" : passwordResult.IsNotAllowed ? "not_allowed" : "wrong_password");
-        if (passwordResult.User is not { EmailConfirmed: true, SecurityStamp.Length: > 0 } verified
-            || !(await mfa.ListFactorsAsync(verified.Id, ct)).Any(factor => factor.Type == "totp"))
+        if (passwordResult.User is not { SecurityStamp.Length: > 0 } verified)
+            return (null, "not_allowed");
+
+        var mode = tenantTotp is null ? TenantTotpMode.Legacy : (await tenantTotp.StateForAsync(verified.Id, ct)).Mode;
+        if (mode == TenantTotpMode.Disabled)
+            return (verified, "browser_login_required");
+
+        var hasTotp = await mfa.HasVerifiableFactorAsync(verified.Id, ct);
+        if (mode == TenantTotpMode.Required && (!verified.EmailConfirmed || !hasTotp))
+            return (verified, "browser_login_required");
+        if (!verified.EmailConfirmed || !hasTotp)
             return (null, "not_allowed");
         return (verified, null);
     }

@@ -15,6 +15,8 @@ public sealed class TotpFactorService(PandaAuthDbContext db, TotpSecretProtector
     {
         await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
         await AccountSecurityTransaction.LockUserAsync(db, userId, cancellationToken);
+        if (await TenantTotpPolicyService.IsDisabledForAsync(db, userId, cancellationToken))
+            throw new MfaPolicyException("Tenant policy has disabled two-step verification.");
         var pending = await db.TotpFactors
             .Where(item => item.UserId == userId && item.RevokedAt == null && item.ConfirmedAt == null)
             .ToListAsync(cancellationToken);
@@ -50,6 +52,8 @@ public sealed class TotpFactorService(PandaAuthDbContext db, TotpSecretProtector
     {
         await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
         await AccountSecurityTransaction.LockUserAsync(db, userId, cancellationToken);
+        if (await TenantTotpPolicyService.IsDisabledForAsync(db, userId, cancellationToken))
+            return false;
         // 只允许确认“待确认”因子：已确认因子只能走 VerifyAsync/assert，不能借确认端点重新获得 MFA 事实。
         var factor = await db.TotpFactors.SingleOrDefaultAsync(
             item => item.Id == factorId && item.UserId == userId && item.RevokedAt == null && item.ConfirmedAt == null,
@@ -76,6 +80,8 @@ public sealed class TotpFactorService(PandaAuthDbContext db, TotpSecretProtector
     {
         await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
         await AccountSecurityTransaction.LockUserAsync(db, userId, cancellationToken);
+        if (await TenantTotpPolicyService.IsDisabledForAsync(db, userId, cancellationToken))
+            return false;
         var factor = await db.TotpFactors.SingleOrDefaultAsync(item => item.UserId == userId && item.RevokedAt == null && item.ConfirmedAt != null, cancellationToken);
         if (factor is null) return false;
         var secret = protector.Unprotect(userId, factor.Id, new ProtectedTotpSecret(factor.KeyVersion, factor.Nonce, factor.Ciphertext, factor.Tag));
