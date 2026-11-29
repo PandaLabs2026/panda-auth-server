@@ -119,7 +119,7 @@ public sealed class CloudControlProtocolTests
         internal string Subject {get;}
         private Fixture(AuthQualityPostgresFixture database,string connection,string subject)
         {this.database=database;Subject=subject;factory=new(connection);}
-        internal static async Task<Fixture> CreateAsync(bool consoleBrowser=false)
+        internal static async Task<Fixture> CreateAsync(bool consoleBrowser=false, Func<string,Task>? registration=null)
         {
             var database=await AuthQualityPostgresFixture.CreateAsync();
             try
@@ -129,6 +129,7 @@ public sealed class CloudControlProtocolTests
                 var db=scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();var connection=db.Database.GetConnectionString()!;
                 await CloudControlRegistration.ApplyOnlyAsync(scope.ServiceProvider,new AuthOptions
                     {Issuer=PandaMadeScopes.CloudIssuer,CloudControl=new(){Enabled=true}});
+                if(registration is not null)await registration(connection);
                 var users=new ServiceCollection().AddLogging();users.AddSingleton(Options.Create(new AuthOptions()));
                 users.AddDbContext<PandaAuthDbContext>(options=>options.UseNpgsql(connection).UseOpenIddict());users.AddUserStore();
                 await using var userProvider=users.BuildServiceProvider();
