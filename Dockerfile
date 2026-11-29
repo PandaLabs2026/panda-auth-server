@@ -35,6 +35,7 @@ RUN dotnet publish panda-auth-server/src/PandaAuth.Server -c Release -o /app --n
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.15@sha256:bfd912c83295ce66d4b706ebb8541b9f14259b0e76fbb88b2751f58ce2399d2e AS runtime
 LABEL cc.pandalabs.auth.operational-protocol="1" \
       cc.pandalabs.auth.schema-floor="online-signing-v1" \
+      cc.pandalabs.auth.tenant-totp-policy="1" \
       cc.pandalabs.auth.activation-migrator="admin-resource-only-v1" \
       cc.pandalabs.auth.activation-preservation="all-protected-rows-v1"
 RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources \
