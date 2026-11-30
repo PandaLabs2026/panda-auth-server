@@ -59,6 +59,11 @@ public sealed class PandyWebRegistrationTests
         Assert.NotNull(added);
         Assert.Equal(new[] { AppOrigin + "callback/login/pandaauth" }, (await applications.GetRedirectUrisAsync(added)).ToArray());
         Assert.Equal(new[] { AppOrigin + "callback/logout/pandaauth" }, (await applications.GetPostLogoutRedirectUrisAsync(added)).ToArray());
+        var permissions = await applications.GetPermissionsAsync(added);
+        Assert.Contains(OpenIddictConstants.Permissions.Prefixes.Audience + FirstPartyClients.AsstServer, permissions);
+        Assert.Contains(OpenIddictConstants.Permissions.Prefixes.Audience + FirstPartyClients.PandyServer, permissions);
+        Assert.DoesNotContain(OpenIddictConstants.Permissions.Endpoints.Introspection, permissions);
+        Assert.DoesNotContain(OpenIddictConstants.Permissions.Scopes.Roles, permissions);
         Assert.True(await applications.ValidateClientSecretAsync(old, new string('a', 40)));
         Assert.Null(await applications.FindByClientIdAsync(FirstPartyClients.PandyAdmin));
 
