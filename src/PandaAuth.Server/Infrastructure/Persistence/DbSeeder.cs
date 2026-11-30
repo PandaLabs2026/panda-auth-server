@@ -815,7 +815,7 @@ public static class DbSeeder
     /// 资源方从 asst-server 切到 pandy-server 的前后，经 /connect/introspect 都落在令牌 aud 里。
     /// asst 系客户端的权限集不变。
     /// </summary>
-    private static string[] PandyClientPermissions() =>
+    internal static string[] PandyClientPermissions() =>
         AssistantClientPermissions(FirstPartyClients.AsstServer, FirstPartyClients.PandyServer);
 
     /// <summary>
