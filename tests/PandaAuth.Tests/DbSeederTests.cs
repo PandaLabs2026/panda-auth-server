@@ -1088,8 +1088,18 @@ public class DbSeederTests
 
         // 播种 ⊆ 保留名单（防漂移方向：新播种项必须登记）。
         Assert.All(seeded, clientId => Assert.Contains(clientId, FirstPartyClients.All));
-        // 保留名单中除宿主命令注册的 website-admin 外全部实际播种（防名单空挂/播种静默跳过）。
-        Assert.All(FirstPartyClients.All.Where(id => id != FirstPartyClients.CloudOperationWeb),
+        // 宿主命令登记的客户端同样受管理 API 保护，由各自的登记命令创建。
+        string[] hostRegistered =
+        [
+            FirstPartyClients.CloudOperationWeb,
+            FirstPartyClients.OasisAdminManager,
+            FirstPartyClients.OasisAdminIntrospector,
+            FirstPartyClients.OasisAdminOperatorIntrospector,
+        ];
+        Assert.All(hostRegistered, clientId => Assert.Contains(clientId, FirstPartyClients.All));
+
+        // 其余保留客户端必须实际播种，防止名单空挂或播种静默跳过。
+        Assert.All(FirstPartyClients.All.Except(hostRegistered, StringComparer.Ordinal),
             clientId => Assert.Contains(clientId, seeded));
     }
 
