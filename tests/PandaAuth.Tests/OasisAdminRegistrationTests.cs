@@ -68,6 +68,34 @@ public sealed class OasisAdminRegistrationTests
     }
 
     [PostgresFact]
+    public async Task Operator_role_is_opt_in_idempotent_and_never_assigns_membership()
+    {
+        const string command = "--register-oasis-admin-operator-role-only";
+        Assert.True(OasisAdminRegistrationCommand.IsRequested([command]));
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var config = Settings(db.Database.GetConnectionString()!, enabled: false);
+        using var output = new StringWriter();
+        Task<int> Run() => OasisAdminRegistrationCommand.RunAsync([command], config, Environment(), output);
+        Assert.Equal(2, await Run());
+        config[Prefix + "OperatorRoleRegistrationEnabled"] = "true";
+        config[Prefix + "ManagementClientSecret"] = null;
+        Assert.Equal(0, await Run());
+        Assert.Contains("\"changed\":true", output.ToString());
+        output.GetStringBuilder().Clear();
+        Assert.Equal(0, await Run());
+        Assert.Contains("\"changed\":false", output.ToString());
+        var role = await db.Roles.SingleAsync();
+        Assert.Equal("oasis-admin-operator", role.Name);
+        Assert.Empty(await db.UserRoles.ToListAsync());
+        role.Name = "OASIS-ADMIN-OPERATOR";
+        await db.SaveChangesAsync();
+        Assert.Equal(2, await Run());
+        Assert.Equal(role.Name, (await db.Roles.AsNoTracking().SingleAsync()).Name);
+    }
+
+    [PostgresFact]
     public async Task Console_pkce_repair_changes_only_requirements_and_is_idempotent()
     {
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
