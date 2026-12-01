@@ -4,6 +4,8 @@ using Npgsql;
 using OpenIddict.Abstractions;
 using OpenIddict.EntityFrameworkCore.Models;
 using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 
@@ -15,6 +17,10 @@ internal static class OasisAdminRegistrationCommand
     private const string Argument = Prefix + "-only";
     private const string RepairPrefix = "--repair-cloud-console-web-pkce";
     private const string RepairArgument = RepairPrefix + "-only";
+    private const string RolePrefix = "--register-oasis-admin-operator-role";
+    private const string RoleArgument = RolePrefix + "-only";
+    private const string RoleName = "oasis-admin-operator";
+    private const string RoleId = "74f584e1-d9a3-4098-bbf0-482a8651fd38";
     private const string Section = "Auth:OasisAdminRegistration";
     private const string ReadScope = "oasis.admin.grants.read";
     private const string WriteScope = "oasis.admin.grants.write";
@@ -22,16 +28,23 @@ internal static class OasisAdminRegistrationCommand
 
     internal static bool IsRequested(string[] args) =>
         args.Any(value => value.StartsWith(Prefix, StringComparison.Ordinal)
-            || value.StartsWith(RepairPrefix, StringComparison.Ordinal));
+            || value.StartsWith(RepairPrefix, StringComparison.Ordinal)
+            || value.StartsWith(RolePrefix, StringComparison.Ordinal));
 
     internal static async Task<int> RunAsync(string[] args, IConfiguration configuration,
         IHostEnvironment environment, TextWriter output)
     {
-        if (args is not [Argument or RepairArgument])
+        if (args is not [Argument or RepairArgument or RoleArgument])
             return Refuse(output, "command", "command_invalid");
 
         var repair = args is [RepairArgument];
-        var enabledKey = Section + (repair ? ":ConsolePkceRepairEnabled" : ":Enabled");
+        var roleOnly = args is [RoleArgument];
+        var enabledKey = Section + (args[0] switch
+        {
+            RepairArgument => ":ConsolePkceRepairEnabled",
+            RoleArgument => ":OperatorRoleRegistrationEnabled",
+            _ => ":Enabled",
+        });
         try
         {
             if (!string.Equals(configuration[enabledKey], "true", StringComparison.OrdinalIgnoreCase)
@@ -39,7 +52,7 @@ internal static class OasisAdminRegistrationCommand
                 return Refuse(output, repair ? enabledKey : Section,
                     repair ? "console_pkce_repair_closed" : "oasis_admin_registration_closed");
 
-            Client[] clients = repair ? [] :
+            Client[] clients = repair || roleOnly ? [] :
             [
                 new Client(FirstPartyClients.OasisAdminManager, configuration[Section + ":ManagementClientSecret"],
                     [Permissions.Endpoints.Token, Permissions.GrantTypes.ClientCredentials,
@@ -80,7 +93,13 @@ internal static class OasisAdminRegistrationCommand
             if ((await db.Database.GetPendingMigrationsAsync()).Any())
                 return Refuse(output, "ConnectionStrings:Migration", "oasis_admin_registration_schema_not_ready");
 
-            if (repair)
+            if (roleOnly)
+            {
+                var changed = await EnsureOperatorRoleAsync(db);
+                OperationalCommand.Write(output, new { Schema = 1, Valid = true,
+                    Operation = "oasis-admin-operator-role-only-v1", Changed = changed });
+            }
+            else if (repair)
             {
                 var changed = await RepairConsolePkceAsync(scope.ServiceProvider, db);
                 OperationalCommand.Write(output, new { Schema = 1, Valid = true,
@@ -97,6 +116,25 @@ internal static class OasisAdminRegistrationCommand
         {
             return Refuse(output, Section, repair ? "console_pkce_repair_failed" : "oasis_admin_registration_failed");
         }
+    }
+
+    private static async Task<bool> EnsureOperatorRoleAsync(PandaAuthDbContext db)
+    {
+        // The fixed ID distinguishes a retry from an unrelated role with the same name.
+        var normalized = UserService.Normalize(RoleName);
+        var role = await db.Roles.SingleOrDefaultAsync(row =>
+            row.Id == RoleId || row.NormalizedName == normalized || row.Name == RoleName);
+        if (role is not null)
+        {
+            if (role.Id != RoleId || role.Name != RoleName || role.NormalizedName != normalized)
+                throw new InvalidOperationException("OASIS_OPERATOR_ROLE_CONFLICT");
+            return false;
+        }
+
+        var result = await new RoleService(db).CreateAsync(new PandaRole { Id = RoleId, Name = RoleName });
+        if (!result.Succeeded)
+            throw new InvalidOperationException("OASIS_OPERATOR_ROLE_CREATION_FAILED");
+        return true;
     }
 
     private static async Task ApplyAsync(IServiceProvider services, PandaAuthDbContext db, Client[] clients)
