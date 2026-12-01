@@ -16,18 +16,20 @@ namespace PandaAuth.Tests;
 public sealed class OasisAdminRegistrationTests
 {
     private const string Command = "--register-oasis-admin-t0000-only";
+    private const string Repair = "--repair-cloud-console-web-pkce-only";
     private const string Prefix = "Auth:OasisAdminRegistration:";
 
     private static IHostEnvironment Environment() => new HostApplicationBuilder(new HostApplicationBuilderSettings
         { EnvironmentName = Environments.Development, DisableDefaults = true }).Environment;
 
-    private static IConfiguration Settings(string connection, bool enabled = true, string? issuer = null)
+    private static IConfiguration Settings(string connection, bool enabled = true, string? issuer = null, bool repairEnabled = false)
         => new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Auth:Issuer"] = issuer ?? PandaMadeScopes.CloudIssuer,
             ["Auth:Seed:Enabled"] = "false",
             ["ConnectionStrings:Migration"] = connection,
             [Prefix + "Enabled"] = enabled.ToString(),
+            [Prefix + "ConsolePkceRepairEnabled"] = repairEnabled.ToString(),
             [Prefix + "ManagementClientSecret"] = new string('m', 40),
             [Prefix + "OasisIntrospectionClientSecret"] = new string('a', 40),
             [Prefix + "OperatorIntrospectionClientSecret"] = new string('o', 40),
@@ -48,6 +50,90 @@ public sealed class OasisAdminRegistrationTests
             Settings(connection, issuer: "https://wrong.invalid/"), Environment(), output));
         Assert.Contains("oasis_admin_registration_closed", output.ToString());
         Assert.DoesNotContain("registration-sentinel", output.ToString());
+    }
+
+    [Fact]
+    public async Task Console_pkce_repair_has_its_own_closed_flag_and_rejects_mixed_commands()
+    {
+        const string connection = "Host=invalid;Password=repair-sentinel";
+        using var output = new StringWriter();
+        Assert.True(OasisAdminRegistrationCommand.IsRequested([Repair]));
+        Assert.Equal(2, await OasisAdminRegistrationCommand.RunAsync([Repair, Command],
+            Settings(connection, repairEnabled: true), Environment(), output));
+        Assert.Contains("command_invalid", output.ToString());
+        Assert.Equal(2, await OasisAdminRegistrationCommand.RunAsync([Repair],
+            Settings(connection, enabled: true), Environment(), output));
+        Assert.Contains("console_pkce_repair_closed", output.ToString());
+        Assert.DoesNotContain("repair-sentinel", output.ToString());
+    }
+
+    [PostgresFact]
+    public async Task Console_pkce_repair_changes_only_requirements_and_is_idempotent()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        await CloudControlRegistrationTests.PrepareAsync(scope.ServiceProvider);
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var apps = db.Set<OpenIddictEntityFrameworkCoreApplication>();
+        var web = await apps.SingleAsync(a => a.ClientId == FirstPartyClients.CloudConsoleWeb);
+        web.Requirements = "[\"ft:other-existing-requirement\"]";
+        await db.SaveChangesAsync();
+        var before = await apps.AsNoTracking().SingleAsync(a => a.Id == web.Id);
+        var otherCount = await apps.CountAsync();
+        var scopeCount = await db.Set<OpenIddictEntityFrameworkCoreScope>().CountAsync();
+        using var output = new StringWriter();
+        var connection = db.Database.GetConnectionString()!;
+
+        Assert.Equal(2, await OasisAdminRegistrationCommand.RunAsync([Command], Settings(connection), Environment(), output));
+        output.GetStringBuilder().Clear();
+        var config = Settings(connection, enabled: false, repairEnabled: true);
+        config[Prefix + "ManagementClientSecret"] = null;
+        config[Prefix + "OasisIntrospectionClientSecret"] = null;
+        config[Prefix + "OperatorIntrospectionClientSecret"] = null;
+        Assert.Equal(0, await OasisAdminRegistrationCommand.RunAsync([Repair], config, Environment(), output));
+        Assert.Contains("\"changed\":true", output.ToString());
+
+        var after = await apps.AsNoTracking().SingleAsync(a => a.Id == web.Id);
+        Assert.Equal(before.ClientSecret, after.ClientSecret);
+        Assert.Equal(before.RedirectUris, after.RedirectUris);
+        Assert.Equal(before.PostLogoutRedirectUris, after.PostLogoutRedirectUris);
+        Assert.Equal(before.Permissions, after.Permissions);
+        Assert.Equal(before.Settings, after.Settings);
+        Assert.Equal(before.Properties, after.Properties);
+        Assert.Equal(before.DisplayName, after.DisplayName);
+        Assert.Equal(new[] { "ft:other-existing-requirement", Requirements.Features.ProofKeyForCodeExchange },
+            JsonSerializer.Deserialize<string[]>(after.Requirements!));
+        Assert.Equal(otherCount, await apps.CountAsync());
+        Assert.Equal(scopeCount, await db.Set<OpenIddictEntityFrameworkCoreScope>().CountAsync());
+
+        output.GetStringBuilder().Clear();
+        Assert.Equal(0, await OasisAdminRegistrationCommand.RunAsync([Repair], config, Environment(), output));
+        Assert.Contains("\"changed\":false", output.ToString());
+        var repeated = await apps.AsNoTracking().SingleAsync(a => a.Id == web.Id);
+        Assert.Equal(after.ConcurrencyToken, repeated.ConcurrencyToken);
+        Assert.Equal(after.Requirements, repeated.Requirements);
+    }
+
+    [PostgresFact]
+    public async Task Console_pkce_repair_refuses_unexpected_machine_permissions()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        await CloudControlRegistrationTests.PrepareAsync(scope.ServiceProvider);
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var apps = db.Set<OpenIddictEntityFrameworkCoreApplication>();
+        var web = await apps.SingleAsync(a => a.ClientId == FirstPartyClients.CloudConsoleWeb);
+        web.Requirements = null;
+        web.Permissions = JsonSerializer.Serialize(
+            JsonSerializer.Deserialize<string[]>(web.Permissions!)!.Append(Permissions.GrantTypes.ClientCredentials));
+        await db.SaveChangesAsync();
+
+        using var output = new StringWriter();
+        Assert.Equal(2, await OasisAdminRegistrationCommand.RunAsync([Repair],
+            Settings(db.Database.GetConnectionString()!, repairEnabled: true), Environment(), output));
+        var reread = await apps.AsNoTracking().SingleAsync(a => a.Id == web.Id);
+        Assert.Null(reread.Requirements);
+        Assert.Equal(web.Permissions, reread.Permissions);
     }
 
     [PostgresFact]
