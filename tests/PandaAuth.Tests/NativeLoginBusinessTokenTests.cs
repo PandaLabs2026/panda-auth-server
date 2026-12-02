@@ -26,7 +26,7 @@ namespace PandaAuth.Tests;
 public sealed class NativeLoginBusinessTokenTests
 {
     private const string ClientId = NativeLoginRouteTests.ClientId;
-    private const string ResourceScope = "fixture.native.api";
+    private const string ResourceScope = "oasis.pandesk.sales.read";
     private const string OtherClient = "another-native-test-client";
     private const string ReadScope = PandeskCustomerRead.Scope;
     private const string Audience = PandeskCustomerRead.Audience;
@@ -112,6 +112,84 @@ public sealed class NativeLoginBusinessTokenTests
                 Assert.False((await IntrospectAsync(client, secret, token)).GetProperty("active").GetBoolean());
             }
         }
+    }
+
+    [PostgresFact]
+    public async Task Pandesk_sales_issuer_for_windows_interop()
+    {
+        var room = Environment.GetEnvironmentVariable("PANDESK_SALES_AUTH_HANDOFF")
+            ?? throw new InvalidOperationException("Supply a private task handoff directory.");
+        const string tenant = "t9876";
+        using var caKey = RSA.Create(2048);
+        using var serverKey = RSA.Create(2048);
+        using var ca = NativeLoginDesktopTlsTests.CreateAuthority(caKey);
+        using var certificate = NativeLoginDesktopTlsTests.CreateServerCertificate(ca, serverKey, NativeLoginRouteTests.FixtureHost(tenant));
+        await using var issuer = await CreateIssuerAsync(tenant, certificate, resourceAccess: true);
+        var secret = await RegisterAsync(issuer, tenant, permitResourceScope: true);
+        await using (var scope = issuer.Host.Services.CreateAsyncScope())
+        {
+            var clients = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+            var registration = Assert.IsAssignableFrom<object>(await clients.FindByClientIdAsync(ClientId));
+            var descriptor = new OpenIddictApplicationDescriptor();
+            await clients.PopulateAsync(descriptor, registration);
+            Assert.True(descriptor.Permissions.Remove(Permissions.Prefixes.Scope + ReadScope));
+            await clients.UpdateAsync(registration, descriptor);
+        }
+
+        await File.WriteAllTextAsync(Path.Combine(room, "authority.pem"), ca.ExportCertificatePem());
+        await File.WriteAllTextAsync(Path.Combine(room, "server.pem"), certificate.ExportCertificatePem());
+        var otpFile = Path.Combine(room, "current-otp");
+        var nextOtpFile = Path.Combine(room, "next-otp");
+        await File.WriteAllTextAsync(otpFile, issuer.CurrentTotpCode());
+        var settings = new
+        {
+            port = NativeLoginDesktopTlsTests.GetPort(issuer),
+            issuer = $"https://{NativeLoginRouteTests.FixtureHost(tenant)}/",
+            subject = issuer.UserId,
+            password = issuer.AdminPassword,
+            introspectionSecret = secret,
+        };
+        var draft = Path.Combine(room, "auth-draft.json");
+        await File.WriteAllTextAsync(draft, JsonSerializer.Serialize(settings));
+        File.Move(draft, Path.Combine(room, "auth-ready.json"));
+        var deadline = DateTimeOffset.UtcNow.AddMinutes(5);
+        while (!File.Exists(Path.Combine(room, "done")) && DateTimeOffset.UtcNow < deadline)
+        {
+            await File.WriteAllTextAsync(nextOtpFile, issuer.CurrentTotpCode());
+            File.Move(nextOtpFile, otpFile, overwrite: true);
+            await Task.Delay(300);
+        }
+        Assert.True(File.Exists(Path.Combine(room, "done")), "The local interop runner did not finish.");
+    }
+
+
+    [PostgresFact]
+    public async Task Pandesk_sales_candidate_issues_only_its_scope_and_revokes_it()
+    {
+        const string tenant = "t9876";
+        using var caKey = RSA.Create(2048);
+        using var serverKey = RSA.Create(2048);
+        using var ca = NativeLoginDesktopTlsTests.CreateAuthority(caKey);
+        using var certificate = NativeLoginDesktopTlsTests.CreateServerCertificate(ca, serverKey, NativeLoginRouteTests.FixtureHost(tenant));
+        await using var issuer = await CreateIssuerAsync(tenant, certificate, resourceAccess: true);
+        var secret = await RegisterAsync(issuer, tenant, permitResourceScope: true);
+        await using (var scope = issuer.Host.Services.CreateAsyncScope())
+        {
+            var clients = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+            var clientApp = Assert.IsAssignableFrom<object>(await clients.FindByClientIdAsync(ClientId));
+            var descriptor = new OpenIddictApplicationDescriptor();
+            await clients.PopulateAsync(descriptor, clientApp);
+            Assert.True(descriptor.Permissions.Remove(Permissions.Prefixes.Scope + ReadScope));
+            await clients.UpdateAsync(clientApp, descriptor);
+        }
+
+        using var client = CreateClient(tenant, certificate, issuer);
+        var token = await IssueAsync(client, issuer);
+        AssertBusinessToken(await IntrospectAsync(client, secret, token), client.BaseAddress!, issuer.UserId, ResourceScope);
+        await AssertBusinessScopeUnavailableToOtherGrantsAsync(client, issuer, ResourceScope);
+        using var revoked = await RevokeAsync(client, ClientId, token);
+        Assert.Equal(HttpStatusCode.OK, revoked.StatusCode);
+        Assert.False((await IntrospectAsync(client, secret, token)).GetProperty("active").GetBoolean());
     }
 
     [PostgresTheory]
