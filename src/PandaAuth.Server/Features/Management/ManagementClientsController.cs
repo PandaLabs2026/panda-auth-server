@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using OpenIddict.Abstractions;
 using OpenIddict.EntityFrameworkCore.Models;
 using OpenIddict.Validation.AspNetCore;
+using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Features.Admin;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
@@ -39,6 +40,13 @@ public sealed partial class ManagementClientsController(
     /// 播种与注册的全部第一方 clientId 都必须在此，防止播种清单与保护名单漂移。
     /// </summary>
     private static readonly HashSet<string> ReservedClientIds = new(FirstPartyClients.All, StringComparer.Ordinal);
+
+    private async Task<bool> IsHostRegisteredAsync(object application) =>
+        (await applications.GetPropertiesAsync(application)).ContainsKey(LoopbackWebRegistrationCommand.RegistrationProperty);
+
+    private ObjectResult ReservedClient(string clientId) =>
+        Problem(statusCode: StatusCodes.Status400BadRequest, title: "保留客户端",
+            detail: $"客户端 {clientId} 对 Management API 只读。");
 
     [HttpGet]
     [Authorize(Policy = MgmtApiAuthorization.ClientsReadPolicy)]
@@ -219,16 +227,16 @@ public sealed partial class ManagementClientsController(
         }
 
         if (ReservedClientIds.Contains(clientId))
-        {
-            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "保留客户端",
-                detail: $"{clientId} 是第一方/平台客户端，对 Management API 只读。");
-        }
+            return ReservedClient(clientId);
 
         var application = await applications.FindByClientIdAsync(clientId);
         if (application is null)
         {
             return NotFound();
         }
+
+        if (await IsHostRegisteredAsync(application))
+            return ReservedClient(clientId);
 
         if (request is null)
         {
@@ -310,16 +318,16 @@ public sealed partial class ManagementClientsController(
         }
 
         if (ReservedClientIds.Contains(clientId))
-        {
-            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "保留客户端",
-                detail: $"{clientId} 是第一方/平台客户端，对 Management API 只读。");
-        }
+            return ReservedClient(clientId);
 
         var application = await applications.FindByClientIdAsync(clientId);
         if (application is null)
         {
             return NotFound();
         }
+
+        if (await IsHostRegisteredAsync(application))
+            return ReservedClient(clientId);
 
         if (!string.Equals(await applications.GetClientTypeAsync(application), ClientTypes.Confidential, StringComparison.Ordinal))
         {
@@ -352,16 +360,16 @@ public sealed partial class ManagementClientsController(
         }
 
         if (ReservedClientIds.Contains(clientId))
-        {
-            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "保留客户端",
-                detail: $"{clientId} 是第一方/平台客户端，对 Management API 只读。");
-        }
+            return ReservedClient(clientId);
 
         var application = await applications.FindByClientIdAsync(clientId);
         if (application is null)
         {
             return NotFound();
         }
+
+        if (await IsHostRegisteredAsync(application))
+            return ReservedClient(clientId);
 
         await applications.DeleteAsync(application);
 
