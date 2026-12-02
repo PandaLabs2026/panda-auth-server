@@ -76,6 +76,51 @@ public class UserStoreMigrationTests
             Assert.True(item.Record.VerifyUntil >= item.Record.SigningEndsAt + TimeSpan.FromDays(14) + TimeSpan.FromMinutes(5)));
     }
 
+    [PostgresFact]
+    public async Task RegisteredApplicationsMigration_EnforcesUniqueKeyAndKeepsAuditAtomic()
+    {
+        await using var fixture = await TestDatabase.CreateAsync();
+        await using var db = fixture.Context();
+        var migrations = db.Database.GetMigrations().ToList();
+        var applicationMigration = migrations.FindIndex(name => name.EndsWith("_RegisteredApplications", StringComparison.Ordinal));
+        Assert.True(applicationMigration > 0);
+        var previous = migrations[applicationMigration - 1];
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync(previous);
+        await migrator.MigrateAsync(migrations[applicationMigration]);
+
+        db.RegisteredApplications.Add(new RegisteredApplication
+        {
+            Key = "reporting", DisplayName = "Reporting", AdminUrl = "https://reports.example/admin",
+        });
+        await new AdminAuditWriter(db).RecordAsync(new AdminAuditLog
+        {
+            ActorUserId = "registration-actor", Action = "application.create",
+            TargetType = "application", TargetId = "reporting",
+        });
+
+        await using var contender = fixture.Context();
+        contender.RegisteredApplications.Add(new RegisteredApplication
+        {
+            Key = "reporting", DisplayName = "Duplicate", AdminUrl = "https://duplicate.example/admin",
+        });
+        var duplicate = await Assert.ThrowsAsync<DbUpdateException>(() =>
+            new AdminAuditWriter(contender).RecordAsync(new AdminAuditLog
+            {
+                ActorUserId = "other-actor", Action = "application.create",
+                TargetType = "application", TargetId = "reporting",
+            }));
+        var violation = Assert.IsType<PostgresException>(duplicate.InnerException);
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, violation.SqlState);
+        Assert.Equal(RegisteredApplication.PrimaryKey, violation.ConstraintName);
+        Assert.Equal("Reporting", (await db.RegisteredApplications.AsNoTracking().SingleAsync()).DisplayName);
+        Assert.Equal("registration-actor", (await db.AdminAuditLogs.AsNoTracking().SingleAsync()).ActorUserId);
+
+        await migrator.MigrateAsync(previous);
+        Assert.Equal(1, await db.AdminAuditLogs.CountAsync());
+        Assert.DoesNotContain(migrations[applicationMigration], await db.Database.GetAppliedMigrationsAsync());
+    }
+
     [Fact]
     public void ModelSnapshotMatchesRuntimeModel()
     {

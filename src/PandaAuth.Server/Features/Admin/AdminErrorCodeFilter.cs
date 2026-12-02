@@ -47,6 +47,10 @@ public sealed class AdminErrorCodeFilter : IActionFilter
         ["权限集不能为空"] = "client.permissions_required",
         ["包含未知权限"] = "client.permission_unknown",
         ["非机密客户端"] = "client.not_confidential",
+        ["应用标识须由小写字母、数字和单个连字符组成，并以字母开头。"] = "application.key_invalid",
+        ["应用名称须为 1 至 100 个字符。"] = "application.name_invalid",
+        ["应用 Admin 地址须为不含凭据、查询参数或片段的绝对 HTTPS URL。"] = "application.admin_url_invalid",
+        ["应用标识已存在。"] = "application.key_exists",
     };
 
     public void OnActionExecuting(ActionExecutingContext context) { }

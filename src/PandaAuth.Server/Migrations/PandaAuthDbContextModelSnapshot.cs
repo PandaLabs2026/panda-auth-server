@@ -1002,6 +1002,33 @@ namespace PandaAuth.Server.Migrations
                         });
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplication", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<string>("AdminUrl")
+                        .IsRequired()
+                        .HasMaxLength(2048)
+                        .HasColumnType("character varying(2048)");
+
+                    b.Property<string>("DisplayName")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.HasKey("Key")
+                        .HasName("PK_panda_registered_applications");
+
+                    b.ToTable("panda_registered_applications", (string)null);
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.SecurityEvent", b =>
                 {
                     b.Property<long>("Id")

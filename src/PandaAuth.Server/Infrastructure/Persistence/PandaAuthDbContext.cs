@@ -12,6 +12,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     public DbSet<ProfileAvatar> ProfileAvatars => Set<ProfileAvatar>();
     public DbSet<ProfileContactChallenge> ProfileContactChallenges => Set<ProfileContactChallenge>();
     public DbSet<ProfileRateLimit> ProfileRateLimits => Set<ProfileRateLimit>();
+    internal DbSet<RegisteredApplication> RegisteredApplications => Set<RegisteredApplication>();
     public DbSet<PandaRole> Roles => Set<PandaRole>();
     public DbSet<PandaUserRole> UserRoles => Set<PandaUserRole>();
     public DbSet<LoginLog> LoginLogs => Set<LoginLog>();
@@ -68,6 +69,16 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.Property(x => x.Tenant).HasMaxLength(5);
             entity.Property(x => x.Revision).IsConcurrencyToken();
             entity.HasData(new TenantTotpPolicy());
+        });
+
+        builder.Entity<RegisteredApplication>(entity =>
+        {
+            entity.ToTable("panda_registered_applications");
+            entity.HasKey(x => x.Key).HasName(RegisteredApplication.PrimaryKey);
+            entity.Property(x => x.Key).HasMaxLength(63);
+            entity.Property(x => x.DisplayName).HasMaxLength(100);
+            entity.Property(x => x.AdminUrl).HasMaxLength(2048);
+            entity.Property(x => x.Status).HasMaxLength(16);
         });
 
         builder.Entity<PandaUser>(entity =>
