@@ -23,6 +23,10 @@ internal static class LoopbackWebRegistrationCommand
     private static readonly Regex CallbackPattern = new(@"\Ahttps://localhost:[1-9][0-9]{0,4}/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*\z",
         RegexOptions.NonBacktracking);
 
+    internal static bool IsCanonicalCallback(Uri callback) =>
+        callback.IsAbsoluteUri && callback.OriginalString.Length <= 256
+        && CallbackPattern.IsMatch(callback.OriginalString) && callback.AbsoluteUri == callback.OriginalString;
+
     internal static bool IsRequested(string[] args) =>
         args.Any(value => value.StartsWith(Prefix, StringComparison.Ordinal));
 
@@ -46,8 +50,7 @@ internal static class LoopbackWebRegistrationCommand
             || FirstPartyClients.All.Contains(clientId)
             || displayName is not { Length: >= 1 and <= 128 } || string.IsNullOrWhiteSpace(displayName)
             || displayName.Any(char.IsControl)
-            || callback is not { Length: <= 256 } || !CallbackPattern.IsMatch(callback)
-            || !Uri.TryCreate(callback, UriKind.Absolute, out var redirectUri) || redirectUri.AbsoluteUri != callback)
+            || !Uri.TryCreate(callback, UriKind.Absolute, out var redirectUri) || !IsCanonicalCallback(redirectUri))
             return Refuse(output, Section, "profile_invalid");
 
         try
