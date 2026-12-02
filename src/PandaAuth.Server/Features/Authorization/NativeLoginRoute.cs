@@ -205,9 +205,16 @@ internal static class NativeLoginRoute
             var principal = await authorization.CreatePrincipalAsync(user, protocol.GetScopes(), authenticated);
             if (pending.Binding.ResourceRevision is not null)
             {
+                var configuration = http.RequestServices.GetRequiredService<IConfiguration>();
                 if (settings.DedicatedResource is not { } resource
-                    || !resource.IsCurrent(http.RequestServices.GetRequiredService<IConfiguration>()) || !resource.Allows(principal))
+                    || !resource.IsCurrent(configuration) || !resource.Allows(principal))
                     return Json(http, 400, new { error = Errors.InvalidScope });
+                if (resource.RequirePilotSubjectAdmission)
+                {
+                    if (!settings.AllowsSubject(user.Id, configuration))
+                        return Json(http, 400, new { error = Errors.InvalidGrant });
+                    SetPilotRevision(principal, settings.PilotRevision!);
+                }
                 resource.Mark(principal);
             }
             else
