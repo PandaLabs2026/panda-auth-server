@@ -36,10 +36,10 @@ await RunServerAsync(args);
 // Keep Web startup out of the decode entry point so its JIT does not resolve the hosting graph.
 static async Task RunServerAsync(string[] args)
 {
-    if (LoopbackWebRegistrationCommand.IsRequested(args))
+    if (T0000WebRegistrationCommand.IsRequested(args))
     {
         var commandBuilder = WebApplication.CreateBuilder([]);
-        Environment.ExitCode = await LoopbackWebRegistrationCommand.RunAsync(args,
+        Environment.ExitCode = await T0000WebRegistrationCommand.RunAsync(args,
             commandBuilder.Configuration, commandBuilder.Environment, Console.Out);
         return;
     }

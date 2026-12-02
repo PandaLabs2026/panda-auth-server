@@ -13,45 +13,58 @@ using static OpenIddict.Abstractions.OpenIddictConstants;
 
 namespace PandaAuth.Server.Configuration;
 
-internal static class LoopbackWebRegistrationCommand
+internal static class T0000WebRegistrationCommand
 {
     private const string Prefix = "--register-t0000-loopback-web";
     private const string Argument = Prefix + "-only";
-    private const string Section = "Auth:LoopbackWebRegistration";
+    private const string HostedPrefix = "--register-t0000-tenant-web";
+    private const string HostedArgument = HostedPrefix + "-only";
     internal const string RegistrationProperty = "panda.loopback-web-registration";
+    internal const string HostedRegistrationProperty = "panda.tenant-web-registration";
+    private static readonly Regex HostedCallbackPattern = new(
+        @"\Ahttps://t0000-[a-z](?:[a-z0-9-]{0,55}[a-z0-9])?\.pandacloud\.cc/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*\z",
+        RegexOptions.NonBacktracking);
     private static readonly Regex ClientIdPattern = new(@"\A[a-z0-9][a-z0-9-]{0,63}\z", RegexOptions.NonBacktracking);
     private static readonly Regex CallbackPattern = new(@"\Ahttps://localhost:[1-9][0-9]{0,4}/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*\z",
         RegexOptions.NonBacktracking);
 
-    internal static bool IsCanonicalCallback(Uri callback) =>
-        callback.IsAbsoluteUri && callback.OriginalString.Length <= 256
-        && CallbackPattern.IsMatch(callback.OriginalString) && callback.AbsoluteUri == callback.OriginalString;
+    internal static string? CallbackRegistrationProperty(Uri callback)
+    {
+        if (!callback.IsAbsoluteUri || callback.OriginalString.Length > 256 || callback.AbsoluteUri != callback.OriginalString)
+            return null;
+        if (CallbackPattern.IsMatch(callback.OriginalString))
+            return RegistrationProperty;
+        return HostedCallbackPattern.IsMatch(callback.OriginalString) ? HostedRegistrationProperty : null;
+    }
 
     internal static bool IsRequested(string[] args) =>
-        args.Any(value => value.StartsWith(Prefix, StringComparison.Ordinal));
+        args.Any(value => value.StartsWith(Prefix, StringComparison.Ordinal) || value.StartsWith(HostedPrefix, StringComparison.Ordinal));
 
     internal static async Task<int> RunAsync(string[] args, IConfiguration configuration,
         IHostEnvironment environment, TextWriter output)
     {
-        if (args is not [Argument])
+        if (args is not ([Argument] or [HostedArgument]))
             return Refuse(output, "command", "command_invalid");
 
-        var secret = configuration[Section + ":ClientSecret"];
-        if (!string.Equals(configuration[Section + ":Enabled"], "true", StringComparison.OrdinalIgnoreCase)
+        var hosted = args[0] == HostedArgument;
+        var section = hosted ? "Auth:TenantWebRegistration" : "Auth:LoopbackWebRegistration";
+        var marker = hosted ? HostedRegistrationProperty : RegistrationProperty;
+        var secret = configuration[section + ":ClientSecret"];
+        if (!string.Equals(configuration[section + ":Enabled"], "true", StringComparison.OrdinalIgnoreCase)
             || configuration["Auth:Issuer"] != NativeLoginRoute.PilotIssuer
             || secret is not { Length: >= 32 and <= 1024 }
             || secret.Any(character => char.IsControl(character) || char.IsWhiteSpace(character)))
-            return Refuse(output, Section, "registration_closed");
+            return Refuse(output, section, "registration_closed");
 
-        var clientId = configuration[Section + ":ClientId"];
-        var displayName = configuration[Section + ":DisplayName"];
-        var callback = configuration[Section + ":RedirectUri"];
+        var clientId = configuration[section + ":ClientId"];
+        var displayName = configuration[section + ":DisplayName"];
+        var callback = configuration[section + ":RedirectUri"];
         if (clientId is not { Length: >= 1 and <= 64 } || !ClientIdPattern.IsMatch(clientId)
             || FirstPartyClients.All.Contains(clientId)
             || displayName is not { Length: >= 1 and <= 128 } || string.IsNullOrWhiteSpace(displayName)
             || displayName.Any(char.IsControl)
-            || !Uri.TryCreate(callback, UriKind.Absolute, out var redirectUri) || !IsCanonicalCallback(redirectUri))
-            return Refuse(output, Section, "profile_invalid");
+            || !Uri.TryCreate(callback, UriKind.Absolute, out var redirectUri) || CallbackRegistrationProperty(redirectUri) != marker)
+            return Refuse(output, section, "profile_invalid");
 
         try
         {
@@ -80,7 +93,7 @@ internal static class LoopbackWebRegistrationCommand
                 Permissions = { Permissions.Endpoints.Authorization, Permissions.Endpoints.Token,
                     Permissions.GrantTypes.AuthorizationCode, Permissions.ResponseTypes.Code },
                 Requirements = { Requirements.Features.ProofKeyForCodeExchange },
-                Properties = { [RegistrationProperty] = JsonSerializer.SerializeToElement(true) },
+                Properties = { [marker] = JsonSerializer.SerializeToElement(true) },
             };
 
             var existing = await applications.FindByClientIdAsync(clientId);
@@ -89,14 +102,14 @@ internal static class LoopbackWebRegistrationCommand
                 await applications.CreateAsync(expected);
                 await scope.ServiceProvider.GetRequiredService<AdminAuditWriter>().RecordAsync(new AdminAuditLog
                 {
-                    ActorUserId = "t0000-loopback-web-registration",
+                    ActorUserId = hosted ? "t0000-tenant-web-registration" : "t0000-loopback-web-registration",
                     Action = "client.register",
                     TargetType = "client",
                     TargetId = clientId,
                 });
             }
             else if (!await MatchesAsync(applications, existing, expected, secret))
-                return Refuse(output, Section, "registration_conflict");
+                return Refuse(output, section, "registration_conflict");
 
             await transaction.CommitAsync();
             OperationalCommand.Write(output, new { Schema = 1, Valid = true,
@@ -106,7 +119,7 @@ internal static class LoopbackWebRegistrationCommand
         catch (Exception)
         {
             // The receipt must never contain provider details or credential material.
-            return Refuse(output, Section, "registration_failed");
+            return Refuse(output, section, "registration_failed");
         }
     }
 
@@ -133,7 +146,7 @@ internal static class LoopbackWebRegistrationCommand
             && actual.ClientType == expected.ClientType && actual.ConsentType == expected.ConsentType
             && actual.DisplayName == expected.DisplayName && actual.DisplayNames.Count == 0
             && actual.JsonWebKeySet is null && actual.Properties.Count == 1 && actual.Settings.Count == 0
-            && actual.Properties.TryGetValue(RegistrationProperty, out var marker) && marker.ValueKind == JsonValueKind.True
+            && actual.Properties.TryGetValue(expected.Properties.Keys.Single(), out var marker) && marker.ValueKind == JsonValueKind.True
             && actual.Permissions.SetEquals(expected.Permissions) && actual.Requirements.SetEquals(expected.Requirements)
             && (await applications.GetRedirectUrisAsync(existing)).SequenceEqual(expected.RedirectUris.Select(uri => uri.AbsoluteUri), StringComparer.Ordinal)
             && (await applications.GetPostLogoutRedirectUrisAsync(existing)).IsEmpty
