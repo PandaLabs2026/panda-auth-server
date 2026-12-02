@@ -12,6 +12,7 @@ namespace PandaAuth.Server.Features.Authorization;
 internal sealed class ApplicationRoleClaims(PandaAuthDbContext db, IOpenIddictApplicationManager applications,
     IOpenIddictScopeManager scopes)
 {
+    internal const string ClientRecordClaim = "panda:application_role_client_record";
     private static readonly TimeSpan MaximumLifetime = TimeSpan.FromMinutes(10);
 
     public async Task AddAsync(ClaimsPrincipal principal, ClaimsPrincipal ticket, OpenIddictRequest request, string subject,
@@ -42,9 +43,28 @@ internal sealed class ApplicationRoleClaims(PandaAuthDbContext db, IOpenIddictAp
         var clientRecordId = client is null ? null : await applications.GetIdAsync(client, ct);
         if (client is null || string.IsNullOrEmpty(clientRecordId)) return;
 
+        var roles = await GetCurrentRolesAsync(clientId, clientRecordId, subject, audiences, ct);
+        if (roles.Count == 0) return;
+
+        var identity = (ClaimsIdentity)principal.Identity!;
+        foreach (var role in roles)
+            identity.AddClaim(new Claim(PandaAuthClaims.ApplicationRole, role).SetDestinations(Destinations.AccessToken));
+        identity.AddClaim(new Claim(ClientRecordClaim, clientRecordId).SetDestinations(Destinations.AccessToken));
+
+        var settings = await applications.GetSettingsAsync(client, ct);
+        var lifetime = principal.GetAccessTokenLifetime() ?? MaximumLifetime;
+        if (settings.TryGetValue(Settings.TokenLifetimes.AccessToken, out var raw)
+            && TimeSpan.TryParse(raw, CultureInfo.InvariantCulture, out var configured) && configured < lifetime)
+            lifetime = configured;
+        principal.SetAccessTokenLifetime(lifetime < MaximumLifetime ? lifetime : MaximumLifetime);
+    }
+
+    internal async Task<List<string>> GetCurrentRolesAsync(string clientId, string clientRecordId, string subject,
+        string[] audiences, CancellationToken ct)
+    {
         // A single database statement reads application state, ownership and the current grant
         // together. The role-resource foreign key constrains every matching audience to this app.
-        var roles = await (
+        return await (
             from binding in db.RegisteredApplicationBindings.AsNoTracking()
             join application in db.RegisteredApplications on binding.ApplicationKey equals application.Key
             join grant in db.RegisteredApplicationRoleGrants on application.Key equals grant.ApplicationKey
@@ -55,19 +75,7 @@ internal sealed class ApplicationRoleClaims(PandaAuthDbContext db, IOpenIddictAp
                 && db.RegisteredApplicationRoleResources.Count(resource => resource.ApplicationKey == application.Key
                     && resource.RoleKey == grant.RoleKey && audiences.Contains(resource.Audience)) == audiences.Length
             orderby grant.RoleKey
-            select new { application.Key, grant.RoleKey }).ToListAsync(ct);
+            select application.Key + "/" + grant.RoleKey).ToListAsync(ct);
 
-        if (roles.Count == 0) return;
-        var identity = (ClaimsIdentity)principal.Identity!;
-        foreach (var role in roles)
-            identity.AddClaim(new Claim(PandaAuthClaims.ApplicationRole, $"{role.Key}/{role.RoleKey}")
-                .SetDestinations(Destinations.AccessToken));
-
-        var settings = await applications.GetSettingsAsync(client, ct);
-        var lifetime = principal.GetAccessTokenLifetime() ?? MaximumLifetime;
-        if (settings.TryGetValue(Settings.TokenLifetimes.AccessToken, out var raw)
-            && TimeSpan.TryParse(raw, CultureInfo.InvariantCulture, out var configured) && configured < lifetime)
-            lifetime = configured;
-        principal.SetAccessTokenLifetime(lifetime < MaximumLifetime ? lifetime : MaximumLifetime);
     }
 }

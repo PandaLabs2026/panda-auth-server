@@ -7,6 +7,7 @@
 
   <ItemGroup>
     <PackageReference Include="OpenIddict.AspNetCore" />
+    <ProjectReference Include="../../../panda-auth-share/src/PandaAuth.Shared/PandaAuth.Shared.csproj" />
   </ItemGroup>
 
 </Project>

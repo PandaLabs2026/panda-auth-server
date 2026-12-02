@@ -99,11 +99,65 @@ public sealed class ApplicationRoleProtocolTests
         Assert.False((await IntrospectAsync(narrowedBrowser, narrowBody.RootElement.GetProperty("access_token").GetString()!, requireActive: false))
             .TryGetProperty(PandaAuthClaims.ApplicationRole, out _));
 
+        var originalToken = issued.GetProperty("access_token").GetString()!;
         await using (var db = fixture.Context())
         {
-            db.RegisteredApplicationRoleGrants.Remove(await db.RegisteredApplicationRoleGrants.SingleAsync());
+            var application = await db.RegisteredApplications.SingleAsync();
+            application.Status = RegisteredApplication.DisabledStatus;
+            application.Revision = Guid.NewGuid();
             await db.SaveChangesAsync();
         }
+        Assert.False((await IntrospectAsync(browser, originalToken)).TryGetProperty(PandaAuthClaims.ApplicationRole, out _));
+
+        string? clientRecord;
+        await using (var db = fixture.Context())
+        {
+            var application = await db.RegisteredApplications.SingleAsync();
+            application.Status = RegisteredApplication.EnabledStatus;
+            application.Revision = Guid.NewGuid();
+            var binding = await db.RegisteredApplicationBindings.SingleAsync(item => item.Kind == RegisteredApplicationBinding.Client);
+            clientRecord = binding.ClientRecordId;
+            db.RegisteredApplicationBindings.Remove(binding);
+            await db.SaveChangesAsync();
+        }
+        Assert.False((await IntrospectAsync(browser, originalToken)).TryGetProperty(PandaAuthClaims.ApplicationRole, out _));
+
+        await using (var db = fixture.Context())
+        {
+            db.RegisteredApplicationBindings.Add(new()
+            {
+                ApplicationKey = "reporting", Kind = RegisteredApplicationBinding.Client, Identifier = "reporting-web", ClientRecordId = clientRecord,
+            });
+            await db.SaveChangesAsync();
+        }
+        var restoredBinding = await IntrospectAsync(browser, originalToken);
+        Assert.Equal("reporting/admin", restoredBinding.GetProperty(PandaAuthClaims.ApplicationRole).GetString());
+        Assert.False(restoredBinding.TryGetProperty(PandaAuth.Server.Features.Authorization.ApplicationRoleClaims.ClientRecordClaim, out _));
+
+        await using (var db = fixture.Context())
+        {
+            var newRole = new RegisteredApplicationRole { ApplicationKey = "reporting", RoleKey = "approver", DisplayName = "Approver" };
+            newRole.Resources.Add(new() { ApplicationKey = "reporting", RoleKey = "approver", Audience = "reports-api" });
+            db.RegisteredApplicationRoles.Add(newRole);
+            db.RegisteredApplicationRoleGrants.Add(new() { ApplicationKey = "reporting", RoleKey = "approver", Subject = fixture.UserId });
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal("reporting/admin", (await IntrospectAsync(browser, originalToken)).GetProperty(PandaAuthClaims.ApplicationRole).GetString());
+        using var afterGrantBrowser = fixture.Browser();
+        var afterGrant = await fixture.IssueAsync(afterGrantBrowser, "reporting-web", "openid roles reports.read");
+        var severalRoles = (await IntrospectAsync(afterGrantBrowser, afterGrant.GetProperty("access_token").GetString()!))
+            .GetProperty(PandaAuthClaims.ApplicationRole);
+        Assert.Equal(new[] { "reporting/admin", "reporting/approver" },
+            severalRoles.EnumerateArray().Select(item => item.GetString()).ToArray());
+
+        await using (var db = fixture.Context())
+        {
+            db.RegisteredApplicationRoleGrants.RemoveRange(await db.RegisteredApplicationRoleGrants.ToListAsync());
+            await db.SaveChangesAsync();
+        }
+        var revoked = await IntrospectAsync(browser, originalToken);
+        Assert.False(revoked.TryGetProperty(PandaAuthClaims.ApplicationRole, out _));
+
         using var refresh = new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["client_id"] = "reporting-web", ["client_secret"] = SecurityProtocolFixture.Secret,

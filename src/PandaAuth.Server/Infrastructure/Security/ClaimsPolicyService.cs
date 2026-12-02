@@ -2,6 +2,7 @@ using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.Authorization;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Shared;
 
@@ -15,7 +16,7 @@ public sealed class ClaimsPolicyService(PandaAuthDbContext db)
         ClaimTypes.NameIdentifier, ClaimTypes.Name, ClaimTypes.Email,
         OpenIddictConstants.Claims.AuthenticationTime, OpenIddictConstants.Claims.Name,
         LoginSessionService.AuthenticatedAtClaim,
-        PandaAuthClaims.SecurityVersion, PandaAuthClaims.ApplicationRole,
+        PandaAuthClaims.SecurityVersion, PandaAuthClaims.ApplicationRole, ApplicationRoleClaims.ClientRecordClaim,
         // 租户声明由服务端从已校验主机写入；自定义 claim 不得覆盖/伪造。
         PandaAuthClaims.TenantId, PandaAuthClaims.TenantHost, PandaAuthClaims.SsoSessionId, PandaAuthClaims.SubjectType,
     ];

@@ -1,0 +1,10 @@
+@{
+    ViewData["Title"] = ViewData["ApplicationName"];
+}
+
+<h1>@ViewData["ApplicationName"] Admin</h1>
+<p><a id="application-authorization" href="@ViewData["ApplicationAuthorizationUrl"]">管理应用角色</a></p>
+
+<form asp-action="Operation" method="post">
+    <button type="submit">执行需授权的管理操作</button>
+</form>

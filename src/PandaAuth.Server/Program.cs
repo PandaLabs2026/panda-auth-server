@@ -302,6 +302,10 @@ static async Task RunServerAsync(string[] args)
                     return ValueTask.CompletedTask;
                 }).SetOrder(OpenIddict.Server.OpenIddictServerHandlers.Introspection.AttachApplicationClaims.Descriptor.Order + 500));
 
+            options.AddEventHandler<OpenIddict.Server.OpenIddictServerEvents.HandleIntrospectionRequestContext>(handler =>
+                handler.UseScopedHandler<ApplicationRoleIntrospection>()
+                    .SetOrder(OpenIddict.Server.OpenIddictServerHandlers.Introspection.AttachApplicationClaims.Descriptor.Order + 600));
+
             options.RegisterScopes(
                 OpenIddictConstants.Scopes.OpenId,
                 OpenIddictConstants.Scopes.Email,

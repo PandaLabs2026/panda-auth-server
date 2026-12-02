@@ -30,6 +30,13 @@
     <None Update="Fixtures/ProfileAvatar/*" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures/Pandesk/pandesk-dual-window-review.ps1" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup Condition="'$(ApplicationAuthorizationJoint)' == 'true'">
+    <ProjectReference Include="../../samples/PandaAuth.DemoClient/PandaAuth.DemoClient.csproj" Aliases="DemoApplication" />
+    <ProjectReference Include="../../../panda-auth-admin/src/PandaAuth.Admin/PandaAuth.Admin.csproj" Aliases="ApplicationAdmin" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(ApplicationAuthorizationJoint)' != 'true'">
+    <Compile Remove="ApplicationAuthorizationJointTests.cs" />
+  </ItemGroup>
   <!-- Explicit isolated joint lane; ordinary Auth profiles do not build Oasis. -->
   <ItemGroup Condition="'$(OasisIdentityJoint)' == 'true'">
     <ProjectReference Include="../../../panda-oasis-server/src/oasis/oasis.csproj" Aliases="OasisHost" />
