@@ -17,7 +17,7 @@ namespace PandaAuth.Server.Features.ApplicationDelegation;
 [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme,
     Policy = ApplicationDelegationRequirement.Policy)]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-public sealed class ApplicationDelegationController(
+public sealed partial class ApplicationDelegationController(
     PandaAuthDbContext db,
     AdminAuditWriter audit,
     SecurityEventWriter securityEvents,
@@ -36,7 +36,13 @@ public sealed class ApplicationDelegationController(
 
         var roles = await GrantableRoles(applicationKey).OrderBy(role => role.RoleKey)
             .Select(role => new ApplicationDelegationRole(role.RoleKey, role.DisplayName)).ToListAsync(ct);
-        return Ok(new ApplicationDelegationSession(application.Key, application.DisplayName, application.AdminUrl, application.Status, roles));
+        var ordinaryRoles = await OrdinaryRoles(applicationKey).OrderBy(role => role.RoleKey)
+            .Select(role => new ApplicationDelegationRoleDefinition(role.RoleKey, role.DisplayName, role.Description, role.Resources.Any()))
+            .ToListAsync(ct);
+        return Ok(new ApplicationDelegationSession(application.Key, application.DisplayName, application.AdminUrl, application.Status, roles)
+        {
+            OrdinaryRoles = ordinaryRoles,
+        });
     }
 
     [HttpGet("~" + PandaAuthApplicationDelegationApi.Account)]
@@ -73,7 +79,7 @@ public sealed class ApplicationDelegationController(
         if (application is null) return StatusCode(403);
 
         if (await MfaOperationGrantGate.ConsumeAsync(this, mfaGrants, securityEvents, Actor,
-                MfaOperations.DelegatedApplicationRoleGrant, change.ApplicationKey, Parameters(change), ct) is { } denied)
+                PandaAuthApplicationDelegationApi.RoleGrantOperation, change.ApplicationKey, Parameters(change), ct) is { } denied)
             return denied;
 
         var result = await new ApplicationRoleGrantWriter(db, audit).ChangeAsync(application, change.Subject,
@@ -89,25 +95,44 @@ public sealed class ApplicationDelegationController(
     [HttpPost("~" + PandaAuthApplicationDelegationApi.MfaGrants)]
     public async Task<IActionResult> IssueMfaGrant([FromBody] AdminGrantRequest? request, CancellationToken ct)
     {
-        if (request is not { Operation: MfaOperations.DelegatedApplicationRoleGrant, Parameters: { Count: 3 } values }
-            || values.GetValueOrDefault("granted") is not ("true" or "false")
-            || ParseChange(new(request.TargetId, values.GetValueOrDefault("subject"), values.GetValueOrDefault("roleKey"),
-                values["granted"] == "true")) is not { } change)
+        if (request is not { Parameters: { Count: 3 } values }
+            || !MfaOperations.IsApplicationDelegationOperation(request.Operation))
             return BadRequest();
 
         using var ipLease = rateLimiter.AttemptMfaChallengeByIp(HttpContext.Connection.RemoteIpAddress?.ToString());
         using var userLease = rateLimiter.AttemptMfaChallengeByUser(Actor);
         if (!ipLease.IsAcquired || !userLease.IsAcquired)
             return StatusCode(429);
-        if (await AuthorizeChangeAsync(change, ct) is null) return StatusCode(403);
 
-        var (grant, error) = await mfaGrants.IssueAsync(Actor, MfaOperations.DelegatedApplicationRoleGrant,
-            change.ApplicationKey, Parameters(change), request.TotpCode, request.CurrentPassword, ct);
+        IReadOnlyDictionary<string, string?> parameters;
+        if (request.Operation == PandaAuthApplicationDelegationApi.RoleGrantOperation)
+        {
+            if (values.GetValueOrDefault("granted") is not ("true" or "false")
+                || ParseChange(new(request.TargetId, values.GetValueOrDefault("subject"), values.GetValueOrDefault("roleKey"),
+                    values["granted"] == "true")) is not { } change)
+                return BadRequest();
+            if (await AuthorizeChangeAsync(change, ct) is null) return StatusCode(403);
+            parameters = Parameters(change);
+        }
+        else
+        {
+            if (!values.ContainsKey("description") ||
+                ParseDefinition(new(request.TargetId, values.GetValueOrDefault("roleKey"), values.GetValueOrDefault("displayName"),
+                    values["description"])) is not { } definition)
+                return BadRequest();
+            if (!await WritableApplications().AnyAsync(app => app.Key == definition.ApplicationKey, ct)) return StatusCode(403);
+            var denied = await GetDefinitionConflictAsync(definition, request.Operation == PandaAuthApplicationDelegationApi.CreateRoleOperation, ct);
+            if (denied is not null) return denied;
+            parameters = DefinitionParameters(definition);
+        }
+
+        var (grant, error) = await mfaGrants.IssueAsync(Actor, request.Operation,
+            request.TargetId, parameters, request.TotpCode, request.CurrentPassword, ct);
         if (grant is null) return MfaOperationGrantGate.IssueError(error);
 
         await securityEvents.RecordAsync(new SecurityEventEntry(
-            "mfa.grant_issued", Actor, Actor, "mfa_grant", change.ApplicationKey, MfaClaimTypes.Totp,
-            new { operation = MfaOperations.DelegatedApplicationRoleGrant },
+            "mfa.grant_issued", Actor, Actor, "mfa_grant", request.TargetId, MfaClaimTypes.Totp,
+            new { operation = request.Operation },
             HttpContext.Connection.RemoteIpAddress?.ToString(), Request.Headers.UserAgent.ToString(), HttpContext.TraceIdentifier), ct);
         return Ok(new { grantId = grant.GrantId, expiresAt = grant.ExpiresAt });
     }
@@ -119,18 +144,20 @@ public sealed class ApplicationDelegationController(
             .Any(assignment => assignment.ApplicationKey == application.Key && assignment.Subject == actor));
     }
 
+    private IQueryable<RegisteredApplication> WritableApplications()
+        => OwnedApplications().Where(application => application.Status != RegisteredApplication.DisabledStatus);
+
     private IQueryable<RegisteredApplicationRole> GrantableRoles(string appKey)
     {
         var actor = Actor;
-        return db.RegisteredApplicationRoles.AsNoTracking().Where(role => role.ApplicationKey == appKey && !role.Protected
+        return OrdinaryRoles(appKey).AsNoTracking().Where(role => role.Resources.Any()
             && db.RegisteredApplicationRoleDelegations.Any(entry => entry.ApplicationKey == appKey
                 && entry.Subject == actor && entry.RoleKey == role.RoleKey));
     }
 
     private async Task<RegisteredApplication?> AuthorizeChangeAsync(Change change, CancellationToken ct)
     {
-        var application = await OwnedApplications().SingleOrDefaultAsync(item =>
-            item.Key == change.ApplicationKey && item.Status != RegisteredApplication.DisabledStatus, ct);
+        var application = await WritableApplications().SingleOrDefaultAsync(item => item.Key == change.ApplicationKey, ct);
         if (application is null || (change.Granted && change.Subject == Actor)
             || !await GrantableRoles(change.ApplicationKey).AnyAsync(role => role.RoleKey == change.RoleKey, ct))
             return null;

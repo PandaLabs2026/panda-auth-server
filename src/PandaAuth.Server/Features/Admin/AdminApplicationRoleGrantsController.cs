@@ -52,6 +52,9 @@ public sealed class AdminApplicationRoleGrantsController(
         var application = await db.RegisteredApplications.FindAsync([key], ct);
         if (application is null || !await db.RegisteredApplicationRoles.AnyAsync(role => role.ApplicationKey == key && role.RoleKey == roleKey, ct))
             return NotFound();
+        if (granted && !await db.RegisteredApplicationRoleResources.AnyAsync(resource =>
+                resource.ApplicationKey == key && resource.RoleKey == roleKey, ct))
+            return Problem(statusCode: 409, title: "请先为应用角色配置适用 API 资源。");
         var result = await new ApplicationRoleGrantWriter(db, audit).ChangeAsync(application,
             subject, roleKey, granted, User, HttpContext.Connection.RemoteIpAddress?.ToString(), ct);
         return result switch

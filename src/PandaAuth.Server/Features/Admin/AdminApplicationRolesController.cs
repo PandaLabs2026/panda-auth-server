@@ -32,7 +32,8 @@ public sealed partial class AdminApplicationRolesController(
         var roles = await db.RegisteredApplicationRoles.AsNoTracking()
             .Where(role => role.ApplicationKey == applicationKey).OrderBy(role => role.RoleKey)
             .Select(role => new AdminApplicationRole(role.RoleKey, role.DisplayName, role.Protected,
-                role.Resources.OrderBy(resource => resource.Audience).Select(resource => resource.Audience).ToList()))
+                role.Resources.OrderBy(resource => resource.Audience).Select(resource => resource.Audience).ToList())
+                { Description = role.Description })
             .ToListAsync(ct);
         return Ok(roles);
     }
@@ -41,16 +42,12 @@ public sealed partial class AdminApplicationRolesController(
     public async Task<IActionResult> Create([FromBody] AdminCreateApplicationRoleRequest? request, CancellationToken ct)
     {
         if (request is not { ApplicationKey: { Length: > 0 and <= 63 } appKey,
-                RoleKey: { Length: > 0 and <= 63 } roleKey, Protected: bool protectedRole,
-                Resources: { Count: > 0 and <= 64 } requested }
-            || !RoleKeyPattern().IsMatch(roleKey)
+                RoleKey: { Length: > 0 and <= 63 } roleKey, Protected: bool protectedRole }
+            || !IsRoleKey(roleKey)
             || request.DisplayName?.Trim() is not { Length: > 0 and <= 100 } displayName
-            || displayName.Any(char.IsControl)
-            || requested.Any(resource => resource is not { Length: > 0 and <= 512 }
-                || resource.Trim() != resource || resource.Any(char.IsControl)))
+            || displayName.Any(char.IsControl) || NormalizeResources(request.Resources) is not { } resources)
             return Problem(statusCode: 400, title: "角色标识、名称或适用资源无效。");
 
-        var resources = requested.Select(resource => resource!).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         if (await AuthorizeAsync(MfaOperations.AdminCreateApplicationRole, appKey,
                 new Dictionary<string, string?> { ["roleKey"] = roleKey, ["displayName"] = displayName,
                     ["protected"] = protectedRole ? "true" : "false", ["resources"] = JsonSerializer.Serialize(resources) }, ct)
@@ -61,22 +58,42 @@ public sealed partial class AdminApplicationRolesController(
         if (application is null) return NotFound();
         if (await db.RegisteredApplicationRoles.AnyAsync(role => role.ApplicationKey == appKey && role.RoleKey == roleKey, ct))
             return Problem(statusCode: 409, title: "应用角色标识已存在。");
-        var bound = await db.RegisteredApplicationBindings.CountAsync(binding =>
-            binding.ApplicationKey == appKey && binding.Kind == RegisteredApplicationBinding.Resource
-            && resources.Contains(binding.Identifier), ct);
-        if (bound != resources.Length)
+        if (!await AreBoundResourcesAsync(appKey, resources, ct))
             return Problem(statusCode: 400, title: "角色只能使用当前应用已绑定的 API 资源。");
 
         var role = new RegisteredApplicationRole { ApplicationKey = appKey, RoleKey = roleKey, DisplayName = displayName, Protected = protectedRole };
-        role.Resources.AddRange(resources.Select(audience => new RegisteredApplicationRoleResource
-        {
-            ApplicationKey = appKey, RoleKey = roleKey, Audience = audience,
-        }));
+        AddResources(role, resources);
         db.RegisteredApplicationRoles.Add(role);
         var summary = new AdminApplicationRole(roleKey, displayName, protectedRole, resources);
         if (await SaveAsync(application, AdminAuditAction.ApplicationCreateRole, summary, ct) is { } conflict)
             return conflict;
         return StatusCode(201, summary);
+    }
+
+    [HttpPut("~" + PandaAuthAdminApi.ApplicationRoles)]
+    public async Task<IActionResult> ConfigureResources([FromBody] AdminConfigureApplicationRoleResourcesRequest? request, CancellationToken ct)
+    {
+        if (request is not { ApplicationKey: { Length: > 0 and <= 63 } appKey, RoleKey: { Length: > 0 and <= 63 } roleKey }
+            || !IsRoleKey(roleKey) || NormalizeResources(request.Resources) is not { } resources)
+            return Problem(statusCode: 400, title: "角色标识或适用资源无效。");
+
+        if (await AuthorizeAsync(MfaOperations.AdminConfigureApplicationRoleResources, appKey,
+            new Dictionary<string, string?> { ["roleKey"] = roleKey, ["resources"] = JsonSerializer.Serialize(resources) }, ct) is { } denied)
+            return denied;
+
+        var application = await db.RegisteredApplications.FindAsync([appKey], ct);
+        var role = await db.RegisteredApplicationRoles.Include(item => item.Resources)
+            .SingleOrDefaultAsync(item => item.ApplicationKey == appKey && item.RoleKey == roleKey, ct);
+        if (application is null || role is null) return NotFound();
+        if (role.Resources.Count != 0)
+            return Problem(statusCode: 409, title: "角色已配置适用资源。");
+        if (!await AreBoundResourcesAsync(appKey, resources, ct))
+            return Problem(statusCode: 400, title: "角色只能使用当前应用已绑定的 API 资源。");
+
+        AddResources(role, resources);
+        if (await SaveAsync(application, AdminAuditAction.ApplicationConfigureRoleResources, new { roleKey, resources }, ct) is { } conflict)
+            return conflict;
+        return NoContent();
     }
 
     [HttpDelete("~" + PandaAuthAdminApi.ApplicationRoles)]
@@ -96,7 +113,7 @@ public sealed partial class AdminApplicationRolesController(
             .Where(resource => resource.ApplicationKey == appKey && resource.RoleKey == roleKey)
             .OrderBy(resource => resource.Audience).Select(resource => resource.Audience).ToListAsync(ct);
         db.RegisteredApplicationRoles.Remove(role);
-        var previous = new AdminApplicationRole(role.RoleKey, role.DisplayName, role.Protected, scopes);
+        var previous = new AdminApplicationRole(role.RoleKey, role.DisplayName, role.Protected, scopes) { Description = role.Description };
         if (await SaveAsync(application, AdminAuditAction.ApplicationDeleteRole, previous, ct) is { } conflict)
             return conflict;
         return NoContent();
@@ -130,6 +147,9 @@ public sealed partial class AdminApplicationRolesController(
         if (application is null || role is null || !await db.RegisteredApplicationAdministrators
                 .AnyAsync(assignment => assignment.ApplicationKey == appKey && assignment.Subject == subject, ct))
             return NotFound();
+        if (allowed && !await db.RegisteredApplicationRoleResources.AnyAsync(resource =>
+                resource.ApplicationKey == appKey && resource.RoleKey == roleKey, ct))
+            return Problem(statusCode: 409, title: "请先为应用角色配置适用 API 资源。");
         if (allowed && role.Protected)
             return Problem(statusCode: 409, title: "受保护的应用角色不可委派。");
         if (allowed && !await db.Users.AnyAsync(user => user.Id == subject && user.Status == UserStatus.Active && user.EmailConfirmed, ct))
@@ -167,12 +187,32 @@ public sealed partial class AdminApplicationRolesController(
             return Problem(statusCode: 409, title: "应用已被修改，请刷新后重试。");
         }
         catch (DbUpdateException error) when (error.InnerException is PostgresException
-            { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: RegisteredApplicationRole.PrimaryKey or RegisteredApplicationRoleDelegation.PrimaryKey }
+            { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: RegisteredApplicationRole.PrimaryKey or RegisteredApplicationRoleDelegation.PrimaryKey or RegisteredApplicationRoleResource.PrimaryKey }
             or PostgresException { SqlState: PostgresErrorCodes.ForeignKeyViolation, ConstraintName: RegisteredApplicationRoleResource.BindingForeignKey })
         {
             return Problem(statusCode: 409, title: "应用已被修改，请刷新后重试。");
         }
     }
+
+    private static string[]? NormalizeResources(IReadOnlyList<string?>? requested)
+    {
+        if (requested is not { Count: > 0 and <= 64 } || requested.Any(resource => resource is not { Length: > 0 and <= 512 }
+                || resource.Trim() != resource || resource.Any(char.IsControl)))
+            return null;
+        return requested.Select(resource => resource!).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+    }
+
+    private async Task<bool> AreBoundResourcesAsync(string appKey, string[] resources, CancellationToken ct)
+        => await db.RegisteredApplicationBindings.CountAsync(binding => binding.ApplicationKey == appKey
+            && binding.Kind == RegisteredApplicationBinding.Resource && resources.Contains(binding.Identifier), ct) == resources.Length;
+
+    private static void AddResources(RegisteredApplicationRole role, string[] resources)
+        => role.Resources.AddRange(resources.Select(audience => new RegisteredApplicationRoleResource
+        {
+            ApplicationKey = role.ApplicationKey, RoleKey = role.RoleKey, Audience = audience,
+        }));
+
+    internal static bool IsRoleKey(string roleKey) => RoleKeyPattern().IsMatch(roleKey);
 
     [GeneratedRegex(@"\A[a-z][a-z0-9]*(?:-[a-z0-9]+)*\z", RegexOptions.CultureInvariant)]
     private static partial Regex RoleKeyPattern();

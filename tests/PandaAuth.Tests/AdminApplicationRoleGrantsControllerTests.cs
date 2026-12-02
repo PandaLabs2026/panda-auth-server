@@ -25,6 +25,7 @@ public sealed class AdminApplicationRoleGrantsControllerTests
         {
             ApplicationKey = "reporting", RoleKey = "admin", DisplayName = "Admin", Protected = true,
         });
+        db.RegisteredApplicationRoleResources.Add(new() { ApplicationKey = "reporting", RoleKey = "admin", Audience = "reports-api" });
         await db.SaveChangesAsync();
         var controller = new AdminApplicationRoleGrantsController(db, provider.GetRequiredService<AdminAuditWriter>(),
             provider.GetRequiredService<SecurityEventWriter>(), TestGrants.Create(provider))

@@ -6,13 +6,15 @@ internal sealed class RegisteredApplicationRole
 
     public required string ApplicationKey { get; init; }
     public required string RoleKey { get; init; }
-    public required string DisplayName { get; init; }
+    public required string DisplayName { get; set; }
+    public string? Description { get; set; }
     public bool Protected { get; init; }
     public List<RegisteredApplicationRoleResource> Resources { get; } = [];
 }
 
 internal sealed class RegisteredApplicationRoleResource
 {
+    internal const string PrimaryKey = "PK_panda_application_role_resources";
     internal const string BindingForeignKey = "FK_application_role_resource_binding";
 
     public required string ApplicationKey { get; init; }

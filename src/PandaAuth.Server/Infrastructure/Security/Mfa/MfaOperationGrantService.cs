@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Shared;
 
 namespace PandaAuth.Server.Infrastructure.Security.Mfa;
 
@@ -24,7 +25,11 @@ public static class MfaOperations
     public const string AdminDeleteApplicationRole = "admin.applications.delete-role";
     public const string AdminSetApplicationRoleDelegation = "admin.applications.set-role-delegation";
     public const string AdminSetApplicationRoleGrant = "admin.applications.set-role-grant";
-    public const string DelegatedApplicationRoleGrant = "application-delegation.role-grant";
+    public const string AdminConfigureApplicationRoleResources = "admin.applications.configure-role-resources";
+
+    public static bool IsApplicationDelegationOperation(string operation) => operation is
+        PandaAuthApplicationDelegationApi.RoleGrantOperation or PandaAuthApplicationDelegationApi.CreateRoleOperation or
+        PandaAuthApplicationDelegationApi.EditRoleOperation;
     public const string AdminChangeApplicationStatus = "admin.applications.change-status";
     public const string AdminAssignApplicationAdministrator = "admin.applications.assign-administrator";
     public const string AdminRevokeApplicationAdministrator = "admin.applications.revoke-administrator";
@@ -46,7 +51,9 @@ public static class MfaOperations
         AdminUpdateTenantTotp, AdminUpdateRoles, AdminSetStatus, AdminResetTwoFactor, AdminDeactivate,
         AdminCreateApplication, AdminBindApplication, AdminUnbindApplication, AdminChangeApplicationStatus,
         AdminAssignApplicationAdministrator, AdminRevokeApplicationAdministrator,
-        AdminCreateApplicationRole, AdminDeleteApplicationRole, AdminSetApplicationRoleDelegation, AdminSetApplicationRoleGrant, DelegatedApplicationRoleGrant,
+        AdminCreateApplicationRole, AdminDeleteApplicationRole, AdminSetApplicationRoleDelegation, AdminSetApplicationRoleGrant,
+        AdminConfigureApplicationRoleResources, PandaAuthApplicationDelegationApi.RoleGrantOperation,
+        PandaAuthApplicationDelegationApi.CreateRoleOperation, PandaAuthApplicationDelegationApi.EditRoleOperation,
         AdminUpdateRedirectUris, AdminUpdatePermissions, AdminRotateSecret,
         AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
@@ -57,7 +64,9 @@ public static class MfaOperations
     [
         AdminUpdateTenantTotp, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         AdminAssignApplicationAdministrator, AdminRevokeApplicationAdministrator,
-        AdminCreateApplicationRole, AdminDeleteApplicationRole, AdminSetApplicationRoleDelegation, AdminSetApplicationRoleGrant, DelegatedApplicationRoleGrant,
+        AdminCreateApplicationRole, AdminDeleteApplicationRole, AdminSetApplicationRoleDelegation, AdminSetApplicationRoleGrant,
+        AdminConfigureApplicationRoleResources, PandaAuthApplicationDelegationApi.RoleGrantOperation,
+        PandaAuthApplicationDelegationApi.CreateRoleOperation, PandaAuthApplicationDelegationApi.EditRoleOperation,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
     ];
 

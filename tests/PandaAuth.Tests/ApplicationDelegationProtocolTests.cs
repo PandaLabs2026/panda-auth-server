@@ -36,6 +36,14 @@ public sealed class ApplicationDelegationProtocolTests
             db.RegisteredApplicationRoles.AddRange(
                 new() { ApplicationKey = "reporting", RoleKey = "viewer", DisplayName = "Viewer" },
                 new() { ApplicationKey = "reporting", RoleKey = "owner", DisplayName = "Owner", Protected = true });
+            db.RegisteredApplicationBindings.Add(new()
+            {
+                ApplicationKey = "reporting", Kind = RegisteredApplicationBinding.Resource, Identifier = "reports-api",
+            });
+            db.RegisteredApplicationRoleResources.Add(new()
+            {
+                ApplicationKey = "reporting", RoleKey = "viewer", Audience = "reports-api",
+            });
             db.RegisteredApplicationRoleDelegations.Add(new()
             {
                 ApplicationKey = "reporting", Subject = fixture.UserId, RoleKey = "viewer",
@@ -56,6 +64,68 @@ public sealed class ApplicationDelegationProtocolTests
         Assert.Equal("viewer", Assert.Single(content.RootElement.GetProperty("roles").EnumerateArray()).GetProperty("roleKey").GetString());
         using var other = await browser.GetAsync(PandaAuthApplicationDelegationApi.Session + "?applicationKey=billing");
         Assert.Equal(HttpStatusCode.Forbidden, other.StatusCode);
+        var definition = new ApplicationDelegationRoleDefinitionRequest("reporting", "reviewer", "Reviewer", "Reviews reports");
+        using var createChallenge = await browser.PostAsJsonAsync(PandaAuthApplicationDelegationApi.RoleDefinitions, definition);
+        Assert.Equal(HttpStatusCode.Forbidden, createChallenge.StatusCode);
+        Assert.Equal("true", Assert.Single(createChallenge.Headers.GetValues("X-Panda-Mfa-Grant-Required")));
+        using var crossApplication = await browser.PostAsJsonAsync(PandaAuthApplicationDelegationApi.RoleDefinitions, definition with { ApplicationKey = "billing" });
+        Assert.Equal(HttpStatusCode.Forbidden, crossApplication.StatusCode);
+        Assert.False(crossApplication.Headers.Contains("X-Panda-Mfa-Grant-Required"));
+        using var protectedEdit = await browser.PatchAsJsonAsync(PandaAuthApplicationDelegationApi.RoleDefinitions, definition with { RoleKey = "owner" });
+        Assert.Equal(HttpStatusCode.Forbidden, protectedEdit.StatusCode);
+        Assert.False(protectedEdit.Headers.Contains("X-Panda-Mfa-Grant-Required"));
+
+        async Task<HttpResponseMessage> SaveDefinition(HttpMethod method, string operation, ApplicationDelegationRoleDefinitionRequest input)
+        {
+            await using (var db = fixture.Context())
+            {
+                var factor = await db.TotpFactors.SingleAsync(item => item.UserId == fixture.UserId);
+                factor.LastAcceptedTimeStep = null;
+                await db.SaveChangesAsync();
+            }
+            using var requestForProof = new HttpRequestMessage(method, PandaAuthApplicationDelegationApi.RoleDefinitions)
+            {
+                Content = JsonContent.Create(input),
+            };
+            using var required = await browser.SendAsync(requestForProof);
+            Assert.Equal("true", Assert.Single(required.Headers.GetValues("X-Panda-Mfa-Grant-Required")));
+            using var challenge = JsonDocument.Parse(await required.Content.ReadAsStringAsync());
+            Assert.Equal(operation, challenge.RootElement.GetProperty("operation").GetString());
+            var parameters = challenge.RootElement.GetProperty("parameters");
+            Assert.Equal(input.Description, parameters.GetProperty("description").GetString());
+            using var issued = await browser.PostAsJsonAsync(PandaAuthApplicationDelegationApi.MfaGrants, new
+            {
+                operation,
+                targetId = input.ApplicationKey,
+                parameters,
+                totpCode = fixture.CurrentTotpCode(),
+                currentPassword = fixture.AdminPassword,
+            });
+            Assert.Equal(HttpStatusCode.OK, issued.StatusCode);
+            using var grant = JsonDocument.Parse(await issued.Content.ReadAsStringAsync());
+            using var request = new HttpRequestMessage(method, PandaAuthApplicationDelegationApi.RoleDefinitions)
+            {
+                Content = JsonContent.Create(input),
+            };
+            request.Headers.Add("X-Panda-Mfa-Grant", grant.RootElement.GetProperty("grantId").GetString());
+            return await browser.SendAsync(request);
+        }
+
+        using var created = await SaveDefinition(HttpMethod.Post, PandaAuthApplicationDelegationApi.CreateRoleOperation, definition);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        using var provisionallyGranted = await browser.PutAsJsonAsync(PandaAuthApplicationDelegationApi.RoleGrants,
+            new AdminSetApplicationRoleGrantRequest("reporting", recipient.Id, "reviewer", true));
+        Assert.Equal(HttpStatusCode.Forbidden, provisionallyGranted.StatusCode);
+        using var edited = await SaveDefinition(HttpMethod.Patch, PandaAuthApplicationDelegationApi.EditRoleOperation,
+            definition with { DisplayName = "Report reviewer", Description = null });
+        Assert.Equal(HttpStatusCode.NoContent, edited.StatusCode);
+        using var afterEdit = await browser.GetAsync(PandaAuthApplicationDelegationApi.Session + "?applicationKey=reporting");
+        var catalog = await afterEdit.Content.ReadFromJsonAsync<ApplicationDelegationSession>();
+        var ordinary = Assert.Single(catalog!.OrdinaryRoles!, role => role.RoleKey == "reviewer");
+        Assert.Equal("Report reviewer", ordinary.DisplayName);
+        Assert.Null(ordinary.Description);
+        Assert.False(ordinary.ResourcesConfigured);
+        Assert.DoesNotContain(catalog.OrdinaryRoles!, role => role.RoleKey == "owner");
         using var lookup = await browser.GetAsync(PandaAuthApplicationDelegationApi.Account + "?applicationKey=reporting&query=report-recipient");
         Assert.Equal(HttpStatusCode.OK, lookup.StatusCode);
         using var found = JsonDocument.Parse(await lookup.Content.ReadAsStringAsync());
@@ -123,9 +193,17 @@ public sealed class ApplicationDelegationProtocolTests
         Assert.Equal(HttpStatusCode.Forbidden, disabled.StatusCode);
         Assert.False(disabled.Headers.Contains("X-Panda-Mfa-Grant-Required"));
 
+        using var disabledDefinition = await browser.PatchAsJsonAsync(PandaAuthApplicationDelegationApi.RoleDefinitions, definition);
+        Assert.Equal(HttpStatusCode.Forbidden, disabledDefinition.StatusCode);
+        Assert.False(disabledDefinition.Headers.Contains("X-Panda-Mfa-Grant-Required"));
+
         await using (var db = fixture.Context())
         {
             Assert.Equal(recipient.Id, (await db.RegisteredApplicationRoleGrants.SingleAsync()).Subject);
+            Assert.True(await db.AdminAuditLogs.AnyAsync(entry =>
+                entry.Action == AdminAuditAction.ApplicationCreateRole && entry.ActorUserId == fixture.UserId));
+            Assert.True(await db.AdminAuditLogs.AnyAsync(entry =>
+                entry.Action == AdminAuditAction.ApplicationEditRole && entry.ActorUserId == fixture.UserId));
             db.RegisteredApplicationAdministrators.Remove(await db.RegisteredApplicationAdministrators.SingleAsync());
             await db.SaveChangesAsync();
         }

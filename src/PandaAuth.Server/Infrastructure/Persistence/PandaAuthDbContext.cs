@@ -121,6 +121,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.Property(x => x.ApplicationKey).HasMaxLength(63);
             entity.Property(x => x.RoleKey).HasMaxLength(63);
             entity.Property(x => x.DisplayName).HasMaxLength(100);
+            entity.Property(x => x.Description).HasMaxLength(300);
             entity.HasOne<RegisteredApplication>().WithMany().HasForeignKey(x => x.ApplicationKey);
         });
 

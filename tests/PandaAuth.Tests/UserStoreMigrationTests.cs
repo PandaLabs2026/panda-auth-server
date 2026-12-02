@@ -247,6 +247,43 @@ public class UserStoreMigrationTests
         Assert.Equal(2, await db.RegisteredApplicationRoles.CountAsync());
     }
 
+    [PostgresFact]
+    public async Task ApplicationRoleDescriptions_PreservesPreexistingRoleAndItsResource()
+    {
+        await using var fixture = await TestDatabase.CreateAsync();
+        await using var db = fixture.Context();
+        var previous = db.Database.GetMigrations().Single(name => name.EndsWith("_ApplicationRoleGrants", StringComparison.Ordinal));
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync(previous);
+        await db.Database.ExecuteSqlRawAsync("""
+            INSERT INTO panda_registered_applications ("Key", "DisplayName", "AdminUrl", "Status", "Revision")
+              VALUES ('reporting', 'Reports', 'https://reports.example/admin', 'draft', gen_random_uuid());
+            INSERT INTO panda_application_bindings ("ApplicationKey", "Kind", "Identifier")
+              VALUES ('reporting', 'resource', 'reports-api');
+            INSERT INTO panda_application_roles ("ApplicationKey", "RoleKey", "DisplayName", "Protected")
+              VALUES ('reporting', 'reviewer', 'Reviewer', false);
+            INSERT INTO panda_application_role_resources ("ApplicationKey", "RoleKey", "Audience", "Kind")
+              VALUES ('reporting', 'reviewer', 'reports-api', 'resource');
+            """);
+
+        await db.Database.MigrateAsync();
+        var role = await db.RegisteredApplicationRoles.Include(item => item.Resources).SingleAsync();
+        Assert.Null(role.Description);
+        Assert.Equal("reports-api", Assert.Single(role.Resources).Audience);
+        role.Description = "Reviews reports";
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        Assert.Equal("Reviews reports", (await db.RegisteredApplicationRoles.SingleAsync()).Description);
+
+        db.ChangeTracker.Clear();
+        await migrator.MigrateAsync(previous);
+        await db.Database.MigrateAsync();
+        var roundTrip = await db.RegisteredApplicationRoles.Include(item => item.Resources).SingleAsync();
+        Assert.Equal("Reviewer", roundTrip.DisplayName);
+        Assert.Equal("reports-api", Assert.Single(roundTrip.Resources).Audience);
+        Assert.Null(roundTrip.Description);
+    }
+
     [Fact]
     public void ModelSnapshotMatchesRuntimeModel()
     {

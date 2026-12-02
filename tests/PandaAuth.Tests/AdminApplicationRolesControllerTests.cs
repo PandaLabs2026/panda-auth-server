@@ -50,6 +50,27 @@ public sealed class AdminApplicationRolesControllerTests
             return await controller.SetDelegation(new(app, candidate.Id, key, allowed), ct);
         }
 
+        db.RegisteredApplicationRoles.Add(new()
+        {
+            ApplicationKey = "reporting", RoleKey = "reviewer", DisplayName = "Reviewer", Description = "Pending binding",
+        });
+        await db.SaveChangesAsync();
+        var resourceSetup = new AdminConfigureApplicationRoleResourcesRequest("reporting", "reviewer", ["reports-api"]);
+        async Task<IActionResult> Configure(string audience)
+        {
+            await TestGrants.AuthorizeAsync(provider, controller, "admin.applications.configure-role-resources", "reporting",
+                new Dictionary<string, string?> { ["roleKey"] = "reviewer",
+                    ["resources"] = System.Text.Json.JsonSerializer.Serialize(new[] { audience }) });
+            return await controller.ConfigureResources(resourceSetup with { Resources = [audience] }, ct);
+        }
+
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await Set("reporting", "reviewer", true)).StatusCode);
+        Assert.Equal(400, Assert.IsAssignableFrom<ObjectResult>(await Configure("billing-api")).StatusCode);
+        Assert.IsType<NoContentResult>(await Configure("reports-api"));
+        Assert.Equal(409, Assert.IsAssignableFrom<ObjectResult>(await Configure("reports-api")).StatusCode);
+        Assert.IsType<NoContentResult>(await Set("reporting", "reviewer", true));
+        Assert.IsType<NoContentResult>(await Set("reporting", "reviewer", false));
+
         Assert.Equal(400, Assert.IsAssignableFrom<ObjectResult>(await Create("reporting", "admin", "billing-api")).StatusCode);
         Assert.Equal(201, Assert.IsAssignableFrom<ObjectResult>(await Create("reporting", "admin", "reports-api")).StatusCode);
         Assert.Equal(201, Assert.IsAssignableFrom<ObjectResult>(await Create("billing", "admin", "billing-api")).StatusCode);
