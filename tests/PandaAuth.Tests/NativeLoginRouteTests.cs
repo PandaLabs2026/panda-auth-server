@@ -358,15 +358,29 @@ public sealed class NativeLoginRouteTests
         }
     }
 
-    [PostgresFact]
-    public async Task Dedicated_native_resource_is_separate_from_the_read_only_client()
+    [PostgresTheory]
+    [InlineData("consumer")]
+    [InlineData("password")]
+    [InlineData("totp")]
+    [InlineData("exchange")]
+    [InlineData("introspection")]
+    public async Task Dedicated_native_resource_is_separate_from_the_read_only_client(string admissionStage)
     {
+        const string unapprovedSubject = "53a0cb4c-0438-4026-8c0f-57c7e7a84309";
+        var requirePilotAdmission = admissionStage != "consumer";
         const string resource = "Auth:NativeLogin:ResourceAccess:";
         const string apiScope = "fixture.native.api";
         const string resourceClient = "native-resource-fixture";
         var settings = PilotSettings();
         settings[resource + "Enabled"] = "true";
         settings[resource + "ClientId"] = resourceClient;
+        const string subjectKey = PilotConfig + "AllowedSubjectsJson";
+        settings.Remove(PilotConfig + "AllowedSubjects:0");
+        var approvedSubjects = JsonSerializer.Serialize(new[] { PilotSubject });
+        var unapprovedSubjects = JsonSerializer.Serialize(new[] { unapprovedSubject });
+        settings[subjectKey] = approvedSubjects;
+        if (requirePilotAdmission)
+            settings[resource + "RequirePilotSubjectAdmission"] = "true";
         settings[resource + "Revision"] = Guid.NewGuid().ToString("D");
         settings[resource + "Scope"] = apiScope;
         settings[resource + "Audiences:0"] = PandeskCustomerRead.Audience;
@@ -408,6 +422,16 @@ public sealed class NativeLoginRouteTests
             ["nonce"] = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32)),
             ["step"] = "password", ["username"] = "security-admin", ["password"] = fixture.AdminPassword,
         };
+        var configuration = fixture.Host.Services.GetRequiredService<IConfiguration>();
+        if (admissionStage is "consumer" or "password")
+            configuration[subjectKey] = unapprovedSubjects;
+        if (admissionStage == "password")
+        {
+            using var denied = await client.PostAsync(Path, new FormUrlEncodedContent(fields));
+            Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
+            configuration[subjectKey] = approvedSubjects;
+        }
+
         using var started = await client.PostAsync(Path, new FormUrlEncodedContent(fields));
         Assert.Equal(HttpStatusCode.Accepted, started.StatusCode);
         var pending = await started.Content.ReadFromJsonAsync<JsonElement>();
@@ -421,7 +445,15 @@ public sealed class NativeLoginRouteTests
         using var wrongChallenge = await client.PostAsync(Path, new FormUrlEncodedContent(verify));
         Assert.Equal(HttpStatusCode.Conflict, wrongChallenge.StatusCode);
         verify["client_id"] = resourceClient;
+        if (admissionStage == "totp") configuration[subjectKey] = unapprovedSubjects;
         using var verified = await client.PostAsync(Path, new FormUrlEncodedContent(verify));
+        if (admissionStage == "totp")
+        {
+            Assert.Equal(HttpStatusCode.Conflict, verified.StatusCode);
+            var rejected = await verified.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.False(rejected.TryGetProperty("authorization_code", out _));
+            return;
+        }
         Assert.Equal(HttpStatusCode.OK, verified.StatusCode);
         var approval = await verified.Content.ReadFromJsonAsync<JsonElement>();
 
@@ -430,9 +462,17 @@ public sealed class NativeLoginRouteTests
             ["grant_type"] = GrantTypes.AuthorizationCode, ["client_id"] = resourceClient, ["redirect_uri"] = callback,
             ["code"] = approval.GetProperty("authorization_code").GetString()!, ["code_verifier"] = verifier,
         };
+        if (admissionStage == "exchange") configuration[subjectKey] = unapprovedSubjects;
         using var exchanged = await client.PostAsync("/connect/token", new FormUrlEncodedContent(exchange));
-        Assert.Equal(HttpStatusCode.OK, exchanged.StatusCode);
         var tokens = await exchanged.Content.ReadFromJsonAsync<JsonElement>();
+        if (admissionStage == "exchange")
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, exchanged.StatusCode);
+            Assert.Equal(Errors.InvalidGrant, tokens.GetProperty("error").GetString());
+            Assert.False(tokens.TryGetProperty("access_token", out _));
+            return;
+        }
+        Assert.Equal(HttpStatusCode.OK, exchanged.StatusCode);
         Assert.False(tokens.TryGetProperty("refresh_token", out _));
         var introspect = new Dictionary<string, string>
         {
@@ -446,7 +486,22 @@ public sealed class NativeLoginRouteTests
         Assert.Contains(apiScope, issuedScopes);
         Assert.DoesNotContain(PandeskCustomerRead.Scope, issuedScopes);
 
-        fixture.Host.Services.GetRequiredService<IConfiguration>()[resource + "Enabled"] = "false";
+        Assert.False(claims.TryGetProperty(NativeLoginRoute.PilotRevisionClaim, out _));
+        if (admissionStage == "introspection")
+        {
+            configuration[subjectKey] = unapprovedSubjects;
+            using var rejected = await client.PostAsync("/connect/introspect", new FormUrlEncodedContent(introspect));
+            Assert.False((await rejected.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("active").GetBoolean());
+        }
+        configuration[subjectKey] = approvedSubjects;
+        if (!requirePilotAdmission)
+        {
+            configuration[resource + "RequirePilotSubjectAdmission"] = "true";
+            using var rejected = await client.PostAsync("/connect/introspect", new FormUrlEncodedContent(introspect));
+            Assert.False((await rejected.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("active").GetBoolean());
+            configuration[resource + "RequirePilotSubjectAdmission"] = null;
+        }
+        configuration[resource + "Enabled"] = "false";
         using var inactive = await client.PostAsync("/connect/introspect", new FormUrlEncodedContent(introspect));
         Assert.False((await inactive.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("active").GetBoolean());
         using var closed = await client.PostAsync(Path, new FormUrlEncodedContent(fields));
