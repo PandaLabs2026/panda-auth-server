@@ -19,6 +19,7 @@ using PandaAuth.Server.Infrastructure.Messaging;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Features.Authorization;
+using PandaAuth.Server.Features.ApplicationQualifications;
 using PandaAuth.Server.Features.ApplicationDelegation;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
@@ -426,6 +427,15 @@ static async Task RunServerAsync(string[] args)
     builder.Services.AddScoped<AdminAuditWriter>();
     builder.Services.AddScoped<SecurityEventWriter>();
     builder.Services.AddScoped<ClaimsPolicyService>();
+    builder.Services.AddSingleton(isMigrateCommand
+        ? new ApplicationQualificationRegistry(null, [])
+        : ApplicationQualificationRegistry.Load(builder.Configuration, authOptions.Issuer));
+    builder.Services.AddHttpClient<ApplicationQualificationClient>()
+        .RemoveAllLoggers()
+        .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
+        });
     builder.Services.AddScoped<ApplicationRoleClaims>();
     builder.Services.AddScoped<ExternalIdentityService>();
     builder.Services.AddScoped<SessionSecurityService>();

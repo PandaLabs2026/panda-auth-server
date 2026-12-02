@@ -7,6 +7,7 @@ using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Admin;
 using PandaAuth.Server.Features.Authorization;
 using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Features.ApplicationQualifications;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
 using PandaAuth.Shared;
@@ -82,11 +83,13 @@ public sealed partial class ApplicationDelegationController(
                 PandaAuthApplicationDelegationApi.RoleGrantOperation, change.ApplicationKey, Parameters(change), ct) is { } denied)
             return denied;
 
-        var result = await new ApplicationRoleGrantWriter(db, audit).ChangeAsync(application, change.Subject,
+        var result = await new ApplicationRoleGrantWriter(db, audit, HttpContext.RequestServices.GetService<ApplicationQualificationClient>()).ChangeAsync(application, change.Subject,
             change.RoleKey, change.Granted, User, HttpContext.Connection.RemoteIpAddress?.ToString(), ct);
         return result switch
         {
             ApplicationRoleGrantWriter.Result.Ineligible => StatusCode(403),
+            ApplicationRoleGrantWriter.Result.QualificationRequired => Problem(statusCode: 409, title: "当前账号缺少有效的应用成员资格。"),
+            ApplicationRoleGrantWriter.Result.QualificationUnavailable => Problem(statusCode: 503, title: "暂时无法核验应用成员资格。"),
             ApplicationRoleGrantWriter.Result.Conflict => Problem(statusCode: 409, title: "应用已被修改，请刷新后重试。"),
             _ => NoContent(),
         };

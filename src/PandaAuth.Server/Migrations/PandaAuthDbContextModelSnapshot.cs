@@ -1145,6 +1145,13 @@ namespace PandaAuth.Server.Migrations
                         .HasMaxLength(63)
                         .HasColumnType("character varying(63)");
 
+                    b.Property<Guid?>("QualificationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("QualificationProvider")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.HasKey("ApplicationKey", "Subject", "RoleKey")
                         .HasName("PK_panda_application_role_grants");
 
@@ -1152,7 +1159,10 @@ namespace PandaAuth.Server.Migrations
 
                     b.HasIndex("ApplicationKey", "RoleKey");
 
-                    b.ToTable("panda_application_role_grants", (string)null);
+                    b.ToTable("panda_application_role_grants", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_application_role_grant_qualification", " (\"QualificationId\" IS NULL) = (\"QualificationProvider\" IS NULL) ");
+                        });
                 });
 
             modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRoleResource", b =>

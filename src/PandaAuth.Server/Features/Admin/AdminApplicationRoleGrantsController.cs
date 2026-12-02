@@ -5,6 +5,7 @@ using OpenIddict.Abstractions;
 using OpenIddict.Validation.AspNetCore;
 using PandaAuth.Server.Features.Authorization;
 using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Features.ApplicationQualifications;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
 using PandaAuth.Shared;
@@ -55,11 +56,13 @@ public sealed class AdminApplicationRoleGrantsController(
         if (granted && !await db.RegisteredApplicationRoleResources.AnyAsync(resource =>
                 resource.ApplicationKey == key && resource.RoleKey == roleKey, ct))
             return Problem(statusCode: 409, title: "请先为应用角色配置适用 API 资源。");
-        var result = await new ApplicationRoleGrantWriter(db, audit).ChangeAsync(application,
+        var result = await new ApplicationRoleGrantWriter(db, audit, HttpContext.RequestServices.GetService<ApplicationQualificationClient>()).ChangeAsync(application,
             subject, roleKey, granted, User, HttpContext.Connection.RemoteIpAddress?.ToString(), ct);
         return result switch
         {
             ApplicationRoleGrantWriter.Result.Ineligible => Problem(statusCode: 400, title: "请选择邮箱已确认的有效账号。"),
+            ApplicationRoleGrantWriter.Result.QualificationRequired => Problem(statusCode: 409, title: "当前账号缺少有效的应用成员资格。"),
+            ApplicationRoleGrantWriter.Result.QualificationUnavailable => Problem(statusCode: 503, title: "暂时无法核验应用成员资格。"),
             ApplicationRoleGrantWriter.Result.Conflict => Problem(statusCode: 409, title: "应用已被修改，请刷新后重试。"),
             _ => NoContent(),
         };

@@ -158,11 +158,13 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
 
         builder.Entity<RegisteredApplicationRoleGrant>(entity =>
         {
-            entity.ToTable("panda_application_role_grants");
+            entity.ToTable("panda_application_role_grants", table => table.HasCheckConstraint(
+                "CK_application_role_grant_qualification", """ ("QualificationId" IS NULL) = ("QualificationProvider" IS NULL) """));
             entity.HasKey(x => new { x.ApplicationKey, x.Subject, x.RoleKey }).HasName(RegisteredApplicationRoleGrant.PrimaryKey);
             entity.Property(x => x.ApplicationKey).HasMaxLength(63);
             entity.Property(x => x.RoleKey).HasMaxLength(63);
             entity.Property(x => x.Subject).HasMaxLength(450);
+            entity.Property(x => x.QualificationProvider).HasMaxLength(64);
             entity.HasOne<RegisteredApplicationRole>().WithMany()
                 .HasForeignKey(x => new { x.ApplicationKey, x.RoleKey })
                 .HasConstraintName("FK_application_role_grant_role");

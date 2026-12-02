@@ -7,4 +7,6 @@ internal sealed class RegisteredApplicationRoleGrant
     public required string ApplicationKey { get; init; }
     public required string RoleKey { get; init; }
     public required string Subject { get; init; }
+    public Guid? QualificationId { get; set; }
+    public string? QualificationProvider { get; set; }
 }

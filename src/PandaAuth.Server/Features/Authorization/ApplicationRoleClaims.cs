@@ -3,6 +3,7 @@ using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.ApplicationQualifications;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Shared;
 using static OpenIddict.Abstractions.OpenIddictConstants;
@@ -10,7 +11,7 @@ using static OpenIddict.Abstractions.OpenIddictConstants;
 namespace PandaAuth.Server.Features.Authorization;
 
 internal sealed class ApplicationRoleClaims(PandaAuthDbContext db, IOpenIddictApplicationManager applications,
-    IOpenIddictScopeManager scopes)
+    IOpenIddictScopeManager scopes, ApplicationQualificationRegistry qualifications)
 {
     internal const string ClientRecordClaim = "panda:application_role_client_record";
     private static readonly TimeSpan MaximumLifetime = TimeSpan.FromMinutes(10);
@@ -64,7 +65,7 @@ internal sealed class ApplicationRoleClaims(PandaAuthDbContext db, IOpenIddictAp
     {
         // A single database statement reads application state, ownership and the current grant
         // together. The role-resource foreign key constrains every matching audience to this app.
-        return await (
+        var roles = await (
             from binding in db.RegisteredApplicationBindings.AsNoTracking()
             join application in db.RegisteredApplications on binding.ApplicationKey equals application.Key
             join grant in db.RegisteredApplicationRoleGrants on application.Key equals grant.ApplicationKey
@@ -72,10 +73,12 @@ internal sealed class ApplicationRoleClaims(PandaAuthDbContext db, IOpenIddictAp
             where binding.Kind == RegisteredApplicationBinding.Client && binding.Identifier == clientId
                 && binding.ClientRecordId == clientRecordId && application.Status == RegisteredApplication.EnabledStatus
                 && user.Id == subject && user.Status == UserStatus.Active && user.EmailConfirmed
+                && grant.QualificationId == null && grant.QualificationProvider == null
                 && db.RegisteredApplicationRoleResources.Count(resource => resource.ApplicationKey == application.Key
                     && resource.RoleKey == grant.RoleKey && audiences.Contains(resource.Audience)) == audiences.Length
             orderby grant.RoleKey
             select application.Key + "/" + grant.RoleKey).ToListAsync(ct);
-
+        roles.RemoveAll(qualifications.RequiresQualification);
+        return roles;
     }
 }

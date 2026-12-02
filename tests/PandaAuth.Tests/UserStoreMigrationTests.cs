@@ -284,6 +284,45 @@ public class UserStoreMigrationTests
         Assert.Null(roundTrip.Description);
     }
 
+    [PostgresFact]
+    public async Task ApplicationRoleQualifications_RetainsOrdinaryGrantAcrossMigration()
+    {
+        await using var fixture = await TestDatabase.CreateAsync();
+        await using var db = fixture.Context();
+        var previous = db.Database.GetMigrations().Single(name => name.EndsWith("_ApplicationRoleDescriptions", StringComparison.Ordinal));
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync(previous);
+        var account = new PandaUser { UserName = "fixture-reviewer", EmailConfirmed = true };
+        db.Users.Add(account);
+        db.RegisteredApplications.Add(new()
+        {
+            Key = "sample", DisplayName = "Sample", AdminUrl = "https://sample.example.test/admin",
+        });
+        db.RegisteredApplicationRoles.Add(new() { ApplicationKey = "sample", RoleKey = "viewer", DisplayName = "Viewer" });
+        await db.SaveChangesAsync();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO panda_application_role_grants ("ApplicationKey", "RoleKey", "Subject")
+            VALUES ('sample', 'viewer', {account.Id});
+            """);
+
+        await db.Database.MigrateAsync();
+        var grant = await db.RegisteredApplicationRoleGrants.SingleAsync();
+        Assert.Null(grant.QualificationId);
+        Assert.Null(grant.QualificationProvider);
+        grant.QualificationId = Guid.NewGuid();
+        grant.QualificationProvider = new string('a', 64);
+        await db.SaveChangesAsync();
+
+        db.ChangeTracker.Clear();
+        await migrator.MigrateAsync(previous);
+        await db.Database.MigrateAsync();
+        var afterRoundTrip = await db.RegisteredApplicationRoleGrants.SingleAsync();
+        Assert.Equal(account.Id, afterRoundTrip.Subject);
+        Assert.Equal("viewer", afterRoundTrip.RoleKey);
+        Assert.Null(afterRoundTrip.QualificationId);
+        Assert.Null(afterRoundTrip.QualificationProvider);
+    }
+
     [Fact]
     public void ModelSnapshotMatchesRuntimeModel()
     {

@@ -3,42 +3,74 @@ using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Admin;
+using PandaAuth.Server.Features.ApplicationQualifications;
+using OpenIddict.Abstractions;
+using static OpenIddict.Abstractions.OpenIddictConstants;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
 
 namespace PandaAuth.Server.Features.Authorization;
 
-internal sealed class ApplicationRoleGrantWriter(PandaAuthDbContext db, AdminAuditWriter audit)
+internal sealed class ApplicationRoleGrantWriter(PandaAuthDbContext db, AdminAuditWriter audit,
+    ApplicationQualificationClient? qualifications = null)
 {
-    internal enum Result { Saved, Ineligible, Conflict }
+    internal enum Result { Saved, Ineligible, QualificationRequired, QualificationUnavailable, Conflict }
 
     public async Task<Result> ChangeAsync(RegisteredApplication application, string subject, string roleKey,
         bool granted, ClaimsPrincipal actor, string? ipAddress, CancellationToken ct)
     {
         var key = application.Key;
         var existing = await db.RegisteredApplicationRoleGrants.FindAsync([key, subject, roleKey], ct);
-        if ((existing is not null) == granted) return Result.Saved;
-
+        var previous = existing is not null;
+        var previousQualificationId = existing?.QualificationId;
+        Guid? qualificationId = null;
         if (granted)
         {
-            if (!await db.Users.AnyAsync(user => user.Id == subject && user.Status == UserStatus.Active && user.EmailConfirmed, ct))
-                return Result.Ineligible;
-            db.RegisteredApplicationRoleGrants.Add(new RegisteredApplicationRoleGrant
+            var binding = qualifications?.ForRole(key, roleKey);
+            if (binding is null && existing is not null)
+                return existing.QualificationId is null ? Result.Saved : Result.QualificationUnavailable;
+            if (!await EligibleAsync(subject, ct)) return Result.Ineligible;
+
+            string? provider = null;
+            if (binding is not null)
             {
-                ApplicationKey = key, Subject = subject, RoleKey = roleKey,
-            });
+                if (actor.GetClaims(Claims.Issuer) is not [var issuer] || issuer != qualifications!.Issuer ||
+                    !await db.RegisteredApplicationRoles.AnyAsync(role => role.ApplicationKey == key
+                        && role.RoleKey == roleKey && role.Protected, ct))
+                    return Result.QualificationRequired;
+
+                var lookup = await qualifications.FindAsync(binding, subject, ct);
+                if (lookup.Status != ApplicationQualificationClient.Status.Available)
+                    return lookup.Status == ApplicationQualificationClient.Status.NotEligible
+                        ? Result.QualificationRequired : Result.QualificationUnavailable;
+                if (!await EligibleAsync(subject, ct)) return Result.Ineligible;
+
+                qualificationId = lookup.Id;
+                provider = qualifications.Fingerprint(binding);
+                if (existing?.QualificationId == qualificationId && existing?.QualificationProvider == provider)
+                    return Result.Saved;
+            }
+
+            if (existing is null)
+            {
+                existing = new RegisteredApplicationRoleGrant { ApplicationKey = key, Subject = subject, RoleKey = roleKey };
+                db.RegisteredApplicationRoleGrants.Add(existing);
+            }
+            existing.QualificationId = qualificationId;
+            existing.QualificationProvider = provider;
         }
         else
         {
-            db.RegisteredApplicationRoleGrants.Remove(existing!);
+            if (existing is null) return Result.Saved;
+            db.RegisteredApplicationRoleGrants.Remove(existing);
         }
 
         application.Revision = Guid.NewGuid();
         try
         {
             await audit.RecordAsync(AdminAuditing.Entry(actor, AdminAuditAction.ApplicationSetRoleGrant,
-                "application", key, new { subject, roleKey, previous = !granted, granted }, ipAddress), ct);
+                "application", key, new { subject, roleKey, previous, granted, previousQualificationId, qualificationId }, ipAddress), ct);
             return Result.Saved;
         }
         catch (DbUpdateConcurrencyException)
@@ -52,4 +84,6 @@ internal sealed class ApplicationRoleGrantWriter(PandaAuthDbContext db, AdminAud
             return Result.Conflict;
         }
     }
+    private Task<bool> EligibleAsync(string subject, CancellationToken ct) =>
+        db.Users.AnyAsync(user => user.Id == subject && user.Status == UserStatus.Active && user.EmailConfirmed, ct);
 }
