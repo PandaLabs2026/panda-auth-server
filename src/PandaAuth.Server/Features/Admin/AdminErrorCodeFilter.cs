@@ -52,10 +52,20 @@ public sealed class AdminErrorCodeFilter : IActionFilter
         ["应用 Admin 地址须为不含凭据、查询参数或片段的绝对 HTTPS URL。"] = "application.admin_url_invalid",
         ["应用标识已存在。"] = "application.key_exists",
         ["绑定类型或标识无效。"] = "application.binding_invalid",
-        ["只有草稿应用可以调整绑定。"] = "application.binding_draft_required",
         ["系统管理客户端和资源不可绑定。"] = "application.binding_reserved",
         ["客户端或 API 资源尚未登记。"] = "application.binding_unregistered",
         ["客户端或资源已绑定。"] = "application.binding_conflict",
+        ["请先停用应用再调整绑定。"] = "application.binding_draft_required",
+        ["应用已被修改，请刷新后重试。"] = "application.revision_conflict",
+        ["应用目标状态无效。"] = "application.state_invalid",
+        ["当前应用状态不允许此操作。"] = "application.state_conflict",
+        ["应用管理员标识无效。"] = "application.administrator_invalid",
+        ["此账号已是应用管理员。"] = "application.administrator_exists",
+        ["请选择邮箱已确认的有效账号。"] = "application.administrator_ineligible",
+        ["启用前至少绑定一个 OIDC 客户端。"] = "application.client_required",
+        ["绑定的客户端已发生变化，请重新绑定。"] = "application.client_stale",
+        ["绑定的 API 资源已发生变化，请重新绑定。"] = "application.resource_stale",
+        ["启用前至少指定一名有效应用管理员。"] = "application.administrator_required",
     };
 
     public void OnActionExecuting(ActionExecutingContext context) { }

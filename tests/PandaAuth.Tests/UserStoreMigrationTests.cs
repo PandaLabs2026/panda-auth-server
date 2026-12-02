@@ -87,7 +87,7 @@ public class UserStoreMigrationTests
         var previous = migrations[applicationMigration - 1];
         var migrator = db.GetService<IMigrator>();
         await migrator.MigrateAsync(previous);
-        await migrator.MigrateAsync(migrations[applicationMigration]);
+        await db.Database.MigrateAsync();
 
         db.RegisteredApplications.Add(new RegisteredApplication
         {
@@ -146,6 +146,48 @@ public class UserStoreMigrationTests
         Assert.Equal(PostgresErrorCodes.UniqueViolation, error.SqlState);
         Assert.Equal(RegisteredApplicationBinding.PrimaryKey, error.ConstraintName);
         Assert.Equal("one", (await db.RegisteredApplicationBindings.AsNoTracking().SingleAsync()).ApplicationKey);
+    }
+
+    [PostgresFact]
+    public async Task ApplicationLifecycle_RejectsStaleBindingAndAuditAfterConcurrentActivation()
+    {
+        await using var fixture = await TestDatabase.CreateAsync();
+        await using var winner = fixture.Context();
+        var migrations = winner.Database.GetMigrations().ToList();
+        var lifecycle = migrations.FindIndex(name => name.EndsWith("_ApplicationLifecycle", StringComparison.Ordinal));
+        Assert.True(lifecycle > 0);
+        var migrator = winner.GetService<IMigrator>();
+        await migrator.MigrateAsync(migrations[lifecycle - 1]);
+        await winner.Database.ExecuteSqlRawAsync("""
+            INSERT INTO panda_registered_applications ("Key", "DisplayName", "AdminUrl", "Status")
+            VALUES ('reporting', 'Reporting', 'https://reports.example/admin', 'draft')
+            """);
+        await migrator.MigrateAsync(migrations[lifecycle]);
+        var activated = await winner.RegisteredApplications.SingleAsync();
+        Assert.Equal(Guid.Empty, activated.Revision);
+
+        await using var stale = fixture.Context();
+        var edited = await stale.RegisteredApplications.SingleAsync();
+        stale.RegisteredApplicationBindings.Add(new RegisteredApplicationBinding
+        {
+            ApplicationKey = "reporting", Kind = RegisteredApplicationBinding.Resource, Identifier = "reports-api",
+        });
+        edited.Revision = Guid.NewGuid();
+
+        activated.Status = RegisteredApplication.EnabledStatus;
+        activated.Revision = Guid.NewGuid();
+        await winner.SaveChangesAsync();
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() =>
+            new AdminAuditWriter(stale).RecordAsync(new AdminAuditLog
+            {
+                ActorUserId = "stale-admin", Action = "application.bind",
+                TargetType = "application", TargetId = "reporting",
+            }));
+
+        Assert.Empty(await winner.RegisteredApplicationBindings.AsNoTracking().ToListAsync());
+        Assert.Empty(await winner.AdminAuditLogs.AsNoTracking().ToListAsync());
+        Assert.Equal(RegisteredApplication.EnabledStatus,
+            (await winner.RegisteredApplications.AsNoTracking().SingleAsync()).Status);
     }
 
     [Fact]

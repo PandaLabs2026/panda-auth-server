@@ -14,6 +14,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     public DbSet<ProfileRateLimit> ProfileRateLimits => Set<ProfileRateLimit>();
     internal DbSet<RegisteredApplication> RegisteredApplications => Set<RegisteredApplication>();
     internal DbSet<RegisteredApplicationBinding> RegisteredApplicationBindings => Set<RegisteredApplicationBinding>();
+    internal DbSet<RegisteredApplicationAdministrator> RegisteredApplicationAdministrators => Set<RegisteredApplicationAdministrator>();
     public DbSet<PandaRole> Roles => Set<PandaRole>();
     public DbSet<PandaUserRole> UserRoles => Set<PandaUserRole>();
     public DbSet<LoginLog> LoginLogs => Set<LoginLog>();
@@ -74,12 +75,14 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
 
         builder.Entity<RegisteredApplication>(entity =>
         {
-            entity.ToTable("panda_registered_applications");
+            entity.ToTable("panda_registered_applications", table =>
+                table.HasCheckConstraint("CK_registered_application_status", """ "Status" IN ('draft', 'enabled', 'disabled') """));
             entity.HasKey(x => x.Key).HasName(RegisteredApplication.PrimaryKey);
             entity.Property(x => x.Key).HasMaxLength(63);
             entity.Property(x => x.DisplayName).HasMaxLength(100);
             entity.Property(x => x.AdminUrl).HasMaxLength(2048);
             entity.Property(x => x.Status).HasMaxLength(16);
+            entity.Property(x => x.Revision).IsConcurrencyToken();
         });
 
         builder.Entity<RegisteredApplicationBinding>(entity =>
@@ -94,6 +97,16 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.Property(x => x.Identifier).HasMaxLength(512);
             entity.Property(x => x.ApplicationKey).HasMaxLength(63);
             entity.HasOne<RegisteredApplication>().WithMany().HasForeignKey(x => x.ApplicationKey);
+        });
+
+        builder.Entity<RegisteredApplicationAdministrator>(entity =>
+        {
+            entity.ToTable("panda_application_administrators");
+            entity.HasKey(x => new { x.ApplicationKey, x.Subject }).HasName(RegisteredApplicationAdministrator.PrimaryKey);
+            entity.Property(x => x.ApplicationKey).HasMaxLength(63);
+            entity.Property(x => x.Subject).HasMaxLength(450);
+            entity.HasOne<RegisteredApplication>().WithMany().HasForeignKey(x => x.ApplicationKey);
+            entity.HasOne<PandaUser>().WithMany().HasForeignKey(x => x.Subject);
         });
 
         builder.Entity<PandaUser>(entity =>

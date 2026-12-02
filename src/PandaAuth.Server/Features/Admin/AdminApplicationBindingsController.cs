@@ -65,8 +65,8 @@ public sealed class AdminApplicationBindingsController(
 
         var application = await db.RegisteredApplications.FindAsync([key], ct);
         if (application is null) return NotFound();
-        if (application.Status != RegisteredApplication.DraftStatus)
-            return Problem(statusCode: 409, title: "只有草稿应用可以调整绑定。");
+        if (application.Status == RegisteredApplication.EnabledStatus)
+            return Problem(statusCode: 409, title: "请先停用应用再调整绑定。");
 
         var binding = await db.RegisteredApplicationBindings.FindAsync([kind, identifier], ct);
         var summary = new AdminApplicationBinding(kind, identifier);
@@ -102,15 +102,16 @@ public sealed class AdminApplicationBindingsController(
             db.RegisteredApplicationBindings.Remove(binding);
         }
 
+        application.Revision = Guid.NewGuid();
         try
         {
             await audit.RecordAsync(AdminAuditing.Entry(User,
                 add ? AdminAuditAction.ApplicationBind : AdminAuditAction.ApplicationUnbind,
                 "application", key, summary, HttpContext.Connection.RemoteIpAddress?.ToString()), ct);
         }
-        catch (DbUpdateConcurrencyException) when (!add)
+        catch (DbUpdateConcurrencyException)
         {
-            return NotFound();
+            return Problem(statusCode: 409, title: "应用已被修改，请刷新后重试。");
         }
         catch (DbUpdateException error) when (add && error.InnerException is PostgresException
             { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: RegisteredApplicationBinding.PrimaryKey })

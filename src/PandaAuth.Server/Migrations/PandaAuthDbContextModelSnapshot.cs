@@ -1018,6 +1018,10 @@ namespace PandaAuth.Server.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)");
 
+                    b.Property<Guid>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -1026,7 +1030,28 @@ namespace PandaAuth.Server.Migrations
                     b.HasKey("Key")
                         .HasName("PK_panda_registered_applications");
 
-                    b.ToTable("panda_registered_applications", (string)null);
+                    b.ToTable("panda_registered_applications", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_registered_application_status", " \"Status\" IN ('draft', 'enabled', 'disabled') ");
+                        });
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationAdministrator", b =>
+                {
+                    b.Property<string>("ApplicationKey")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<string>("Subject")
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.HasKey("ApplicationKey", "Subject")
+                        .HasName("PK_panda_application_administrators");
+
+                    b.HasIndex("Subject");
+
+                    b.ToTable("panda_application_administrators", (string)null);
                 });
 
             modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationBinding", b =>
@@ -1400,6 +1425,21 @@ namespace PandaAuth.Server.Migrations
                     b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
                         .WithMany()
                         .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationAdministrator", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.RegisteredApplication", null)
+                        .WithMany()
+                        .HasForeignKey("ApplicationKey")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
+                        .WithMany()
+                        .HasForeignKey("Subject")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

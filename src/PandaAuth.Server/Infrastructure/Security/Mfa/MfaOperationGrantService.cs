@@ -20,6 +20,9 @@ public static class MfaOperations
     public const string AdminCreateApplication = "admin.applications.create";
     public const string AdminBindApplication = "admin.applications.bind";
     public const string AdminUnbindApplication = "admin.applications.unbind";
+    public const string AdminChangeApplicationStatus = "admin.applications.change-status";
+    public const string AdminAssignApplicationAdministrator = "admin.applications.assign-administrator";
+    public const string AdminRevokeApplicationAdministrator = "admin.applications.revoke-administrator";
     public const string AdminUpdateRedirectUris = "admin.clients.update-redirect-uris";
     public const string AdminUpdatePermissions = "admin.clients.update-permissions";
     public const string AdminRotateSecret = "admin.clients.rotate-secret";
@@ -36,7 +39,8 @@ public static class MfaOperations
     private static readonly HashSet<string> All =
     [
         AdminUpdateTenantTotp, AdminUpdateRoles, AdminSetStatus, AdminResetTwoFactor, AdminDeactivate,
-        AdminCreateApplication, AdminBindApplication, AdminUnbindApplication,
+        AdminCreateApplication, AdminBindApplication, AdminUnbindApplication, AdminChangeApplicationStatus,
+        AdminAssignApplicationAdministrator, AdminRevokeApplicationAdministrator,
         AdminUpdateRedirectUris, AdminUpdatePermissions, AdminRotateSecret,
         AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
@@ -46,6 +50,7 @@ public static class MfaOperations
     private static readonly HashSet<string> PasswordRequiredOperations =
     [
         AdminUpdateTenantTotp, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
+        AdminAssignApplicationAdministrator, AdminRevokeApplicationAdministrator,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
     ];
 
