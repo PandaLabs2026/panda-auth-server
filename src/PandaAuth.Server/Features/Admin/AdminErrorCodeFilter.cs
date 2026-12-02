@@ -60,6 +60,7 @@ public sealed class AdminErrorCodeFilter : IActionFilter
         ["角色只能使用当前应用已绑定的 API 资源。"] = "application.role_resources",
         ["应用角色标识无效。"] = "application.role_key_invalid",
         ["角色委派参数无效。"] = "application.role_delegation_invalid",
+        ["角色授予参数无效。"] = "application.role_grant_invalid",
         ["受保护的应用角色不可委派。"] = "application.role_protected",
         ["此资源仍被应用角色使用。"] = "application.resource_in_role",
         ["请先停用应用再调整绑定。"] = "application.binding_draft_required",

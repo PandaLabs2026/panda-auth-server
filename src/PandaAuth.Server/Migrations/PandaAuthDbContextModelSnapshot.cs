@@ -1127,6 +1127,30 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("panda_application_role_delegations", (string)null);
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRoleGrant", b =>
+                {
+                    b.Property<string>("ApplicationKey")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<string>("Subject")
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.Property<string>("RoleKey")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.HasKey("ApplicationKey", "Subject", "RoleKey")
+                        .HasName("PK_panda_application_role_grants");
+
+                    b.HasIndex("Subject");
+
+                    b.HasIndex("ApplicationKey", "RoleKey");
+
+                    b.ToTable("panda_application_role_grants", (string)null);
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRoleResource", b =>
                 {
                     b.Property<string>("ApplicationKey")
@@ -1548,6 +1572,23 @@ namespace PandaAuth.Server.Migrations
                         .HasForeignKey("ApplicationKey", "Subject")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRoleGrant", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
+                        .WithMany()
+                        .HasForeignKey("Subject")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("FK_application_role_grant_subject");
+
+                    b.HasOne("PandaAuth.Server.Domain.RegisteredApplicationRole", null)
+                        .WithMany()
+                        .HasForeignKey("ApplicationKey", "RoleKey")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("FK_application_role_grant_role");
                 });
 
             modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRoleResource", b =>

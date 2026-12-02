@@ -23,6 +23,7 @@ public static class MfaOperations
     public const string AdminCreateApplicationRole = "admin.applications.create-role";
     public const string AdminDeleteApplicationRole = "admin.applications.delete-role";
     public const string AdminSetApplicationRoleDelegation = "admin.applications.set-role-delegation";
+    public const string AdminSetApplicationRoleGrant = "admin.applications.set-role-grant";
     public const string AdminChangeApplicationStatus = "admin.applications.change-status";
     public const string AdminAssignApplicationAdministrator = "admin.applications.assign-administrator";
     public const string AdminRevokeApplicationAdministrator = "admin.applications.revoke-administrator";
@@ -44,7 +45,7 @@ public static class MfaOperations
         AdminUpdateTenantTotp, AdminUpdateRoles, AdminSetStatus, AdminResetTwoFactor, AdminDeactivate,
         AdminCreateApplication, AdminBindApplication, AdminUnbindApplication, AdminChangeApplicationStatus,
         AdminAssignApplicationAdministrator, AdminRevokeApplicationAdministrator,
-        AdminCreateApplicationRole, AdminDeleteApplicationRole, AdminSetApplicationRoleDelegation,
+        AdminCreateApplicationRole, AdminDeleteApplicationRole, AdminSetApplicationRoleDelegation, AdminSetApplicationRoleGrant,
         AdminUpdateRedirectUris, AdminUpdatePermissions, AdminRotateSecret,
         AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
@@ -55,7 +56,7 @@ public static class MfaOperations
     [
         AdminUpdateTenantTotp, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         AdminAssignApplicationAdministrator, AdminRevokeApplicationAdministrator,
-        AdminCreateApplicationRole, AdminDeleteApplicationRole, AdminSetApplicationRoleDelegation,
+        AdminCreateApplicationRole, AdminDeleteApplicationRole, AdminSetApplicationRoleDelegation, AdminSetApplicationRoleGrant,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
     ];
 

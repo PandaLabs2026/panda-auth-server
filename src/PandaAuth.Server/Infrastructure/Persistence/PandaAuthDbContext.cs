@@ -18,6 +18,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     internal DbSet<RegisteredApplicationRole> RegisteredApplicationRoles => Set<RegisteredApplicationRole>();
     internal DbSet<RegisteredApplicationRoleResource> RegisteredApplicationRoleResources => Set<RegisteredApplicationRoleResource>();
     internal DbSet<RegisteredApplicationRoleDelegation> RegisteredApplicationRoleDelegations => Set<RegisteredApplicationRoleDelegation>();
+    internal DbSet<RegisteredApplicationRoleGrant> RegisteredApplicationRoleGrants => Set<RegisteredApplicationRoleGrant>();
     public DbSet<PandaRole> Roles => Set<PandaRole>();
     public DbSet<PandaUserRole> UserRoles => Set<PandaUserRole>();
     public DbSet<LoginLog> LoginLogs => Set<LoginLog>();
@@ -152,6 +153,20 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
                 .HasForeignKey(x => new { x.ApplicationKey, x.Subject });
             entity.HasOne<RegisteredApplicationRole>().WithMany()
                 .HasForeignKey(x => new { x.ApplicationKey, x.RoleKey });
+        });
+
+        builder.Entity<RegisteredApplicationRoleGrant>(entity =>
+        {
+            entity.ToTable("panda_application_role_grants");
+            entity.HasKey(x => new { x.ApplicationKey, x.Subject, x.RoleKey }).HasName(RegisteredApplicationRoleGrant.PrimaryKey);
+            entity.Property(x => x.ApplicationKey).HasMaxLength(63);
+            entity.Property(x => x.RoleKey).HasMaxLength(63);
+            entity.Property(x => x.Subject).HasMaxLength(450);
+            entity.HasOne<RegisteredApplicationRole>().WithMany()
+                .HasForeignKey(x => new { x.ApplicationKey, x.RoleKey })
+                .HasConstraintName("FK_application_role_grant_role");
+            entity.HasOne<PandaUser>().WithMany().HasForeignKey(x => x.Subject)
+                .HasConstraintName("FK_application_role_grant_subject");
         });
 
         builder.Entity<PandaUser>(entity =>

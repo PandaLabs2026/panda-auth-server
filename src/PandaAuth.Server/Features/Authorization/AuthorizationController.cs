@@ -200,6 +200,8 @@ public sealed class AuthorizationController(
             return InvalidNativeScope();
         if (isPilotClient) NativeLoginRoute.SetPilotRevision(principal, native!.PilotRevision!);
         dedicated?.Mark(principal);
+        await HttpContext.RequestServices.GetRequiredService<ApplicationRoleClaims>()
+            .AddAsync(principal, authResult.Principal!, request, user.Id, HttpContext.RequestAborted);
         return SignIn(principal, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
 

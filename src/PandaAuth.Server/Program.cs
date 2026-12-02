@@ -418,6 +418,7 @@ static async Task RunServerAsync(string[] args)
     builder.Services.AddScoped<AdminAuditWriter>();
     builder.Services.AddScoped<SecurityEventWriter>();
     builder.Services.AddScoped<ClaimsPolicyService>();
+    builder.Services.AddScoped<ApplicationRoleClaims>();
     builder.Services.AddScoped<ExternalIdentityService>();
     builder.Services.AddScoped<SessionSecurityService>();
     builder.Services.AddScoped<SessionRevocationService>();
