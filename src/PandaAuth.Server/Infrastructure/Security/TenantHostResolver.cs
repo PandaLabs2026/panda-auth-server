@@ -63,11 +63,11 @@ public sealed class TenantHostResolver(TenantRoutingOptions options) : ITenantHo
 
 public sealed class TenantRedirectPolicy
 {
-    internal async Task<bool> AllowsRegisteredLoopbackAsync(TenantContext tenant, string? clientId, Uri redirectUri,
+    internal async Task<bool> AllowsRegisteredWebCallbackAsync(TenantContext tenant, string? clientId, Uri redirectUri,
         IOpenIddictApplicationManager applications, CancellationToken cancellationToken = default)
     {
         if (tenant.CanonicalHost != "t0000-auth.pandacloud.cc" || tenant.State != TenantRouteState.Ready
-            || clientId is null || !LoopbackWebRegistrationCommand.IsCanonicalCallback(redirectUri))
+            || clientId is null || T0000WebRegistrationCommand.CallbackRegistrationProperty(redirectUri) is not { } property)
             return false;
 
         var application = await applications.FindByClientIdAsync(clientId, cancellationToken);
@@ -75,7 +75,7 @@ public sealed class TenantRedirectPolicy
             return false;
 
         var properties = await applications.GetPropertiesAsync(application, cancellationToken);
-        if (!properties.TryGetValue(LoopbackWebRegistrationCommand.RegistrationProperty, out var registration)
+        if (!properties.TryGetValue(property, out var registration)
             || registration.ValueKind != JsonValueKind.True
             || await applications.GetApplicationTypeAsync(application, cancellationToken) != ApplicationTypes.Web
             || !await applications.HasClientTypeAsync(application, ClientTypes.Confidential, cancellationToken)

@@ -33,7 +33,7 @@ public sealed class LoopbackWebRegistrationTests
     {
         using var writer = new StringWriter();
         var host = new HostApplicationBuilder(new HostApplicationBuilderSettings { EnvironmentName = environment, DisableDefaults = true });
-        var code = await LoopbackWebRegistrationCommand.RunAsync(args, config, host.Environment, writer);
+        var code = await T0000WebRegistrationCommand.RunAsync(args, config, host.Environment, writer);
         var result = writer.ToString();
         Assert.DoesNotContain(TestSecret, result);
         Assert.DoesNotContain("Password=", result, StringComparison.OrdinalIgnoreCase);
@@ -72,11 +72,63 @@ public sealed class LoopbackWebRegistrationTests
         Assert.Contains("profile_invalid", result.Result);
     }
 
+    private const string HostedCommand = "--register-t0000-tenant-web-only";
+    private const string HostedCallback = "https://t0000-fixture.pandacloud.cc/oidc/callback";
+
+    private static IConfiguration HostedSettings(string connection, string callback) =>
+        new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = "https://t0000-auth.pandacloud.cc/",
+            ["Auth:TenantWebRegistration:Enabled"] = "true",
+            ["Auth:TenantWebRegistration:ClientId"] = "fixture-hosted-web",
+            ["Auth:TenantWebRegistration:DisplayName"] = "Hosted Fixture",
+            ["Auth:TenantWebRegistration:RedirectUri"] = callback,
+            ["Auth:TenantWebRegistration:ClientSecret"] = TestSecret,
+            ["ConnectionStrings:Migration"] = connection,
+        }).Build();
+
+    [Theory]
+    [InlineData("https://t0042-fixture.pandacloud.cc/oidc/callback")]
+    [InlineData("https://t0000-fixture.pandacloud.cc.example.invalid/oidc/callback")]
+    [InlineData("https://localhost:47129/oidc/callback")]
+    [InlineData("http://t0000-fixture.pandacloud.cc/oidc/callback")]
+    [InlineData("https://t0000-fixture.pandacloud.cc:443/oidc/callback")]
+    [InlineData("https://t0000-fixture.pandacloud.cc/oidc/callback?return=elsewhere")]
+    public async Task Hosted_command_rejects_other_tenants_and_noncanonical_callbacks(string callback)
+    {
+        var result = await Run(HostedSettings("Host=invalid;Database=unused", callback), Environments.Production, HostedCommand);
+        Assert.Equal(2, result.Code);
+        Assert.Contains("profile_invalid", result.Result);
+    }
+
+    [PostgresFact]
+    public async Task Hosted_registration_is_exact_and_only_works_for_the_owning_tenant()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var config = HostedSettings(db.Database.GetConnectionString()!, HostedCallback);
+        var created = await Run(config, Environments.Development, HostedCommand);
+        Assert.Equal(0, created.Code);
+        Assert.Contains("\"created\"", created.Result);
+        Assert.Contains("\"matched\"", (await Run(config, Environments.Development, HostedCommand)).Result);
+        var apps = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        var own = new TenantContext(TenantId.Parse("t0000"), TenantProduct.PandaAuth, null,
+            "t0000-auth.pandacloud.cc", 1, TenantRouteState.Ready);
+        var other = new TenantContext(TenantId.Parse("t0042"), TenantProduct.PandaAuth, null,
+            "t0042-auth.pandacloud.cc", 1, TenantRouteState.Ready);
+        var policy = new TenantRedirectPolicy();
+        Assert.False(policy.IsAllowed(own, new Uri(HostedCallback)));
+        Assert.True(await policy.AllowsRegisteredWebCallbackAsync(own, "fixture-hosted-web", new Uri(HostedCallback), apps));
+        Assert.False(await policy.AllowsRegisteredWebCallbackAsync(own, "fixture-hosted-web", new Uri(HostedCallback + "/bad"), apps));
+        Assert.False(await policy.AllowsRegisteredWebCallbackAsync(other, "fixture-hosted-web", new Uri(HostedCallback), apps));
+    }
+
     [Fact]
     public async Task Rejects_mixed_arguments_before_processing_configuration()
     {
         var args = new[] { Command, "--migrate" };
-        Assert.True(LoopbackWebRegistrationCommand.IsRequested(args));
+        Assert.True(T0000WebRegistrationCommand.IsRequested(args));
         var result = await Run(Settings(""), Environments.Production, args);
         Assert.Equal(2, result.Code);
         Assert.Contains("command_invalid", result.Result);
@@ -119,8 +171,8 @@ public sealed class LoopbackWebRegistrationTests
         var zoned = new TenantContext(TenantId.Parse("t0000"), TenantProduct.PandaAuth, "s001",
             "t0000-auth.s001.pandacloud.cc", 1, TenantRouteState.Ready);
         var policy = new TenantRedirectPolicy();
-        Assert.True(await policy.AllowsRegisteredLoopbackAsync(apex, Id, new Uri(Callback), apps));
-        Assert.False(await policy.AllowsRegisteredLoopbackAsync(apex, "fixture-unregistered", new Uri(Callback), apps));
+        Assert.True(await policy.AllowsRegisteredWebCallbackAsync(apex, Id, new Uri(Callback), apps));
+        Assert.False(await policy.AllowsRegisteredWebCallbackAsync(apex, "fixture-unregistered", new Uri(Callback), apps));
         await apps.CreateAsync(new OpenIddictApplicationDescriptor
         {
             ClientId = "fixture-without-registration-marker",
@@ -130,10 +182,10 @@ public sealed class LoopbackWebRegistrationTests
             RedirectUris = { new Uri(Callback) },
             Requirements = { Requirements.Features.ProofKeyForCodeExchange },
         });
-        Assert.False(await policy.AllowsRegisteredLoopbackAsync(apex, "fixture-without-registration-marker", new Uri(Callback), apps));
-        Assert.False(await policy.AllowsRegisteredLoopbackAsync(apex, Id, new Uri(Callback + "/other"), apps));
-        Assert.False(await policy.AllowsRegisteredLoopbackAsync(otherTenant, Id, new Uri(Callback), apps));
-        Assert.False(await policy.AllowsRegisteredLoopbackAsync(zoned, Id, new Uri(Callback), apps));
+        Assert.False(await policy.AllowsRegisteredWebCallbackAsync(apex, "fixture-without-registration-marker", new Uri(Callback), apps));
+        Assert.False(await policy.AllowsRegisteredWebCallbackAsync(apex, Id, new Uri(Callback + "/other"), apps));
+        Assert.False(await policy.AllowsRegisteredWebCallbackAsync(otherTenant, Id, new Uri(Callback), apps));
+        Assert.False(await policy.AllowsRegisteredWebCallbackAsync(zoned, Id, new Uri(Callback), apps));
 
         var descriptor = new OpenIddictApplicationDescriptor();
         await apps.PopulateAsync(descriptor, app);

@@ -217,7 +217,7 @@ public class ManagementClientsControllerTests
         {
             ClientId = clientId,
             ClientType = ClientTypes.Public,
-            Properties = { [LoopbackWebRegistrationCommand.RegistrationProperty] = JsonSerializer.SerializeToElement(true) },
+            Properties = { [T0000WebRegistrationCommand.RegistrationProperty] = JsonSerializer.SerializeToElement(true) },
         });
 
         Assert.Equal(400, Assert.IsType<ObjectResult>(await controller.Update(clientId,

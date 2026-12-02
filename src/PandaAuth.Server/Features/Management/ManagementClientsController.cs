@@ -41,8 +41,12 @@ public sealed partial class ManagementClientsController(
     /// </summary>
     private static readonly HashSet<string> ReservedClientIds = new(FirstPartyClients.All, StringComparer.Ordinal);
 
-    private async Task<bool> IsHostRegisteredAsync(object application) =>
-        (await applications.GetPropertiesAsync(application)).ContainsKey(LoopbackWebRegistrationCommand.RegistrationProperty);
+    private async Task<bool> IsHostRegisteredAsync(object application)
+    {
+        var properties = await applications.GetPropertiesAsync(application);
+        return properties.ContainsKey(T0000WebRegistrationCommand.RegistrationProperty)
+            || properties.ContainsKey(T0000WebRegistrationCommand.HostedRegistrationProperty);
+    }
 
     private ObjectResult ReservedClient(string clientId) =>
         Problem(statusCode: StatusCodes.Status400BadRequest, title: "保留客户端",
