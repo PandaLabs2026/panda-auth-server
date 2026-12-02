@@ -13,6 +13,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     public DbSet<ProfileContactChallenge> ProfileContactChallenges => Set<ProfileContactChallenge>();
     public DbSet<ProfileRateLimit> ProfileRateLimits => Set<ProfileRateLimit>();
     internal DbSet<RegisteredApplication> RegisteredApplications => Set<RegisteredApplication>();
+    internal DbSet<RegisteredApplicationBinding> RegisteredApplicationBindings => Set<RegisteredApplicationBinding>();
     public DbSet<PandaRole> Roles => Set<PandaRole>();
     public DbSet<PandaUserRole> UserRoles => Set<PandaUserRole>();
     public DbSet<LoginLog> LoginLogs => Set<LoginLog>();
@@ -79,6 +80,20 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.Property(x => x.DisplayName).HasMaxLength(100);
             entity.Property(x => x.AdminUrl).HasMaxLength(2048);
             entity.Property(x => x.Status).HasMaxLength(16);
+        });
+
+        builder.Entity<RegisteredApplicationBinding>(entity =>
+        {
+            entity.ToTable("panda_application_bindings", table =>
+                table.HasCheckConstraint("CK_application_binding_kind", """
+                    ("Kind" = 'client' AND "ClientRecordId" IS NOT NULL)
+                    OR ("Kind" = 'resource' AND "ClientRecordId" IS NULL)
+                    """));
+            entity.HasKey(x => new { x.Kind, x.Identifier }).HasName(RegisteredApplicationBinding.PrimaryKey);
+            entity.Property(x => x.Kind).HasMaxLength(16);
+            entity.Property(x => x.Identifier).HasMaxLength(512);
+            entity.Property(x => x.ApplicationKey).HasMaxLength(63);
+            entity.HasOne<RegisteredApplication>().WithMany().HasForeignKey(x => x.ApplicationKey);
         });
 
         builder.Entity<PandaUser>(entity =>

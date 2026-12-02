@@ -51,6 +51,11 @@ public sealed class AdminErrorCodeFilter : IActionFilter
         ["应用名称须为 1 至 100 个字符。"] = "application.name_invalid",
         ["应用 Admin 地址须为不含凭据、查询参数或片段的绝对 HTTPS URL。"] = "application.admin_url_invalid",
         ["应用标识已存在。"] = "application.key_exists",
+        ["绑定类型或标识无效。"] = "application.binding_invalid",
+        ["只有草稿应用可以调整绑定。"] = "application.binding_draft_required",
+        ["系统管理客户端和资源不可绑定。"] = "application.binding_reserved",
+        ["客户端或 API 资源尚未登记。"] = "application.binding_unregistered",
+        ["客户端或资源已绑定。"] = "application.binding_conflict",
     };
 
     public void OnActionExecuting(ActionExecutingContext context) { }

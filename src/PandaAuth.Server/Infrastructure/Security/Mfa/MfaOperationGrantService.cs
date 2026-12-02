@@ -18,6 +18,8 @@ public static class MfaOperations
     public const string AdminResetTwoFactor = "admin.users.reset-2fa";
     public const string AdminDeactivate = "admin.users.deactivate";
     public const string AdminCreateApplication = "admin.applications.create";
+    public const string AdminBindApplication = "admin.applications.bind";
+    public const string AdminUnbindApplication = "admin.applications.unbind";
     public const string AdminUpdateRedirectUris = "admin.clients.update-redirect-uris";
     public const string AdminUpdatePermissions = "admin.clients.update-permissions";
     public const string AdminRotateSecret = "admin.clients.rotate-secret";
@@ -34,7 +36,8 @@ public static class MfaOperations
     private static readonly HashSet<string> All =
     [
         AdminUpdateTenantTotp, AdminUpdateRoles, AdminSetStatus, AdminResetTwoFactor, AdminDeactivate,
-        AdminCreateApplication, AdminUpdateRedirectUris, AdminUpdatePermissions, AdminRotateSecret,
+        AdminCreateApplication, AdminBindApplication, AdminUnbindApplication,
+        AdminUpdateRedirectUris, AdminUpdatePermissions, AdminRotateSecret,
         AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
     ];

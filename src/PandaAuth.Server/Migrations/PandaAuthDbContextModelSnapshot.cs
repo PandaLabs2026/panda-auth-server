@@ -1029,6 +1029,35 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("panda_registered_applications", (string)null);
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationBinding", b =>
+                {
+                    b.Property<string>("Kind")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("Identifier")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<string>("ApplicationKey")
+                        .IsRequired()
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<string>("ClientRecordId")
+                        .HasColumnType("text");
+
+                    b.HasKey("Kind", "Identifier")
+                        .HasName("PK_panda_application_bindings");
+
+                    b.HasIndex("ApplicationKey");
+
+                    b.ToTable("panda_application_bindings", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_application_binding_kind", "(\"Kind\" = 'client' AND \"ClientRecordId\" IS NOT NULL)\nOR (\"Kind\" = 'resource' AND \"ClientRecordId\" IS NULL)");
+                        });
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.SecurityEvent", b =>
                 {
                     b.Property<long>("Id")
@@ -1371,6 +1400,15 @@ namespace PandaAuth.Server.Migrations
                     b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
                         .WithMany()
                         .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationBinding", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.RegisteredApplication", null)
+                        .WithMany()
+                        .HasForeignKey("ApplicationKey")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

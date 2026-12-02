@@ -121,6 +121,33 @@ public class UserStoreMigrationTests
         Assert.DoesNotContain(migrations[applicationMigration], await db.Database.GetAppliedMigrationsAsync());
     }
 
+    [PostgresFact]
+    public async Task ApplicationBindingsMigration_EnforcesUniqueOwnershipAcrossApplications()
+    {
+        await using var fixture = await TestDatabase.CreateAsync();
+        await using var db = fixture.Context();
+        await db.Database.MigrateAsync();
+        db.RegisteredApplications.AddRange(
+            new RegisteredApplication { Key = "one", DisplayName = "One", AdminUrl = "https://one.example/admin" },
+            new RegisteredApplication { Key = "two", DisplayName = "Two", AdminUrl = "https://two.example/admin" });
+        db.RegisteredApplicationBindings.Add(new RegisteredApplicationBinding
+        {
+            ApplicationKey = "one", Kind = RegisteredApplicationBinding.Resource, Identifier = "test-api",
+        });
+        await db.SaveChangesAsync();
+
+        await using var competitor = fixture.Context();
+        competitor.RegisteredApplicationBindings.Add(new RegisteredApplicationBinding
+        {
+            ApplicationKey = "two", Kind = RegisteredApplicationBinding.Resource, Identifier = "test-api",
+        });
+        var duplicate = await Assert.ThrowsAsync<DbUpdateException>(() => competitor.SaveChangesAsync());
+        var error = Assert.IsType<PostgresException>(duplicate.InnerException);
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, error.SqlState);
+        Assert.Equal(RegisteredApplicationBinding.PrimaryKey, error.ConstraintName);
+        Assert.Equal("one", (await db.RegisteredApplicationBindings.AsNoTracking().SingleAsync()).ApplicationKey);
+    }
+
     [Fact]
     public void ModelSnapshotMatchesRuntimeModel()
     {
