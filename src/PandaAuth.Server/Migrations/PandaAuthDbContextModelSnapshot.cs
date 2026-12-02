@@ -1075,11 +1075,84 @@ namespace PandaAuth.Server.Migrations
                     b.HasKey("Kind", "Identifier")
                         .HasName("PK_panda_application_bindings");
 
-                    b.HasIndex("ApplicationKey");
-
                     b.ToTable("panda_application_bindings", null, t =>
                         {
                             t.HasCheckConstraint("CK_application_binding_kind", "(\"Kind\" = 'client' AND \"ClientRecordId\" IS NOT NULL)\nOR (\"Kind\" = 'resource' AND \"ClientRecordId\" IS NULL)");
+                        });
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRole", b =>
+                {
+                    b.Property<string>("ApplicationKey")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<string>("RoleKey")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<string>("DisplayName")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<bool>("Protected")
+                        .HasColumnType("boolean");
+
+                    b.HasKey("ApplicationKey", "RoleKey")
+                        .HasName("PK_panda_application_roles");
+
+                    b.ToTable("panda_application_roles", (string)null);
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRoleDelegation", b =>
+                {
+                    b.Property<string>("ApplicationKey")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<string>("Subject")
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.Property<string>("RoleKey")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.HasKey("ApplicationKey", "Subject", "RoleKey")
+                        .HasName("PK_panda_application_role_delegations");
+
+                    b.HasIndex("ApplicationKey", "RoleKey");
+
+                    b.ToTable("panda_application_role_delegations", (string)null);
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRoleResource", b =>
+                {
+                    b.Property<string>("ApplicationKey")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<string>("RoleKey")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<string>("Audience")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.HasKey("ApplicationKey", "RoleKey", "Audience");
+
+                    b.HasIndex("ApplicationKey", "Kind", "Audience");
+
+                    b.ToTable("panda_application_role_resources", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_application_role_resource_kind", " \"Kind\" = 'resource' ");
                         });
                 });
 
@@ -1453,6 +1526,47 @@ namespace PandaAuth.Server.Migrations
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRole", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.RegisteredApplication", null)
+                        .WithMany()
+                        .HasForeignKey("ApplicationKey")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRoleDelegation", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.RegisteredApplicationRole", null)
+                        .WithMany()
+                        .HasForeignKey("ApplicationKey", "RoleKey")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("PandaAuth.Server.Domain.RegisteredApplicationAdministrator", null)
+                        .WithMany()
+                        .HasForeignKey("ApplicationKey", "Subject")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRoleResource", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.RegisteredApplicationRole", null)
+                        .WithMany("Resources")
+                        .HasForeignKey("ApplicationKey", "RoleKey")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("PandaAuth.Server.Domain.RegisteredApplicationBinding", null)
+                        .WithMany()
+                        .HasForeignKey("ApplicationKey", "Kind", "Audience")
+                        .HasPrincipalKey("ApplicationKey", "Kind", "Identifier")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired()
+                        .HasConstraintName("FK_application_role_resource_binding");
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.UserProfile", b =>
                 {
                     b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
@@ -1472,6 +1586,11 @@ namespace PandaAuth.Server.Migrations
             modelBuilder.Entity("OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreAuthorization", b =>
                 {
                     b.Navigation("Tokens");
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.RegisteredApplicationRole", b =>
+                {
+                    b.Navigation("Resources");
                 });
 #pragma warning restore 612, 618
         }

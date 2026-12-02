@@ -190,6 +190,63 @@ public class UserStoreMigrationTests
             (await winner.RegisteredApplications.AsNoTracking().SingleAsync()).Status);
     }
 
+    [PostgresFact]
+    public async Task ApplicationRoleCatalog_EnforcesApplicationOwnershipAndCleansDelegationOnRevocation()
+    {
+        await using var fixture = await TestDatabase.CreateAsync();
+        await using var db = fixture.Context();
+        await db.Database.MigrateAsync();
+        db.RegisteredApplications.AddRange(
+            new RegisteredApplication { Key = "reporting", DisplayName = "Reporting", AdminUrl = "https://reports.example/admin" },
+            new RegisteredApplication { Key = "billing", DisplayName = "Billing", AdminUrl = "https://billing.example/admin" });
+        var user = new PandaUser { UserName = "operator" };
+        db.Users.Add(user);
+        db.RegisteredApplicationAdministrators.Add(new() { ApplicationKey = "reporting", Subject = user.Id });
+        db.RegisteredApplicationBindings.Add(new()
+        {
+            ApplicationKey = "billing", Kind = RegisteredApplicationBinding.Resource, Identifier = "billing-api",
+        });
+        db.RegisteredApplicationRoles.AddRange(
+            new RegisteredApplicationRole { ApplicationKey = "reporting", RoleKey = "admin", DisplayName = "Reporting admin" },
+            new RegisteredApplicationRole { ApplicationKey = "billing", RoleKey = "admin", DisplayName = "Billing admin" });
+        await db.SaveChangesAsync();
+
+        await using var crossApp = fixture.Context();
+        crossApp.RegisteredApplicationRoleResources.Add(new()
+        {
+            ApplicationKey = "reporting", RoleKey = "admin", Audience = "billing-api",
+        });
+        var rejection = await Assert.ThrowsAsync<DbUpdateException>(() => crossApp.SaveChangesAsync());
+        Assert.Equal(RegisteredApplicationRoleResource.BindingForeignKey,
+            Assert.IsType<PostgresException>(rejection.InnerException).ConstraintName);
+        db.RegisteredApplicationRoleResources.Add(new()
+        {
+            ApplicationKey = "billing", RoleKey = "admin", Audience = "billing-api",
+        });
+        await db.SaveChangesAsync();
+        crossApp.ChangeTracker.Clear();
+        crossApp.RegisteredApplicationBindings.Remove(await crossApp.RegisteredApplicationBindings.SingleAsync());
+        var resourceInUse = await Assert.ThrowsAsync<DbUpdateException>(() => crossApp.SaveChangesAsync());
+        Assert.Equal(RegisteredApplicationRoleResource.BindingForeignKey,
+            Assert.IsType<PostgresException>(resourceInUse.InnerException).ConstraintName);
+        crossApp.ChangeTracker.Clear();
+        crossApp.RegisteredApplicationRoleDelegations.Add(new()
+        {
+            ApplicationKey = "billing", RoleKey = "admin", Subject = user.Id,
+        });
+        Assert.Equal(PostgresErrorCodes.ForeignKeyViolation,
+            Assert.IsType<PostgresException>((await Assert.ThrowsAsync<DbUpdateException>(() =>
+                crossApp.SaveChangesAsync())).InnerException).SqlState);
+
+        db.RegisteredApplicationRoleDelegations.Add(new() { ApplicationKey = "reporting", RoleKey = "admin", Subject = user.Id });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        db.RegisteredApplicationAdministrators.Remove(await db.RegisteredApplicationAdministrators.SingleAsync());
+        await db.SaveChangesAsync();
+        Assert.Empty(await db.RegisteredApplicationRoleDelegations.ToListAsync());
+        Assert.Equal(2, await db.RegisteredApplicationRoles.CountAsync());
+    }
+
     [Fact]
     public void ModelSnapshotMatchesRuntimeModel()
     {

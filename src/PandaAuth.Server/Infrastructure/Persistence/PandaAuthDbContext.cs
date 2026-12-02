@@ -15,6 +15,9 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     internal DbSet<RegisteredApplication> RegisteredApplications => Set<RegisteredApplication>();
     internal DbSet<RegisteredApplicationBinding> RegisteredApplicationBindings => Set<RegisteredApplicationBinding>();
     internal DbSet<RegisteredApplicationAdministrator> RegisteredApplicationAdministrators => Set<RegisteredApplicationAdministrator>();
+    internal DbSet<RegisteredApplicationRole> RegisteredApplicationRoles => Set<RegisteredApplicationRole>();
+    internal DbSet<RegisteredApplicationRoleResource> RegisteredApplicationRoleResources => Set<RegisteredApplicationRoleResource>();
+    internal DbSet<RegisteredApplicationRoleDelegation> RegisteredApplicationRoleDelegations => Set<RegisteredApplicationRoleDelegation>();
     public DbSet<PandaRole> Roles => Set<PandaRole>();
     public DbSet<PandaUserRole> UserRoles => Set<PandaUserRole>();
     public DbSet<LoginLog> LoginLogs => Set<LoginLog>();
@@ -93,6 +96,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
                     OR ("Kind" = 'resource' AND "ClientRecordId" IS NULL)
                     """));
             entity.HasKey(x => new { x.Kind, x.Identifier }).HasName(RegisteredApplicationBinding.PrimaryKey);
+            entity.HasAlternateKey(x => new { x.ApplicationKey, x.Kind, x.Identifier });
             entity.Property(x => x.Kind).HasMaxLength(16);
             entity.Property(x => x.Identifier).HasMaxLength(512);
             entity.Property(x => x.ApplicationKey).HasMaxLength(63);
@@ -107,6 +111,47 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.Property(x => x.Subject).HasMaxLength(450);
             entity.HasOne<RegisteredApplication>().WithMany().HasForeignKey(x => x.ApplicationKey);
             entity.HasOne<PandaUser>().WithMany().HasForeignKey(x => x.Subject);
+        });
+
+        builder.Entity<RegisteredApplicationRole>(entity =>
+        {
+            entity.ToTable("panda_application_roles");
+            entity.HasKey(x => new { x.ApplicationKey, x.RoleKey }).HasName(RegisteredApplicationRole.PrimaryKey);
+            entity.Property(x => x.ApplicationKey).HasMaxLength(63);
+            entity.Property(x => x.RoleKey).HasMaxLength(63);
+            entity.Property(x => x.DisplayName).HasMaxLength(100);
+            entity.HasOne<RegisteredApplication>().WithMany().HasForeignKey(x => x.ApplicationKey);
+        });
+
+        builder.Entity<RegisteredApplicationRoleResource>(entity =>
+        {
+            entity.ToTable("panda_application_role_resources", table =>
+                table.HasCheckConstraint("CK_application_role_resource_kind", """ "Kind" = 'resource' """));
+            entity.HasKey(x => new { x.ApplicationKey, x.RoleKey, x.Audience });
+            entity.Property(x => x.ApplicationKey).HasMaxLength(63);
+            entity.Property(x => x.RoleKey).HasMaxLength(63);
+            entity.Property(x => x.Audience).HasMaxLength(512);
+            entity.Property(x => x.Kind).HasMaxLength(16);
+            entity.HasOne<RegisteredApplicationRole>().WithMany(x => x.Resources)
+                .HasForeignKey(x => new { x.ApplicationKey, x.RoleKey });
+            entity.HasOne<RegisteredApplicationBinding>().WithMany()
+                .HasForeignKey(x => new { x.ApplicationKey, x.Kind, Identifier = x.Audience })
+                .HasPrincipalKey(x => new { x.ApplicationKey, x.Kind, x.Identifier })
+                .HasConstraintName(RegisteredApplicationRoleResource.BindingForeignKey)
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+
+        builder.Entity<RegisteredApplicationRoleDelegation>(entity =>
+        {
+            entity.ToTable("panda_application_role_delegations");
+            entity.HasKey(x => new { x.ApplicationKey, x.Subject, x.RoleKey }).HasName(RegisteredApplicationRoleDelegation.PrimaryKey);
+            entity.Property(x => x.ApplicationKey).HasMaxLength(63);
+            entity.Property(x => x.Subject).HasMaxLength(450);
+            entity.Property(x => x.RoleKey).HasMaxLength(63);
+            entity.HasOne<RegisteredApplicationAdministrator>().WithMany()
+                .HasForeignKey(x => new { x.ApplicationKey, x.Subject });
+            entity.HasOne<RegisteredApplicationRole>().WithMany()
+                .HasForeignKey(x => new { x.ApplicationKey, x.RoleKey });
         });
 
         builder.Entity<PandaUser>(entity =>

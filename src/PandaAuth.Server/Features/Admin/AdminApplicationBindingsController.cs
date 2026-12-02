@@ -99,6 +99,10 @@ public sealed class AdminApplicationBindingsController(
         else
         {
             if (binding?.ApplicationKey != key) return NotFound();
+            if (kind == RegisteredApplicationBinding.Resource
+                && await db.RegisteredApplicationRoleResources.AnyAsync(roleResource =>
+                    roleResource.ApplicationKey == key && roleResource.Audience == identifier, ct))
+                return Problem(statusCode: 409, title: "此资源仍被应用角色使用。");
             db.RegisteredApplicationBindings.Remove(binding);
         }
 
@@ -117,6 +121,12 @@ public sealed class AdminApplicationBindingsController(
             { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: RegisteredApplicationBinding.PrimaryKey })
         {
             return Problem(statusCode: 409, title: "客户端或资源已绑定。");
+        }
+
+        catch (DbUpdateException error) when (!add && error.InnerException is PostgresException
+            { SqlState: PostgresErrorCodes.ForeignKeyViolation, ConstraintName: RegisteredApplicationRoleResource.BindingForeignKey })
+        {
+            return Problem(statusCode: 409, title: "此资源仍被应用角色使用。");
         }
 
         return add ? StatusCode(201, summary) : NoContent();
