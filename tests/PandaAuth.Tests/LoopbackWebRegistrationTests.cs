@@ -5,6 +5,8 @@ using Microsoft.Extensions.Hosting;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Shared;
 using Xunit;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 
@@ -109,6 +111,29 @@ public sealed class LoopbackWebRegistrationTests
         Assert.Contains("conflict", wrongSecret.Result);
         Assert.DoesNotContain(config["Auth:LoopbackWebRegistration:ClientSecret"]!, wrongSecret.Result);
         config["Auth:LoopbackWebRegistration:ClientSecret"] = TestSecret;
+
+        var apex = new TenantContext(TenantId.Parse("t0000"), TenantProduct.PandaAuth, null,
+            "t0000-auth.pandacloud.cc", 1, TenantRouteState.Ready);
+        var otherTenant = new TenantContext(TenantId.Parse("t0042"), TenantProduct.PandaAuth, null,
+            "t0042-auth.pandacloud.cc", 1, TenantRouteState.Ready);
+        var zoned = new TenantContext(TenantId.Parse("t0000"), TenantProduct.PandaAuth, "s001",
+            "t0000-auth.s001.pandacloud.cc", 1, TenantRouteState.Ready);
+        var policy = new TenantRedirectPolicy();
+        Assert.True(await policy.AllowsRegisteredLoopbackAsync(apex, Id, new Uri(Callback), apps));
+        Assert.False(await policy.AllowsRegisteredLoopbackAsync(apex, "fixture-unregistered", new Uri(Callback), apps));
+        await apps.CreateAsync(new OpenIddictApplicationDescriptor
+        {
+            ClientId = "fixture-without-registration-marker",
+            ApplicationType = ApplicationTypes.Web,
+            ClientType = ClientTypes.Confidential,
+            ClientSecret = TestSecret,
+            RedirectUris = { new Uri(Callback) },
+            Requirements = { Requirements.Features.ProofKeyForCodeExchange },
+        });
+        Assert.False(await policy.AllowsRegisteredLoopbackAsync(apex, "fixture-without-registration-marker", new Uri(Callback), apps));
+        Assert.False(await policy.AllowsRegisteredLoopbackAsync(apex, Id, new Uri(Callback + "/other"), apps));
+        Assert.False(await policy.AllowsRegisteredLoopbackAsync(otherTenant, Id, new Uri(Callback), apps));
+        Assert.False(await policy.AllowsRegisteredLoopbackAsync(zoned, Id, new Uri(Callback), apps));
 
         var descriptor = new OpenIddictApplicationDescriptor();
         await apps.PopulateAsync(descriptor, app);

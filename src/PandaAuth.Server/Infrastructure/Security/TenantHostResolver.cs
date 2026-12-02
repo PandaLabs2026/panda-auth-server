@@ -1,3 +1,6 @@
+using System.Text.Json;
+using OpenIddict.Abstractions;
+using static OpenIddict.Abstractions.OpenIddictConstants;
 using Microsoft.AspNetCore.Http;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Shared;
@@ -60,6 +63,29 @@ public sealed class TenantHostResolver(TenantRoutingOptions options) : ITenantHo
 
 public sealed class TenantRedirectPolicy
 {
+    internal async Task<bool> AllowsRegisteredLoopbackAsync(TenantContext tenant, string? clientId, Uri redirectUri,
+        IOpenIddictApplicationManager applications, CancellationToken cancellationToken = default)
+    {
+        if (tenant.CanonicalHost != "t0000-auth.pandacloud.cc" || tenant.State != TenantRouteState.Ready
+            || clientId is null || !LoopbackWebRegistrationCommand.IsCanonicalCallback(redirectUri))
+            return false;
+
+        var application = await applications.FindByClientIdAsync(clientId, cancellationToken);
+        if (application is null)
+            return false;
+
+        var properties = await applications.GetPropertiesAsync(application, cancellationToken);
+        if (!properties.TryGetValue(LoopbackWebRegistrationCommand.RegistrationProperty, out var registration)
+            || registration.ValueKind != JsonValueKind.True
+            || await applications.GetApplicationTypeAsync(application, cancellationToken) != ApplicationTypes.Web
+            || !await applications.HasClientTypeAsync(application, ClientTypes.Confidential, cancellationToken)
+            || !await applications.HasRequirementAsync(application, Requirements.Features.ProofKeyForCodeExchange, cancellationToken))
+            return false;
+
+        var callbacks = await applications.GetRedirectUrisAsync(application, cancellationToken);
+        return callbacks is [var registered] && registered == redirectUri.OriginalString;
+    }
+
     public bool IsAllowed(TenantContext context, Uri redirectUri)
     {
         ArgumentNullException.ThrowIfNull(context);
