@@ -165,6 +165,86 @@ public sealed class PandeskPilotRegistrationTests
         Assert.DoesNotContain(Secret, output.ToString());
     }
 
+    [PostgresFact]
+    public async Task Existing_quote_and_sales_registrations_survive_primary_registration_and_a_new_sales_revision()
+    {
+        const string prefix = "Auth:NativeLogin:ResourceAccess:";
+        const string quoteClient = "pandesk-t0000-quote";
+        const string quoteScope = "oasis.pandesk.api";
+        const string salesClient = "pandesk-t0000-sales-read";
+        const string salesScope = "oasis.pandesk.sales.read";
+
+        await using var fixture = await SecurityProtocolFixture.CreateAsync();
+        var environment = fixture.Host.Services.GetRequiredService<IHostEnvironment>();
+        var config = Settings(fixture.ConnectionString);
+        config[prefix + "Enabled"] = "false";
+        config[prefix + "Audiences:0"] = PandeskCustomerRead.Audience;
+        config[prefix + "Audiences:1"] = PandeskCustomerRead.IntrospectionAudience;
+
+        async Task<string> RegisterResource(string client, string grantedScope, Guid revision)
+        {
+            config[prefix + "ClientId"] = client;
+            config[prefix + "Scope"] = grantedScope;
+            config[prefix + "Revision"] = revision.ToString("D");
+            using var output = new StringWriter();
+            Assert.Equal(0, await PandeskPilotRegistrationCommand.RunAsync(
+                ["--register-native-resource-only"], config, environment, output));
+            using var receipt = JsonDocument.Parse(output.ToString());
+            var row = receipt.RootElement;
+            Assert.True(row.GetProperty("valid").GetBoolean());
+            Assert.Equal(client, row.GetProperty("clientId").GetString());
+            Assert.Equal(grantedScope, row.GetProperty("scope").GetString());
+            Assert.Equal(revision.ToString("D"), row.GetProperty("revision").GetString());
+            Assert.Equal(new[] { PandeskCustomerRead.Audience, PandeskCustomerRead.IntrospectionAudience },
+                row.GetProperty("audiences").EnumerateArray().Select(x => x.GetString()));
+            return output.ToString();
+        }
+
+        var quoteRevision = Guid.NewGuid();
+        var quoteReceipt = await RegisterResource(quoteClient, quoteScope, quoteRevision);
+        var salesRevision = Guid.NewGuid();
+        var salesReceipt = await RegisterResource(salesClient, salesScope, salesRevision);
+
+        using var before = fixture.Host.Services.CreateScope();
+        var previousApps = before.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        var previousSales = Assert.IsAssignableFrom<object>(await previousApps.FindByClientIdAsync(salesClient));
+        var previousSalesId = await previousApps.GetIdAsync(previousSales);
+
+        Assert.Equal(0, (await RegisterAsync(fixture)).ExitCode);
+        var newRevision = Guid.NewGuid();
+        var refreshedReceipt = await RegisterResource(salesClient, salesScope, newRevision);
+        Assert.NotEqual(salesReceipt, refreshedReceipt);
+        Assert.Equal(refreshedReceipt, await RegisterResource(salesClient, salesScope, newRevision));
+        Assert.Equal(quoteReceipt, await RegisterResource(quoteClient, quoteScope, quoteRevision));
+
+        using var read = fixture.Host.Services.CreateScope();
+        var apps = read.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        var scopes = read.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
+        foreach (var (clientId, scope) in new[]
+        {
+            (ClientId, PandeskCustomerRead.Scope),
+            (quoteClient, quoteScope),
+            (salesClient, salesScope),
+        })
+        {
+            var client = Assert.IsAssignableFrom<object>(await apps.FindByClientIdAsync(clientId));
+            if (clientId == salesClient)
+                Assert.Equal(previousSalesId, await apps.GetIdAsync(client));
+            Assert.True(await apps.HasClientTypeAsync(client, ClientTypes.Public));
+            Assert.True(await apps.HasRequirementAsync(client, Requirements.Features.ProofKeyForCodeExchange));
+            var permissions = await apps.GetPermissionsAsync(client);
+            Assert.Equal(new[] { Permissions.Prefixes.Scope + scope },
+                permissions.Where(permission => permission.StartsWith(Permissions.Prefixes.Scope, StringComparison.Ordinal)));
+            var grant = Assert.IsAssignableFrom<object>(await scopes.FindByNameAsync(scope));
+            Assert.Equal(new[] { PandeskCustomerRead.Audience, PandeskCustomerRead.IntrospectionAudience },
+                (await scopes.GetResourcesAsync(grant)).Order(StringComparer.Ordinal));
+        }
+
+        var introspector = Assert.IsAssignableFrom<object>(await apps.FindByClientIdAsync(PandeskCustomerRead.IntrospectionClientId));
+        Assert.Equal(new[] { Permissions.Endpoints.Introspection }, await apps.GetPermissionsAsync(introspector));
+        Assert.True(await apps.ValidateClientSecretAsync(introspector, Secret));
+    }
+
     private static IConfiguration Settings(string connection) => new ConfigurationBuilder()
         .AddInMemoryCollection(new Dictionary<string, string?>
         {
