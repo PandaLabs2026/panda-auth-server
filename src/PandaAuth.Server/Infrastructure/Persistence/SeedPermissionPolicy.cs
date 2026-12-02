@@ -15,6 +15,7 @@ internal static class SeedPermissionPolicy
         {
             [FirstPartyClients.MeWeb] = options.Me.Enabled,
             [FirstPartyClients.AdminWeb] = options.AdminWeb.Enabled,
+            [FirstPartyClients.ApplicationDelegationWeb] = options.ApplicationDelegationWeb.Enabled,
             [FirstPartyClients.OasisWeb] = options.OasisWeb.Enabled,
             [FirstPartyClients.FleetAdminWeb] = options.FleetAdminWeb.Enabled,
             [FirstPartyClients.CloudConsoleWeb] = options.CloudConsoleWeb.Enabled,

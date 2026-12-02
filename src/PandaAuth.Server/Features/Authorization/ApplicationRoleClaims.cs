@@ -28,7 +28,9 @@ internal sealed class ApplicationRoleClaims(PandaAuthDbContext db, IOpenIddictAp
 
         var audiences = principal.GetResources().Distinct(StringComparer.Ordinal).ToArray();
         var approved = ticket.GetResources().ToHashSet(StringComparer.Ordinal);
-        if (audiences.Length == 0 || !audiences.All(approved.Contains)) return;
+        if (audiences.Length == 0 || !audiences.All(approved.Contains)
+            || audiences.Any(audience => audience is PandaAuthAdminApi.Audience or PandaAuthApplicationDelegationApi.Audience))
+            return;
 
         if (requestedScopes.Length > 0)
         {

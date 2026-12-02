@@ -103,6 +103,9 @@ public static class DbSeeder
                 postLogoutSuffix: "callback/logout/pandaauth");
         }
 
+        if (options.Seed.ApplicationDelegationWeb.Enabled)
+            await SeedApplicationDelegationWebAsync(applications, scopes, reconciliation, logger, db, options);
+
         // Oasis 不挂在 PandaAuth 租户路由下（独立产品域），不参与租户回调展开；
         // 权限集用裁剪版（无 roles scope、无 Introspection 端点）。
         if (options.Seed.OasisWeb.Enabled)
@@ -627,6 +630,70 @@ public static class DbSeeder
         if (existing is null) await scopes.CreateAsync(descriptor);
         else await scopes.UpdateAsync(existing, descriptor);
     }
+
+    private static async Task SeedApplicationDelegationWebAsync(
+        IOpenIddictApplicationManager applications,
+        IOpenIddictScopeManager scopes,
+        SeedPermissionReconciler reconciliation,
+        ILogger? logger,
+        PandaAuthDbContext? db,
+        AuthOptions options)
+    {
+        const string area = PandaAuthApplicationDelegationApi.BrowserArea;
+        const string login = "callback/login/pandaauth";
+        const string logout = "callback/logout/pandaauth";
+        const string id = FirstPartyClients.ApplicationDelegationWeb;
+        var seed = options.Seed.ApplicationDelegationWeb;
+        var redirects = ExpandTenantRedirectUris(seed.RedirectUris, options.TenantRouting, area, login);
+        var logoutRedirects = ExpandTenantRedirectUris(seed.PostLogoutRedirectUris, options.TenantRouting, area, logout);
+        if (string.IsNullOrWhiteSpace(seed.ClientSecret) || redirects.Length == 0 || logoutRedirects.Length == 0
+            || redirects.Any(uri => !IsApplicationDelegationCallback(uri, $"/{area}/{login}"))
+            || logoutRedirects.Any(uri => !IsApplicationDelegationCallback(uri, $"/{area}/{logout}")))
+            throw new InvalidOperationException("Application authorization requires a client secret and its dedicated login and logout callbacks.");
+
+        string[] permissions =
+        [
+            .. FirstPartyWebPermissions().Where(permission => permission is not
+                (Permissions.Scopes.Roles or Permissions.Endpoints.Introspection or Requirements.Features.ProofKeyForCodeExchange)),
+            Permissions.Prefixes.Scope + PandaAuthApplicationDelegationApi.Scope,
+        ];
+        var existingClient = await applications.FindByClientIdAsync(id);
+        if (existingClient is not null &&
+            (!await applications.HasClientTypeAsync(existingClient, ClientTypes.Confidential)
+             || (await applications.GetPermissionsAsync(existingClient)).Except(permissions, StringComparer.Ordinal).Any()))
+            throw new InvalidOperationException("The application authorization client has unexpected credentials type or permissions.");
+
+        var existingScope = await scopes.FindByNameAsync(PandaAuthApplicationDelegationApi.Scope);
+        if (existingScope is not null && (await scopes.GetResourcesAsync(existingScope)) is not [PandaAuthApplicationDelegationApi.Audience])
+            throw new InvalidOperationException("The application authorization scope has an unexpected audience.");
+
+        await SeedFirstPartyWebApplicationAsync(applications, reconciliation, logger, db,
+            id, "PandaAuth application authorization", "Auth:Seed:ApplicationDelegationWeb", seed, options.TenantRouting, area,
+            permissions: permissions, postLogoutSuffix: logout);
+        var application = (await applications.FindByClientIdAsync(id))!;
+        if (!await applications.HasRequirementAsync(application, Requirements.Features.ProofKeyForCodeExchange)
+            || await applications.GetApplicationTypeAsync(application) != ApplicationTypes.Web)
+        {
+            var descriptor = new OpenIddictApplicationDescriptor();
+            await applications.PopulateAsync(descriptor, application);
+            descriptor.ApplicationType = ApplicationTypes.Web;
+            descriptor.Requirements.Add(Requirements.Features.ProofKeyForCodeExchange);
+            await applications.UpdateAsync(application, descriptor);
+        }
+
+        if (existingScope is null)
+            await scopes.CreateAsync(new OpenIddictScopeDescriptor
+            {
+                Name = PandaAuthApplicationDelegationApi.Scope,
+                DisplayName = "PandaAuth delegated application authorization",
+                Resources = { PandaAuthApplicationDelegationApi.Audience },
+            });
+    }
+
+    private static bool IsApplicationDelegationCallback(string value, string expectedPath)
+        => Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.IsWellFormedOriginalString()
+           && (uri.Scheme == Uri.UriSchemeHttps || (uri.IsLoopback && uri.Scheme == Uri.UriSchemeHttp))
+           && uri.AbsolutePath == expectedPath && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0;
 
     private static async Task SeedFirstPartyWebApplicationAsync(
         IOpenIddictApplicationManager applications,

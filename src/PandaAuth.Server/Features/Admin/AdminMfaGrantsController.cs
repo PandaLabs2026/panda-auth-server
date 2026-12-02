@@ -38,6 +38,8 @@ public sealed class AdminMfaGrantsController(
         {
             return BadRequest(new { error = "请求体缺失。" });
         }
+        if (request.Operation == MfaOperations.DelegatedApplicationRoleGrant)
+            return MfaOperationGrantGate.IssueError(MfaGrantIssueError.UnknownOperation);
 
         // 与 step-up 断言同策略：六位码可脚本化重试，须先于业务校验拒绝（IP+操作者双维）。
         using var ipLease = loginRateLimiter.AttemptMfaChallengeByIp(

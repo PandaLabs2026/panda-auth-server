@@ -130,6 +130,8 @@ public sealed class SeedOptions
 
     public AdminWebSeedOptions AdminWeb { get; set; } = new();
 
+    public ApplicationDelegationWebSeedOptions ApplicationDelegationWeb { get; set; } = new();
+
     public OasisWebSeedOptions OasisWeb { get; set; } = new();
 
     public FleetAdminWebSeedOptions FleetAdminWeb { get; set; } = new();
@@ -205,6 +207,11 @@ public sealed class MeSeedOptions : FirstPartyWebSeedOptions
 
 public sealed class AdminWebSeedOptions : FirstPartyWebSeedOptions
 {
+}
+
+public sealed class ApplicationDelegationWebSeedOptions : FirstPartyWebSeedOptions
+{
+    public override bool Enabled { get; set; }
 }
 
 /// <summary>

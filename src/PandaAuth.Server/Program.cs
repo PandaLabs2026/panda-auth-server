@@ -19,6 +19,7 @@ using PandaAuth.Server.Infrastructure.Messaging;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Features.Authorization;
+using PandaAuth.Server.Features.ApplicationDelegation;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
 using PandaAuth.Shared;
@@ -377,11 +378,14 @@ static async Task RunServerAsync(string[] args)
     // 写操作在控制器动作内按风险分级检查：普通写操作要求八小时内任一 MFA，
     // 高风险/特敏感操作要求单次操作绑定 TOTP 授权（MfaOperationGrantService/Gate）。
     builder.Services.AddScoped<Microsoft.AspNetCore.Authorization.IAuthorizationHandler, AdminResourceHandler>();
+    builder.Services.AddScoped<Microsoft.AspNetCore.Authorization.IAuthorizationHandler, ApplicationDelegationHandler>();
     builder.Services.AddAuthorization(options =>
     {
         options.AddPolicy(AdminApiAuthorization.PolicyName, policy =>
             policy.RequireAuthenticatedUser().AddRequirements(new AdminResourceRequirement()));
         options.AddPolicy(AdminApiAuthorization.SessionPolicyName, policy => policy.RequireAuthenticatedUser());
+        options.AddPolicy(ApplicationDelegationRequirement.Policy, policy =>
+            policy.RequireAuthenticatedUser().AddRequirements(new ApplicationDelegationRequirement()));
     });
 
     // Management API 作用域门禁（M0）：audience + scope 双条件，缺一拒绝；M2M 主体无角色、无 MFA step-up，

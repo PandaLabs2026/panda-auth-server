@@ -110,6 +110,8 @@ public sealed class MfaController(
         var user = await CurrentAsync();
         if (user is null || mfa is null) return Forbid();
         if (request is null || string.IsNullOrWhiteSpace(request.Operation)) return BadRequest(new { error = "请求体缺失。" });
+        if (request.Operation == MfaOperations.DelegatedApplicationRoleGrant)
+            return MfaOperationGrantGate.IssueError(MfaGrantIssueError.UnknownOperation);
         if (RateGate(user.Id) is { } limited) return limited;
 
         var (issued, error) = await grants.IssueAsync(

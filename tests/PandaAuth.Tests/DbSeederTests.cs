@@ -966,6 +966,51 @@ public class DbSeederTests
     }
 
     [Fact]
+    public async Task ApplicationDelegationSeed_DefaultsOff_AndRegistersOnlyTheDedicatedAuthority()
+    {
+        var options = ValidOptions();
+        using var provider = BuildProvider(options);
+        var clients = provider.GetRequiredService<IOpenIddictApplicationManager>();
+        var scopes = provider.GetRequiredService<IOpenIddictScopeManager>();
+        await DbSeeder.SeedAsync(provider);
+        Assert.Null(await clients.FindByClientIdAsync(PandaAuthApplicationDelegationApi.ClientId));
+        Assert.Null(await scopes.FindByNameAsync(PandaAuthApplicationDelegationApi.Scope));
+
+        options.Seed.ApplicationDelegationWeb = new ApplicationDelegationWebSeedOptions
+        {
+            Enabled = true, ClientSecret = "application-delegation-test-secret",
+            RedirectUris = ["https://auth.example.test/app-access/callback/login/pandaauth"],
+            PostLogoutRedirectUris = ["https://auth.example.test/app-access/callback/logout/pandaauth"],
+        };
+        await DbSeeder.SeedAsync(provider);
+        var application = (await clients.FindByClientIdAsync(PandaAuthApplicationDelegationApi.ClientId))!;
+        var resource = (await scopes.FindByNameAsync(PandaAuthApplicationDelegationApi.Scope))!;
+        Assert.Equal(PandaAuthApplicationDelegationApi.Audience, Assert.Single(await scopes.GetResourcesAsync(resource)));
+        Assert.True(await clients.HasPermissionAsync(application, Permissions.Prefixes.Scope + PandaAuthApplicationDelegationApi.Scope));
+        Assert.True(await clients.HasRequirementAsync(application, Requirements.Features.ProofKeyForCodeExchange));
+        Assert.False(await clients.HasPermissionAsync(application, Permissions.Prefixes.Scope + PandaAuthAdminApi.Scope));
+        Assert.False(await clients.HasPermissionAsync(application, Permissions.Scopes.Roles));
+    }
+
+    [Fact]
+    public async Task ApplicationDelegationSeed_RejectsAnAdministrationCallbackBeforeCreatingItsResource()
+    {
+        var options = ValidOptions();
+        options.Seed.ApplicationDelegationWeb = new ApplicationDelegationWebSeedOptions
+        {
+            Enabled = true, ClientSecret = "application-delegation-test-secret",
+            RedirectUris = [AdminWebRedirectUri],
+            PostLogoutRedirectUris = ["https://auth.example.test/app-access/callback/logout/pandaauth"],
+        };
+        using var provider = BuildProvider(options);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => DbSeeder.SeedAsync(provider));
+        Assert.Null(await provider.GetRequiredService<IOpenIddictScopeManager>()
+            .FindByNameAsync(PandaAuthApplicationDelegationApi.Scope));
+        Assert.Null(await provider.GetRequiredService<IOpenIddictApplicationManager>()
+            .FindByClientIdAsync(PandaAuthApplicationDelegationApi.ClientId));
+    }
+
+    [Fact]
     public async Task SeededFirstPartyClients_AllCoveredByManagementReservedList()
     {
         // 防漂移锚点：全开关播种后，DbSeeder 实际落库的每个客户端都必须在第一方保留名单内
@@ -973,6 +1018,13 @@ public class DbSeederTests
         // 而不是等自动化通道误伤种子对账时才暴露。
         var options = ValidOptions();
         options.Issuer = PandaMadeScopes.CloudIssuer;
+        options.Seed.ApplicationDelegationWeb = new ApplicationDelegationWebSeedOptions
+        {
+            Enabled = true,
+            ClientSecret = "application-delegation-test-secret",
+            RedirectUris = ["https://auth.example.test/app-access/callback/login/pandaauth"],
+            PostLogoutRedirectUris = ["https://auth.example.test/app-access/callback/logout/pandaauth"],
+        };
         options.Seed.PandamadeProduct = new PandaMadeProductSeedOptions
         {
             Enabled = true,

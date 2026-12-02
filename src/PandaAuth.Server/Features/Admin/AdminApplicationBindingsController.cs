@@ -76,7 +76,7 @@ public sealed class AdminApplicationBindingsController(
             var clientRecordId = default(string);
             if (kind == RegisteredApplicationBinding.Client)
             {
-                if (identifier == PandaAuthAdminApi.ClientId)
+                if (identifier is PandaAuthAdminApi.ClientId or PandaAuthApplicationDelegationApi.ClientId)
                     return Problem(statusCode: 400, title: "系统管理客户端和资源不可绑定。");
                 var client = await applications.FindByClientIdAsync(identifier, ct);
                 clientRecordId = client is null ? null : await applications.GetIdAsync(client, ct);
@@ -85,7 +85,7 @@ public sealed class AdminApplicationBindingsController(
             }
             else
             {
-                if (identifier == PandaAuthAdminApi.Audience)
+                if (identifier is PandaAuthAdminApi.Audience or PandaAuthApplicationDelegationApi.Audience)
                     return Problem(statusCode: 400, title: "系统管理客户端和资源不可绑定。");
                 if (!await scopes.FindByResourceAsync(identifier, ct).AnyAsync(ct))
                     return Problem(statusCode: 400, title: "客户端或 API 资源尚未登记。");

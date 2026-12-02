@@ -118,11 +118,11 @@ public sealed class AdminApplicationConfigurationController(
             if (binding.Kind == RegisteredApplicationBinding.Client)
             {
                 var client = await applications.FindByClientIdAsync(binding.Identifier, ct);
-                if (binding.Identifier == PandaAuthAdminApi.ClientId || client is null
+                if (binding.Identifier is PandaAuthAdminApi.ClientId or PandaAuthApplicationDelegationApi.ClientId || client is null
                     || await applications.GetIdAsync(client, ct) != binding.ClientRecordId)
                     return "绑定的客户端已发生变化，请重新绑定。";
             }
-            else if (binding.Identifier == PandaAuthAdminApi.Audience
+            else if (binding.Identifier is PandaAuthAdminApi.Audience or PandaAuthApplicationDelegationApi.Audience
                 || !await scopes.FindByResourceAsync(binding.Identifier, ct).AnyAsync(ct))
                 return "绑定的 API 资源已发生变化，请重新绑定。";
         }

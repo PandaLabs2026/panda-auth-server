@@ -1,10 +1,9 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using Npgsql;
 using OpenIddict.Abstractions;
 using OpenIddict.Validation.AspNetCore;
-using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.Authorization;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
@@ -53,40 +52,13 @@ public sealed class AdminApplicationRoleGrantsController(
         var application = await db.RegisteredApplications.FindAsync([key], ct);
         if (application is null || !await db.RegisteredApplicationRoles.AnyAsync(role => role.ApplicationKey == key && role.RoleKey == roleKey, ct))
             return NotFound();
-        var existing = await db.RegisteredApplicationRoleGrants.FindAsync([key, subject, roleKey], ct);
-        if ((existing is not null) == granted) return NoContent();
-
-        if (granted)
+        var result = await new ApplicationRoleGrantWriter(db, audit).ChangeAsync(application,
+            subject, roleKey, granted, User, HttpContext.Connection.RemoteIpAddress?.ToString(), ct);
+        return result switch
         {
-            if (!await db.Users.AnyAsync(user => user.Id == subject && user.Status == UserStatus.Active && user.EmailConfirmed, ct))
-                return Problem(statusCode: 400, title: "请选择邮箱已确认的有效账号。");
-            db.RegisteredApplicationRoleGrants.Add(new RegisteredApplicationRoleGrant
-            {
-                ApplicationKey = key, Subject = subject, RoleKey = roleKey,
-            });
-        }
-        else
-        {
-            db.RegisteredApplicationRoleGrants.Remove(existing!);
-        }
-
-        application.Revision = Guid.NewGuid();
-        try
-        {
-            await audit.RecordAsync(AdminAuditing.Entry(User, AdminAuditAction.ApplicationSetRoleGrant,
-                "application", key, new { subject, roleKey, previous = !granted, granted },
-                HttpContext.Connection.RemoteIpAddress?.ToString()), ct);
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            return Problem(statusCode: 409, title: "应用已被修改，请刷新后重试。");
-        }
-        catch (DbUpdateException error) when (error.InnerException is PostgresException
-            { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: RegisteredApplicationRoleGrant.PrimaryKey }
-            or PostgresException { SqlState: PostgresErrorCodes.ForeignKeyViolation, TableName: "panda_application_role_grants" })
-        {
-            return Problem(statusCode: 409, title: "应用已被修改，请刷新后重试。");
-        }
-        return NoContent();
+            ApplicationRoleGrantWriter.Result.Ineligible => Problem(statusCode: 400, title: "请选择邮箱已确认的有效账号。"),
+            ApplicationRoleGrantWriter.Result.Conflict => Problem(statusCode: 409, title: "应用已被修改，请刷新后重试。"),
+            _ => NoContent(),
+        };
     }
 }
