@@ -1,3 +1,5 @@
+using System.Text.Json;
+using PandaAuth.Server.Configuration;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -202,6 +204,27 @@ public class ManagementClientsControllerTests
             Assert.Equal(StatusCodes.Status400BadRequest,
                 ((ObjectResult)await controller.Delete(clientId, CancellationToken.None)).StatusCode);
         }
+    }
+
+    [Fact]
+    public async Task HostRegisteredClient_IsReadOnlyThroughManagementApi()
+    {
+        var (controller, provider, db) = Create();
+        using var fixture = provider;
+        var manager = provider.GetRequiredService<IOpenIddictApplicationManager>();
+        const string clientId = "fixture-host-registered";
+        await manager.CreateAsync(new OpenIddictApplicationDescriptor
+        {
+            ClientId = clientId,
+            ClientType = ClientTypes.Public,
+            Properties = { [LoopbackWebRegistrationCommand.RegistrationProperty] = JsonSerializer.SerializeToElement(true) },
+        });
+
+        Assert.Equal(400, Assert.IsType<ObjectResult>(await controller.Update(clientId,
+            new ManagementUpdateClientRequest("Unexpected", null, null), CancellationToken.None)).StatusCode);
+        Assert.Equal(400, Assert.IsType<ObjectResult>(await controller.ResetSecret(clientId, CancellationToken.None)).StatusCode);
+        Assert.Equal(400, Assert.IsType<ObjectResult>(await controller.Delete(clientId, CancellationToken.None)).StatusCode);
+        Assert.Empty(db.AdminAuditLogs);
     }
 
     [Fact]

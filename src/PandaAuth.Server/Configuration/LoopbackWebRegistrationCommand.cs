@@ -1,0 +1,145 @@
+using System.Data;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using OpenIddict.Abstractions;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.Authorization;
+using PandaAuth.Server.Features.PortalClients;
+using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Infrastructure.Security;
+using static OpenIddict.Abstractions.OpenIddictConstants;
+
+namespace PandaAuth.Server.Configuration;
+
+internal static class LoopbackWebRegistrationCommand
+{
+    private const string Prefix = "--register-t0000-loopback-web";
+    private const string Argument = Prefix + "-only";
+    private const string Section = "Auth:LoopbackWebRegistration";
+    internal const string RegistrationProperty = "panda.loopback-web-registration";
+    private static readonly Regex ClientIdPattern = new(@"\A[a-z0-9][a-z0-9-]{0,63}\z", RegexOptions.NonBacktracking);
+    private static readonly Regex CallbackPattern = new(@"\Ahttps://localhost:[1-9][0-9]{0,4}/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*\z",
+        RegexOptions.NonBacktracking);
+
+    internal static bool IsRequested(string[] args) =>
+        args.Any(value => value.StartsWith(Prefix, StringComparison.Ordinal));
+
+    internal static async Task<int> RunAsync(string[] args, IConfiguration configuration,
+        IHostEnvironment environment, TextWriter output)
+    {
+        if (args is not [Argument])
+            return Refuse(output, "command", "command_invalid");
+
+        var secret = configuration[Section + ":ClientSecret"];
+        if (!string.Equals(configuration[Section + ":Enabled"], "true", StringComparison.OrdinalIgnoreCase)
+            || configuration["Auth:Issuer"] != NativeLoginRoute.PilotIssuer
+            || secret is not { Length: >= 32 and <= 1024 }
+            || secret.Any(character => char.IsControl(character) || char.IsWhiteSpace(character)))
+            return Refuse(output, Section, "registration_closed");
+
+        var clientId = configuration[Section + ":ClientId"];
+        var displayName = configuration[Section + ":DisplayName"];
+        var callback = configuration[Section + ":RedirectUri"];
+        if (clientId is not { Length: >= 1 and <= 64 } || !ClientIdPattern.IsMatch(clientId)
+            || FirstPartyClients.All.Contains(clientId)
+            || displayName is not { Length: >= 1 and <= 128 } || string.IsNullOrWhiteSpace(displayName)
+            || displayName.Any(char.IsControl)
+            || callback is not { Length: <= 256 } || !CallbackPattern.IsMatch(callback)
+            || !Uri.TryCreate(callback, UriKind.Absolute, out var redirectUri) || redirectUri.AbsoluteUri != callback)
+            return Refuse(output, Section, "profile_invalid");
+
+        try
+        {
+            var connection = new NpgsqlConnectionStringBuilder(configuration.GetConnectionString("Migration"));
+            if (!MatchesTarget(connection, environment))
+                return Refuse(output, "ConnectionStrings:Migration", "provider_invalid");
+
+            await using var provider = PortalClientCommand.Services(connection.ConnectionString);
+            await using var lease = await DatabaseLease.AcquireAsync(connection.ConnectionString);
+            await using var scope = provider.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+            if ((await db.Database.GetPendingMigrationsAsync()).Any())
+                return Refuse(output, "ConnectionStrings:Migration", "schema_not_ready");
+
+            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+            var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+            var expected = new OpenIddictApplicationDescriptor
+            {
+                ClientId = clientId,
+                ApplicationType = ApplicationTypes.Web,
+                ClientType = ClientTypes.Confidential,
+                ConsentType = ConsentTypes.Implicit,
+                DisplayName = displayName,
+                ClientSecret = secret,
+                RedirectUris = { redirectUri },
+                Permissions = { Permissions.Endpoints.Authorization, Permissions.Endpoints.Token,
+                    Permissions.GrantTypes.AuthorizationCode, Permissions.ResponseTypes.Code },
+                Requirements = { Requirements.Features.ProofKeyForCodeExchange },
+                Properties = { [RegistrationProperty] = JsonSerializer.SerializeToElement(true) },
+            };
+
+            var existing = await applications.FindByClientIdAsync(clientId);
+            if (existing is null)
+            {
+                await applications.CreateAsync(expected);
+                await scope.ServiceProvider.GetRequiredService<AdminAuditWriter>().RecordAsync(new AdminAuditLog
+                {
+                    ActorUserId = "t0000-loopback-web-registration",
+                    Action = "client.register",
+                    TargetType = "client",
+                    TargetId = clientId,
+                });
+            }
+            else if (!await MatchesAsync(applications, existing, expected, secret))
+                return Refuse(output, Section, "registration_conflict");
+
+            await transaction.CommitAsync();
+            OperationalCommand.Write(output, new { Schema = 1, Valid = true,
+                Outcome = existing is null ? "created" : "matched" });
+            return 0;
+        }
+        catch (Exception)
+        {
+            // The receipt must never contain provider details or credential material.
+            return Refuse(output, Section, "registration_failed");
+        }
+    }
+
+    private static bool MatchesTarget(NpgsqlConnectionStringBuilder connection, IHostEnvironment environment)
+    {
+        if (!string.IsNullOrEmpty(connection.Options) || !string.IsNullOrEmpty(connection.SearchPath))
+            return false;
+        if (environment.IsProduction())
+            return connection is { Host: "pandalabs-postgres", Port: 5432, Database: "panda_auth_t0000",
+                Username: "panda_auth_t0000_migrator" };
+
+        const string prefix = "panda_auth_quality_";
+        return environment.IsDevelopment() && connection is { Host: "127.0.0.1", Port: 43823, Database: { } name }
+            && name.StartsWith(prefix, StringComparison.Ordinal) && name.Length == prefix.Length + 32
+            && name.AsSpan(prefix.Length).IndexOfAnyExcept("0123456789abcdef") < 0;
+    }
+
+    private static async Task<bool> MatchesAsync(IOpenIddictApplicationManager applications, object existing,
+        OpenIddictApplicationDescriptor expected, string secret)
+    {
+        var actual = new OpenIddictApplicationDescriptor();
+        await applications.PopulateAsync(actual, existing);
+        return actual.ClientId == expected.ClientId && actual.ApplicationType == expected.ApplicationType
+            && actual.ClientType == expected.ClientType && actual.ConsentType == expected.ConsentType
+            && actual.DisplayName == expected.DisplayName && actual.DisplayNames.Count == 0
+            && actual.JsonWebKeySet is null && actual.Properties.Count == 1 && actual.Settings.Count == 0
+            && actual.Properties.TryGetValue(RegistrationProperty, out var marker) && marker.ValueKind == JsonValueKind.True
+            && actual.Permissions.SetEquals(expected.Permissions) && actual.Requirements.SetEquals(expected.Requirements)
+            && (await applications.GetRedirectUrisAsync(existing)).SequenceEqual(expected.RedirectUris.Select(uri => uri.AbsoluteUri), StringComparer.Ordinal)
+            && (await applications.GetPostLogoutRedirectUrisAsync(existing)).IsEmpty
+            && await applications.ValidateClientSecretAsync(existing, secret);
+    }
+
+    private static int Refuse(TextWriter output, string key, string code)
+    {
+        OperationalCommand.Write(output, new ConfigurationReport(1, false, [new(key, code)]));
+        return 2;
+    }
+}

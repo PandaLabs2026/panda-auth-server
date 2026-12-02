@@ -1,0 +1,141 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using OpenIddict.Abstractions;
+using PandaAuth.Server.Configuration;
+using PandaAuth.Server.Infrastructure.Persistence;
+using Xunit;
+using static OpenIddict.Abstractions.OpenIddictConstants;
+
+namespace PandaAuth.Tests;
+
+public sealed class LoopbackWebRegistrationTests
+{
+    private const string Command = "--register-t0000-loopback-web-only";
+    private const string Id = "fixture-loopback-web";
+    private const string Callback = "https://localhost:47129/oidc/callback";
+    private static readonly string TestSecret = new('z', 48);
+    private static IConfiguration Settings(string connection) => new ConfigurationBuilder().AddInMemoryCollection(
+        new Dictionary<string, string?> {
+            ["Auth:Issuer"] = "https://t0000-auth.pandacloud.cc/",
+            ["Auth:LoopbackWebRegistration:Enabled"] = "true",
+            ["Auth:LoopbackWebRegistration:ClientId"] = Id,
+            ["Auth:LoopbackWebRegistration:DisplayName"] = "Fixture Workbench",
+            ["Auth:LoopbackWebRegistration:RedirectUri"] = Callback,
+            ["Auth:LoopbackWebRegistration:ClientSecret"] = TestSecret,
+            ["ConnectionStrings:Migration"] = connection,
+        }).Build();
+
+    private static async Task<(int Code, string Result)> Run(IConfiguration config, string environment, params string[] args)
+    {
+        using var writer = new StringWriter();
+        var host = new HostApplicationBuilder(new HostApplicationBuilderSettings { EnvironmentName = environment, DisableDefaults = true });
+        var code = await LoopbackWebRegistrationCommand.RunAsync(args, config, host.Environment, writer);
+        var result = writer.ToString();
+        Assert.DoesNotContain(TestSecret, result);
+        Assert.DoesNotContain("Password=", result, StringComparison.OrdinalIgnoreCase);
+        return (code, result);
+    }
+
+    [Theory]
+    [InlineData("Auth:LoopbackWebRegistration:Enabled", "false", "registration_closed")]
+    [InlineData("Auth:Issuer", "https://other.invalid/", "registration_closed")]
+    [InlineData("Auth:LoopbackWebRegistration:ClientSecret", "", "registration_closed")]
+    [InlineData("ConnectionStrings:Migration", "Host=pandalabs-postgres;Database=panda_auth_t0000;Username=panda_auth_t0000_runtime", "provider_invalid")]
+    public async Task Refuses_before_connecting(string key, string value, string reason)
+    {
+        var config = Settings("Host=invalid;Database=unused");
+        config[key] = value;
+        var (code, receipt) = await Run(config, Environments.Production, Command);
+        Assert.Equal(2, code);
+        Assert.Contains(reason, receipt);
+    }
+
+    [Theory]
+    [InlineData("ClientId", "admin-web")]
+    [InlineData("ClientId", "spaces not allowed")]
+    [InlineData("RedirectUri", "https://example.invalid:47129/oidc/callback")]
+    [InlineData("RedirectUri", "http://localhost:47129/oidc/callback")]
+    [InlineData("RedirectUri", "https://localhost:47129/oidc/callback#fragment")]
+    [InlineData("RedirectUri", "https://localhost:47129/oidc/callback?redirect=extra")]
+    [InlineData("RedirectUri", "https://localhost:47129/a/../oidc/callback")]
+    [InlineData("RedirectUri", "https://user@localhost:47129/oidc/callback")]
+    public async Task Rejects_invalid_profiles_before_connecting(string key, string value)
+    {
+        var config = Settings("Host=invalid;Database=unused");
+        config["Auth:LoopbackWebRegistration:" + key] = value;
+        var result = await Run(config, Environments.Production, Command);
+        Assert.Equal(2, result.Code);
+        Assert.Contains("profile_invalid", result.Result);
+    }
+
+    [Fact]
+    public async Task Rejects_mixed_arguments_before_processing_configuration()
+    {
+        var args = new[] { Command, "--migrate" };
+        Assert.True(LoopbackWebRegistrationCommand.IsRequested(args));
+        var result = await Run(Settings(""), Environments.Production, args);
+        Assert.Equal(2, result.Code);
+        Assert.Contains("command_invalid", result.Result);
+    }
+
+    [PostgresFact]
+    public async Task Serializes_creation_matches_exact_profile_and_preserves_conflicts()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var apps = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        var config = Settings(db.Database.GetConnectionString()!);
+        var runs = await Task.WhenAll(Run(config, Environments.Development, Command), Run(config, Environments.Development, Command));
+        Assert.All(runs, r => Assert.Equal(0, r.Code));
+        Assert.Single(runs, r => r.Result.Contains("\"created\""));
+        Assert.Single(runs, r => r.Result.Contains("\"matched\""));
+        var app = Assert.IsAssignableFrom<object>(await apps.FindByClientIdAsync(Id));
+        Assert.Equal(1, await apps.CountAsync());
+        Assert.True(await apps.ValidateClientSecretAsync(app, TestSecret));
+        Assert.Equal(ApplicationTypes.Web, await apps.GetApplicationTypeAsync(app));
+        Assert.Equal(ClientTypes.Confidential, await apps.GetClientTypeAsync(app));
+        Assert.Equal([Callback], (await apps.GetRedirectUrisAsync(app)).ToArray());
+        Assert.Empty(await apps.GetPostLogoutRedirectUrisAsync(app));
+        Assert.Equal([Requirements.Features.ProofKeyForCodeExchange], (await apps.GetRequirementsAsync(app)).ToArray());
+        Assert.Equal(new[] { Permissions.Endpoints.Authorization, Permissions.Endpoints.Token,
+            Permissions.GrantTypes.AuthorizationCode, Permissions.ResponseTypes.Code }.Order(), (await apps.GetPermissionsAsync(app)).Order());
+
+        config["Auth:LoopbackWebRegistration:ClientSecret"] = new string('y', 48);
+        var wrongSecret = await Run(config, Environments.Development, Command);
+        Assert.Equal(2, wrongSecret.Code);
+        Assert.Contains("conflict", wrongSecret.Result);
+        Assert.DoesNotContain(config["Auth:LoopbackWebRegistration:ClientSecret"]!, wrongSecret.Result);
+        config["Auth:LoopbackWebRegistration:ClientSecret"] = TestSecret;
+
+        var descriptor = new OpenIddictApplicationDescriptor();
+        await apps.PopulateAsync(descriptor, app);
+        descriptor.Requirements.Clear();
+        await apps.UpdateAsync(app, descriptor);
+        var rejected = await Run(config, Environments.Development, Command);
+        Assert.Equal(2, rejected.Code);
+        Assert.Contains("conflict", rejected.Result);
+        await using var verifier = PandaAuth.Server.Features.PortalClients.PortalClientCommand.Services(db.Database.GetConnectionString()!);
+        await using var fresh = verifier.CreateAsyncScope();
+        var reread = fresh.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        var preserved = Assert.IsAssignableFrom<object>(await reread.FindByClientIdAsync(Id));
+        Assert.True(await reread.ValidateClientSecretAsync(preserved, TestSecret));
+        Assert.Empty(await reread.GetRequirementsAsync(preserved));
+        var audit = Assert.Single(await db.AdminAuditLogs.AsNoTracking().Where(log => log.TargetId == Id).ToListAsync());
+        Assert.Equal("client.register", audit.Action);
+    }
+
+    [PostgresFact]
+    public async Task Requires_current_schema_without_running_migrations()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync(migrate: false);
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var result = await Run(Settings(db.Database.GetConnectionString()!), Environments.Development, Command);
+        Assert.Equal(2, result.Code);
+        Assert.Contains("schema_not_ready", result.Result);
+        Assert.Empty(await db.Database.GetAppliedMigrationsAsync());
+    }
+}
