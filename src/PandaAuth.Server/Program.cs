@@ -12,6 +12,7 @@ using OpenIddict.Abstractions;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Admin;
+using PandaAuth.Server.Features.ApplicationAccess;
 using PandaAuth.Server.Features.Management;
 using PandaAuth.Server.Features.SessionState;
 using PandaAuth.Server.Features.Tokens;
@@ -407,6 +408,11 @@ static async Task RunServerAsync(string[] args)
     builder.Services.AddScoped<MfaService>();
     builder.Services.AddScoped<TenantTotpPolicyService>();
     builder.Services.AddScoped<TenantApplicationAdminGrantService>();
+    builder.Services.AddHttpClient<ITenantApplicationAdminQualification, OasisTenantApplicationAdminQualificationClient>()
+        .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
+        });
     // 登录路径 MFA 挑战的 pending cookie（自包含受保护载荷，Auth:LoginMfa 默认关闭）。
     builder.Services.AddScoped<LoginMfaChallengeService>();
     builder.Services.AddSingleton<LoginRateLimiter>();

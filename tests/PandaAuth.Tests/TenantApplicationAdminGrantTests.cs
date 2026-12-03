@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Admin;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
+using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Shared;
 using Xunit;
 
@@ -220,10 +221,11 @@ public sealed class TenantApplicationAdminGrantTests
         return await client.SendAsync(request);
     }
 
-    private sealed class FixtureQualification : ITenantApplicationAdminQualification
+    private sealed class FixtureQualification(PandaAuthDbContext db) : ITenantApplicationAdminQualification
     {
         public Task<Guid?> GetQualificationAsync(string instanceKey, string subject, CancellationToken cancellationToken)
         {
+            Assert.Null(db.Database.CurrentTransaction);
             Assert.Equal(Instance, instanceKey);
             Assert.False(string.IsNullOrWhiteSpace(subject));
             return Task.FromResult<Guid?>(Qualification);

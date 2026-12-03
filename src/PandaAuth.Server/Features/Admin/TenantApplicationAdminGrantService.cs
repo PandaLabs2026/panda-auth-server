@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.ApplicationAccess;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
@@ -32,6 +33,13 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
         TenantApplicationAdminTarget target, CancellationToken ct)
         => (await LatestAsync(target, ct))?.State ?? new(false, 0);
 
+    internal Task<bool> IsAllowedAsync(TenantApplicationAdminTarget target, Guid qualificationId, CancellationToken ct)
+        => db.TenantApplicationAdminOperations.AsNoTracking()
+            .Where(row => row.Tenant == target.Tenant.Value && row.InstanceKey == target.InstanceKey && row.Subject == target.Subject)
+            .OrderByDescending(row => row.Revision).Take(1)
+            .AnyAsync(row => row.Active && row.QualificationId == qualificationId
+                && db.Users.Any(user => user.Id == row.Subject && user.Status == UserStatus.Active), ct);
+
     internal async Task<TenantApplicationAdminChangeResult> ChangeAsync(
         TenantApplicationAdminTarget target,
         string actor,
@@ -44,6 +52,30 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
             || request.ExpectedRevision == long.MaxValue || operationId == Guid.Empty)
             return new(TenantApplicationAdminChangeStatus.Invalid);
 
+        Guid? qualification = null;
+        var qualificationUnavailable = false;
+        // The network request must not hold account locks. Inspect committed state before
+        // calling Oasis, then repeat the checks under the account locks before any write.
+        if (active)
+        {
+            var preflight = await InspectAsync(target, actor, active, request.ExpectedRevision.Value, operationId, writesEnabled, ct);
+            if (preflight is null)
+            {
+                try
+                {
+                    qualification = await getQualification(ct);
+                }
+                catch (TenantApplicationAdminQualificationUnavailableException)
+                {
+                    qualificationUnavailable = true;
+                }
+            }
+            else if (preflight.Status is not (TenantApplicationAdminChangeStatus.Applied or TenantApplicationAdminChangeStatus.Conflict))
+            {
+                return preflight;
+            }
+        }
+
         await using var transaction = await AccountSecurityTransaction.BeginAsync(db, ct);
         // The account rows exist before the first grant. The stable lock order also
         // covers two tenant administrators granting access to one another.
@@ -51,30 +83,12 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
         foreach (var id in accountIds)
             await AccountSecurityTransaction.LockUserAsync(db, id, ct);
 
-        if (!await IsCurrentAdminAsync(actor, ct))
-            return new(TenantApplicationAdminChangeStatus.Forbidden);
+        if (await InspectAsync(target, actor, active, request.ExpectedRevision.Value, operationId, writesEnabled, ct) is { } stopped)
+            return stopped;
 
-        if (!writesEnabled)
+        if (qualificationUnavailable)
             return new(TenantApplicationAdminChangeStatus.Unavailable);
-
-        var replay = await db.TenantApplicationAdminOperations.AsNoTracking().SingleOrDefaultAsync(
-            row => row.Tenant == target.Tenant.Value && row.OperationId == operationId, ct);
-        if (replay is not null)
-            return replay.InstanceKey == target.InstanceKey && replay.Subject == target.Subject
-                && replay.ActorSubject == actor && replay.Active == active
-                && replay.Revision - 1 == request.ExpectedRevision
-                ? new(TenantApplicationAdminChangeStatus.Applied, replay.State)
-                : new(TenantApplicationAdminChangeStatus.Conflict);
-
-        var latest = await LatestAsync(target, ct);
-        var previousRevision = latest?.Revision ?? 0;
-        if (previousRevision != request.ExpectedRevision)
-            return new(TenantApplicationAdminChangeStatus.Conflict);
-
-        var account = await db.Users.AsNoTracking().SingleOrDefaultAsync(user => user.Id == target.Subject, ct);
-        if (account is null)
-            return new(TenantApplicationAdminChangeStatus.NotFound);
-        if (active && account.Status != UserStatus.Active)
+        if (active && (qualification is null || qualification == Guid.Empty))
             return new(TenantApplicationAdminChangeStatus.Ineligible);
 
         if (!await verifyProof(ct))
@@ -82,13 +96,6 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
             // Keep the one-use MFA challenge and its rejection audit consumed.
             await transaction.CommitAsync(ct);
             return new(TenantApplicationAdminChangeStatus.ProofRequired);
-        }
-
-        var qualification = active ? await getQualification(ct) : null;
-        if (active && (qualification is null || qualification == Guid.Empty))
-        {
-            await transaction.CommitAsync(ct);
-            return new(TenantApplicationAdminChangeStatus.Ineligible);
         }
 
         var operation = new TenantApplicationAdminOperation
@@ -99,7 +106,7 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
             ActorSubject = actor,
             OperationId = operationId,
             Active = active,
-            Revision = previousRevision + 1,
+            Revision = request.ExpectedRevision.Value + 1,
             QualificationId = qualification,
             OccurredAt = clock.GetUtcNow(),
         };
@@ -119,6 +126,36 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
         }
 
         return new(TenantApplicationAdminChangeStatus.Applied, operation.State);
+    }
+
+    private async Task<TenantApplicationAdminChangeResult?> InspectAsync(TenantApplicationAdminTarget target,
+        string actor, bool active, long expectedRevision, Guid operationId, bool writesEnabled, CancellationToken ct)
+    {
+        if (!await IsCurrentAdminAsync(actor, ct))
+            return new(TenantApplicationAdminChangeStatus.Forbidden);
+
+        if (!writesEnabled)
+            return new(TenantApplicationAdminChangeStatus.Unavailable);
+
+        var replay = await db.TenantApplicationAdminOperations.AsNoTracking().SingleOrDefaultAsync(
+            row => row.Tenant == target.Tenant.Value && row.OperationId == operationId, ct);
+        if (replay is not null)
+            return replay.InstanceKey == target.InstanceKey && replay.Subject == target.Subject
+                && replay.ActorSubject == actor && replay.Active == active && replay.Revision - 1 == expectedRevision
+                ? new(TenantApplicationAdminChangeStatus.Applied, replay.State)
+                : new(TenantApplicationAdminChangeStatus.Conflict);
+
+        var latest = await LatestAsync(target, ct);
+        if ((latest?.Revision ?? 0) != expectedRevision)
+            return new(TenantApplicationAdminChangeStatus.Conflict);
+
+        var account = await db.Users.AsNoTracking().SingleOrDefaultAsync(user => user.Id == target.Subject, ct);
+        if (account is null)
+            return new(TenantApplicationAdminChangeStatus.NotFound);
+        if (active && account.Status != UserStatus.Active)
+            return new(TenantApplicationAdminChangeStatus.Ineligible);
+
+        return null;
     }
 
     private Task<TenantApplicationAdminOperation?> LatestAsync(TenantApplicationAdminTarget target, CancellationToken ct)

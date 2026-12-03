@@ -26,7 +26,7 @@ public sealed class AdminTenantApplicationAdminsController(
     TenantApplicationAdminGrantService grants,
     MfaOperationGrantService mfa,
     SecurityEventWriter audit,
-    ITenantApplicationAdminQualification? qualification = null) : Controller
+    ITenantApplicationAdminQualification qualification) : Controller
 {
     [HttpGet(PandaAuthAdminApi.TenantApplicationAdminApps)]
     public async Task<IActionResult> List(CancellationToken ct)
@@ -42,7 +42,7 @@ public sealed class AdminTenantApplicationAdminsController(
     {
         if (!TryGetTenant(out var tenant)) return NotFound();
         if (Actor is not { } actor || !await grants.IsCurrentAdminAsync(actor, ct)) return Forbidden();
-        if (!IsRegistered(instanceKey) || !IsSubject(subject) || !await grants.AccountExistsAsync(subject, ct))
+        if (!IsRegistered(instanceKey) || !TenantApplicationAdminOptions.IsSubject(subject) || !await grants.AccountExistsAsync(subject, ct))
             return NotFound();
 
         return Ok(await grants.ReadAsync(new(tenant, instanceKey, subject), ct));
@@ -54,13 +54,11 @@ public sealed class AdminTenantApplicationAdminsController(
     {
         if (!TryGetTenant(out var tenant)) return NotFound();
         if (Actor is not { } actor) return Forbidden();
-        if (!IsRegistered(instanceKey) || !IsSubject(subject)) return NotFound();
+        if (!IsRegistered(instanceKey) || !TenantApplicationAdminOptions.IsSubject(subject)) return NotFound();
 
         IActionResult? proofDenied = null;
         var result = await grants.ChangeAsync(new(tenant, instanceKey, subject), actor, request,
-            VerifyProofAsync, cancellationToken => qualification is null
-                ? Task.FromResult<Guid?>(null)
-                : qualification.GetQualificationAsync(instanceKey, subject, cancellationToken),
+            VerifyProofAsync, cancellationToken => qualification.GetQualificationAsync(instanceKey, subject, cancellationToken),
             ct, writesEnabled: options.Value.TenantApplicationAdmin.WritesEnabled);
 
         return result.Status switch
@@ -121,9 +119,6 @@ public sealed class AdminTenantApplicationAdminsController(
 
     private static bool IsInstanceKey(string value)
         => value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
-
-    private static bool IsSubject(string value)
-        => value is { Length: > 0 and <= 450 } && !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl);
 
     private StatusCodeResult Forbidden() => StatusCode(StatusCodes.Status403Forbidden);
 }
