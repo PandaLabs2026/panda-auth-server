@@ -229,30 +229,8 @@ public sealed class TenantApplicationAdminDecisionTests
         return (await response.Content.ReadFromJsonAsync<ApplicationQualificationDecision>())!.Allowed;
     }
 
-    private static async Task<HttpResponseMessage> ChangeAsync(SecurityProtocolFixture fixture, HttpClient client, bool granted)
-    {
-        await using (var db = fixture.Context())
-        {
-            // Each test mutation needs a distinct MFA operation, even within one OTP interval.
-            var factor = await db.TotpFactors.SingleAsync(row => row.UserId == fixture.UserId);
-            factor.LastAcceptedTimeStep = null;
-            await db.SaveChangesAsync();
-        }
-        using var issued = await client.PostAsJsonAsync(PandaAuthAdminApi.MfaGrants, new
-        {
-            operation = "admin.applications.set-role-grant", targetId = App,
-            parameters = new { subject = fixture.UserId, roleKey = Role, granted = granted ? "true" : "false" },
-            totpCode = fixture.CurrentTotpCode(), currentPassword = fixture.AdminPassword,
-        });
-        Assert.Equal(HttpStatusCode.OK, issued.StatusCode);
-        using var proof = JsonDocument.Parse(await issued.Content.ReadAsStringAsync());
-        using var request = new HttpRequestMessage(HttpMethod.Put, PandaAuthAdminApi.ApplicationRoleGrants)
-        {
-            Content = JsonContent.Create(new AdminSetApplicationRoleGrantRequest(App, fixture.UserId, Role, granted)),
-        };
-        request.Headers.Add("X-Panda-Mfa-Grant", proof.RootElement.GetProperty("grantId").GetString());
-        return await client.SendAsync(request);
-    }
+    private static Task<HttpResponseMessage> ChangeAsync(SecurityProtocolFixture fixture, HttpClient client, bool granted)
+        => fixture.SetApplicationRoleGrantAsync(client, App, Role, fixture.UserId, granted);
 
     private sealed class QualificationFixture
     {

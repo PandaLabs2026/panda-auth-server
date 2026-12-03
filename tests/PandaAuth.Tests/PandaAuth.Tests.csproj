@@ -38,12 +38,16 @@
     <Compile Remove="ApplicationAuthorizationJointTests.cs" />
   </ItemGroup>
   <!-- Explicit isolated joint lane; ordinary Auth profiles do not build Oasis. -->
+  <PropertyGroup Condition="'$(OasisIdentityJoint)' == 'true'">
+    <OasisServerRoot Condition="'$(OasisServerRoot)' == ''">../../../panda-oasis-server</OasisServerRoot>
+  </PropertyGroup>
   <ItemGroup Condition="'$(OasisIdentityJoint)' == 'true'">
-    <ProjectReference Include="../../../panda-oasis-server/src/oasis/oasis.csproj" Aliases="OasisHost" />
-    <ProjectReference Include="../../../panda-oasis-server/tests/oasis.tests/oasis.tests.csproj" Aliases="OasisFixtures" />
+    <ProjectReference Include="$(OasisServerRoot)/src/oasis/oasis.csproj" Aliases="OasisHost" />
+    <ProjectReference Include="$(OasisServerRoot)/tests/oasis.tests/oasis.tests.csproj" Aliases="OasisFixtures" />
     <PackageReference Include="Microsoft.Playwright" VersionOverride="1.52.0" />
   </ItemGroup>
   <ItemGroup Condition="'$(OasisIdentityJoint)' != 'true'">
     <Compile Remove="OasisIdentityJointTests.cs" />
+    <Compile Remove="OasisAdminAdmissionJointTests.cs" />
   </ItemGroup>
 </Project>

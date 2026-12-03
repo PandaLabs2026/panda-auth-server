@@ -14,6 +14,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -37,7 +38,7 @@ namespace PandaAuth.Tests;
 
 // Explicit -p:OasisIdentityJoint=true lane. Both real Programs, two owned PG servers,
 // real code+PKCE/TOTP/RT rotation, real Chromium. Proxies only bridge TestServer to HTTPS.
-public sealed class OasisIdentityJointTests
+public sealed partial class OasisIdentityJointTests
 {
     [Fact]
     public async Task Browser_code_flow_rotation_revocation_and_unknown_response_keep_instance_boundaries()
@@ -318,6 +319,7 @@ public sealed class OasisIdentityJointTests
     {
         public int RefreshRequests;
         public bool UserinfoUnavailable, LoseRefreshResponse, TemporaryRefreshFailure, SlowUserinfo, HoldRefreshResponse, PrepareUnavailable;
+        public bool DecisionUnavailable { get; set; }
         public readonly TaskCompletionSource RefreshProcessed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource ReleaseRefresh = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public HttpClient CreateClient(string name) => new(new Handler(this, auth.Host.Server.CreateHandler()));
@@ -325,6 +327,9 @@ public sealed class OasisIdentityJointTests
         {
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             {
+                if (owner.DecisionUnavailable && request.RequestUri!.AbsolutePath ==
+                    PandaAuth.Shared.PandaAuthApplicationQualificationApi.DecisionRoute.Replace("{instanceKey}", AdmissionInstance, StringComparison.Ordinal))
+                    return new(HttpStatusCode.ServiceUnavailable);
                 if (request.RequestUri!.AbsolutePath == "/connect/userinfo" && owner.UserinfoUnavailable)
                     return new(HttpStatusCode.ServiceUnavailable);
                 if (request.RequestUri!.AbsolutePath == "/connect/userinfo" && owner.SlowUserinfo)
@@ -373,7 +378,8 @@ public sealed class OasisIdentityJointTests
             app.Run(async context =>
             {
                 using var request = new HttpRequestMessage(new HttpMethod(context.Request.Method), proxy!.Origin + context.Request.Path + context.Request.QueryString);
-                if (context.Request.ContentLength > 0) request.Content = new StreamContent(context.Request.Body);
+                if (context.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody == true)
+                    request.Content = new StreamContent(context.Request.Body);
                 foreach (var header in context.Request.Headers)
                     if (!request.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray())) request.Content?.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
                 using var response = await proxy.Client!.SendAsync(request, context.RequestAborted);
