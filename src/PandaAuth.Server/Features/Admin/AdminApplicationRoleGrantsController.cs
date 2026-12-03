@@ -44,10 +44,16 @@ public sealed class AdminApplicationRoleGrantsController(
             || subject.Any(char.IsControl))
             return Problem(statusCode: 400, title: "角色授予参数无效。");
 
+        var expectedQualification = request.ExpectedQualificationId;
+        if (expectedQualification is not null && (!granted || expectedQualification == Guid.Empty))
+            return Problem(statusCode: 400, title: "预期资格仅适用于授予操作，且必须为非空 UUID。");
+
+        var parameters = new Dictionary<string, string?> { ["subject"] = subject, ["roleKey"] = roleKey, ["granted"] = granted ? "true" : "false" };
+        if (expectedQualification is { } qualification)
+            parameters["expectedQualificationId"] = qualification.ToString("D");
         if (await MfaOperationGrantGate.ConsumeAsync(this, grants, securityEvents,
                 User.GetClaim(OpenIddictConstants.Claims.Subject) ?? string.Empty, MfaOperations.AdminSetApplicationRoleGrant,
-                key, new Dictionary<string, string?> { ["subject"] = subject, ["roleKey"] = roleKey, ["granted"] = granted ? "true" : "false" },
-                ct) is { } denied)
+                key, parameters, ct) is { } denied)
             return denied;
 
         var application = await db.RegisteredApplications.FindAsync([key], ct);
@@ -57,11 +63,12 @@ public sealed class AdminApplicationRoleGrantsController(
                 resource.ApplicationKey == key && resource.RoleKey == roleKey, ct))
             return Problem(statusCode: 409, title: "请先为应用角色配置适用 API 资源。");
         var result = await new ApplicationRoleGrantWriter(db, audit, HttpContext.RequestServices.GetService<ApplicationQualificationClient>()).ChangeAsync(application,
-            subject, roleKey, granted, User, HttpContext.Connection.RemoteIpAddress?.ToString(), ct);
+            subject, roleKey, granted, User, HttpContext.Connection.RemoteIpAddress?.ToString(), ct, expectedQualification);
         return result switch
         {
             ApplicationRoleGrantWriter.Result.Ineligible => Problem(statusCode: 400, title: "请选择邮箱已确认的有效账号。"),
             ApplicationRoleGrantWriter.Result.QualificationRequired => Problem(statusCode: 409, title: "当前账号缺少有效的应用成员资格。"),
+            ApplicationRoleGrantWriter.Result.QualificationChanged => Problem(statusCode: 409, title: "当前角色或成员资格与预期不匹配，请重新核对。"),
             ApplicationRoleGrantWriter.Result.QualificationUnavailable => Problem(statusCode: 503, title: "暂时无法核验应用成员资格。"),
             ApplicationRoleGrantWriter.Result.Conflict => Problem(statusCode: 409, title: "应用已被修改，请刷新后重试。"),
             _ => NoContent(),

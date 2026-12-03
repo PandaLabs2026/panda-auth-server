@@ -34,13 +34,7 @@ public sealed class TenantApplicationAdminDecisionTests
     public async Task Qualified_roles_bind_current_membership_renew_explicitly_and_revoke_without_the_provider()
     {
         var remote = new QualificationFixture();
-        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: Settings(), configure: services =>
-            services.ConfigureAll<HttpClientFactoryOptions>(options =>
-                options.HttpMessageHandlerBuilderActions.Add(builder =>
-                {
-                    if (builder.Name?.EndsWith("ApplicationQualificationClient", StringComparison.Ordinal) == true)
-                        builder.AdditionalHandlers.Add(new QualificationHandler(remote));
-                })));
+        await using var fixture = await CreateQualifiedFixtureAsync(remote);
         await fixture.EnableTotpAsync();
         await fixture.RegisterClientAsync("admin-web", PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience);
         await fixture.RegisterClientAsync("sample-web", "sample.action", "sample-business-api");
@@ -116,6 +110,57 @@ public sealed class TenantApplicationAdminDecisionTests
         Assert.False(await confirmed.RegisteredApplicationRoleGrants.AnyAsync(row => row.RoleKey == Role));
     }
 
+    [PostgresFact]
+    public async Task Migration_grant_requires_the_snapshot_qualification_and_binds_it_to_mfa()
+    {
+        var snapshot = Guid.NewGuid();
+        var replacement = Guid.NewGuid();
+        var remote = new QualificationFixture { Current = snapshot };
+        await using var fixture = await CreateQualifiedFixtureAsync(remote);
+        await fixture.EnableTotpAsync();
+        await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience);
+        await fixture.RegisterClientAsync("sample-web", "sample.action", "sample-business-api");
+        await RegisterDecisionClientsAsync(fixture);
+        await SeedApplicationAsync(fixture);
+        using var admin = fixture.Browser();
+        var adminTokens = await fixture.IssueAsync(admin, PandaAuthAdminApi.ClientId, "openid roles " + PandaAuthAdminApi.Scope);
+        admin.DefaultRequestHeaders.Authorization = new("Bearer", adminTokens.GetProperty("access_token").GetString()!);
+        using var machine = fixture.Browser();
+        var decision = await MachineTokenAsync(machine, DecisionClient, DecisionScope);
+
+        using var imported = await ImportAsync(snapshot);
+        Assert.Equal(HttpStatusCode.NoContent, imported.StatusCode);
+        Assert.True(await AllowedAsync(machine, decision, fixture.UserId, snapshot));
+        using var replay = await ImportAsync(snapshot);
+        Assert.Equal(HttpStatusCode.NoContent, replay.StatusCode);
+
+        remote.Current = replacement;
+        using var stale = await ImportAsync(snapshot);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        var calls = remote.Calls;
+        using var tampered = await ImportAsync(replacement, approved: snapshot);
+        Assert.Equal(HttpStatusCode.Forbidden, tampered.StatusCode);
+        using var noProvider = await ImportAsync(replacement, role: "viewer");
+        Assert.Equal(HttpStatusCode.Conflict, noProvider.StatusCode);
+        using var invalid = await ImportAsync(Guid.Empty);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.Equal(calls, remote.Calls);
+        Assert.False(await AllowedAsync(machine, decision, fixture.UserId, replacement));
+
+        await using var db = fixture.Context();
+        var grant = await db.RegisteredApplicationRoleGrants.SingleAsync(item => item.RoleKey == Role);
+        Assert.Equal(snapshot, grant.QualificationId);
+        Assert.Single(await db.AdminAuditLogs.Where(item => item.Action == AdminAuditAction.ApplicationSetRoleGrant).ToListAsync());
+        using var guardedRevoke = await fixture.SetApplicationRoleGrantAsync(admin, App, Role, fixture.UserId, false, snapshot);
+        Assert.Equal(HttpStatusCode.BadRequest, guardedRevoke.StatusCode);
+        using var revoke = await ChangeAsync(fixture, admin, false);
+        Assert.Equal(HttpStatusCode.NoContent, revoke.StatusCode);
+        Assert.False(await AllowedAsync(machine, decision, fixture.UserId, snapshot));
+
+        Task<HttpResponseMessage> ImportAsync(Guid expected, Guid? approved = null, string role = Role)
+            => fixture.SetApplicationRoleGrantAsync(admin, App, role, fixture.UserId, true, expected, approved);
+    }
+
     [Fact]
     public void Qualification_binding_rejects_reused_service_identity_and_private_platform_audience()
     {
@@ -151,6 +196,15 @@ public sealed class TenantApplicationAdminDecisionTests
         ["Auth:ApplicationQualifications:Bindings:0:DecisionAudience"] = DecisionAudience,
         ["Auth:ApplicationQualifications:Bindings:0:DecisionScope"] = DecisionScope,
     };
+
+    private static Task<SecurityProtocolFixture> CreateQualifiedFixtureAsync(QualificationFixture source)
+        => SecurityProtocolFixture.CreateAsync(settings: Settings(), configure: services =>
+            services.ConfigureAll<HttpClientFactoryOptions>(options =>
+                options.HttpMessageHandlerBuilderActions.Add(builder =>
+                {
+                    if (builder.Name?.EndsWith("ApplicationQualificationClient", StringComparison.Ordinal) == true)
+                        builder.AdditionalHandlers.Add(new QualificationHandler(source));
+                })));
 
     private static async Task RegisterDecisionClientsAsync(SecurityProtocolFixture fixture)
     {

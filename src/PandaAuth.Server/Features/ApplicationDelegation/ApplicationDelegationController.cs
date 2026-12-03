@@ -75,7 +75,7 @@ public sealed partial class ApplicationDelegationController(
     [HttpPut("~" + PandaAuthApplicationDelegationApi.RoleGrants)]
     public async Task<IActionResult> SetRoleGrant([FromBody] AdminSetApplicationRoleGrantRequest? request, CancellationToken ct)
     {
-        if (ParseChange(request) is not { } change) return BadRequest();
+        if (request?.ExpectedQualificationId is not null || ParseChange(request) is not { } change) return BadRequest();
         var application = await AuthorizeChangeAsync(change, ct);
         if (application is null) return StatusCode(403);
 

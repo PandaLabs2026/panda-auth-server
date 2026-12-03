@@ -222,7 +222,8 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         return ((System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(hash.AsSpan(offset, 4)) & int.MaxValue) % 1_000_000).ToString("D6");
     }
 
-    internal async Task<HttpResponseMessage> SetApplicationRoleGrantAsync(HttpClient admin, string app, string role, string subject, bool granted)
+    internal async Task<HttpResponseMessage> SetApplicationRoleGrantAsync(HttpClient admin, string app, string role,
+        string subject, bool granted, Guid? expectedQualification = null, Guid? approvedQualification = null)
     {
         // The fixture can grant and revoke within the same TOTP interval. Each operation still verifies its own MFA proof.
         await using (var db = Context())
@@ -231,17 +232,28 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
             factor.LastAcceptedTimeStep = null;
             await db.SaveChangesAsync();
         }
+        var parameters = new Dictionary<string, string?>
+        {
+            ["subject"] = subject,
+            ["roleKey"] = role,
+            ["granted"] = granted ? "true" : "false",
+        };
+        if ((approvedQualification ?? expectedQualification) is { } qualification)
+            parameters["expectedQualificationId"] = qualification.ToString("D");
         using var proofResponse = await admin.PostAsJsonAsync(PandaAuthAdminApi.MfaGrants, new
         {
             operation = MfaOperations.AdminSetApplicationRoleGrant, targetId = app,
-            parameters = new { subject, roleKey = role, granted = granted ? "true" : "false" },
+            parameters,
             totpCode = CurrentTotpCode(), currentPassword = AdminPassword,
         });
         Assert.Equal(HttpStatusCode.OK, proofResponse.StatusCode);
         using var proof = JsonDocument.Parse(await proofResponse.Content.ReadAsStringAsync());
         using var request = new HttpRequestMessage(HttpMethod.Put, PandaAuthAdminApi.ApplicationRoleGrants)
         {
-            Content = JsonContent.Create(new AdminSetApplicationRoleGrantRequest(app, subject, role, granted)),
+            Content = JsonContent.Create(new AdminSetApplicationRoleGrantRequest(app, subject, role, granted)
+            {
+                ExpectedQualificationId = expectedQualification,
+            }),
         };
         request.Headers.Add("X-Panda-Mfa-Grant", proof.RootElement.GetProperty("grantId").GetString());
         return await admin.SendAsync(request);

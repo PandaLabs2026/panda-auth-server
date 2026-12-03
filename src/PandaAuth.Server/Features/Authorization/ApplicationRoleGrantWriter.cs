@@ -15,10 +15,10 @@ namespace PandaAuth.Server.Features.Authorization;
 internal sealed class ApplicationRoleGrantWriter(PandaAuthDbContext db, AdminAuditWriter audit,
     ApplicationQualificationClient? qualifications = null)
 {
-    internal enum Result { Saved, Ineligible, QualificationRequired, QualificationUnavailable, Conflict }
+    internal enum Result { Saved, Ineligible, QualificationRequired, QualificationChanged, QualificationUnavailable, Conflict }
 
     public async Task<Result> ChangeAsync(RegisteredApplication application, string subject, string roleKey,
-        bool granted, ClaimsPrincipal actor, string? ipAddress, CancellationToken ct)
+        bool granted, ClaimsPrincipal actor, string? ipAddress, CancellationToken ct, Guid? expectedQualificationId = null)
     {
         var key = application.Key;
         var existing = await db.RegisteredApplicationRoleGrants.FindAsync([key, subject, roleKey], ct);
@@ -28,6 +28,8 @@ internal sealed class ApplicationRoleGrantWriter(PandaAuthDbContext db, AdminAud
         if (granted)
         {
             var binding = qualifications?.ForRole(key, roleKey);
+            if (binding is null && expectedQualificationId is not null)
+                return Result.QualificationChanged;
             if (binding is null && existing is not null)
                 return existing.QualificationId is null ? Result.Saved : Result.QualificationUnavailable;
             if (!await EligibleAsync(subject, ct)) return Result.Ineligible;
@@ -44,6 +46,8 @@ internal sealed class ApplicationRoleGrantWriter(PandaAuthDbContext db, AdminAud
                 if (lookup.Status != ApplicationQualificationClient.Status.Available)
                     return lookup.Status == ApplicationQualificationClient.Status.NotEligible
                         ? Result.QualificationRequired : Result.QualificationUnavailable;
+                if (expectedQualificationId is { } expected && lookup.Id != expected)
+                    return Result.QualificationChanged;
                 if (!await EligibleAsync(subject, ct)) return Result.Ineligible;
 
                 qualificationId = lookup.Id;
