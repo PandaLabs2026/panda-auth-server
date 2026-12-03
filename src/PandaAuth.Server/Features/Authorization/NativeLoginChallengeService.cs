@@ -171,7 +171,8 @@ internal sealed class NativeLoginChallengeService(
 
     private bool AllowsSubject(NativeLoginBinding binding, string subject)
         => binding.ResourceRevision is null ? settings.AllowsSubject(subject, configuration)
-            : settings.DedicatedResource is { } resource && resource.IsCurrent(configuration);
+            : settings.DedicatedResource is { } resource && resource.IsCurrent(configuration)
+                && (!resource.RequirePilotSubjectAdmission || settings.AllowsSubject(subject, configuration));
 
     private sealed record PendingUser(string UserId, string SecurityVersion);
 }

@@ -183,8 +183,9 @@ public sealed class AuthorizationController(
             return InvalidGrant("账号不存在或已被冻结。");
         }
 
-        if (isPilotClient && (configuration is null || !native!.AllowsSubject(user.Id, configuration)
-            || !authResult.Principal!.HasScope(PandeskCustomerRead.Scope)))
+        var requiresPilotAdmission = isPilotClient || dedicated?.RequirePilotSubjectAdmission is true;
+        if ((requiresPilotAdmission && (configuration is null || !native!.AllowsSubject(user.Id, configuration)))
+            || (isPilotClient && !authResult.Principal!.HasScope(PandeskCustomerRead.Scope)))
             return InvalidGrant("授权票据无效或已过期。");
 
         var principal = await CreatePrincipalAsync(user, authResult.Principal!.GetScopes(), authResult.Principal,
@@ -198,7 +199,7 @@ public sealed class AuthorizationController(
                 && (resource.HasInvalidAudience(principal)
                     || !await CanExchangeNativeResourceAsync(native, request.ClientId, resource.Scope, dedicated))))
             return InvalidNativeScope();
-        if (isPilotClient) NativeLoginRoute.SetPilotRevision(principal, native!.PilotRevision!);
+        if (requiresPilotAdmission) NativeLoginRoute.SetPilotRevision(principal, native!.PilotRevision!);
         dedicated?.Mark(principal);
         return SignIn(principal, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
