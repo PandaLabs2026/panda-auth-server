@@ -17,13 +17,17 @@ internal enum TenantApplicationAdminChangeStatus
     Conflict,
     ProofRequired,
     Ineligible,
+    NotFound,
+    Unavailable,
 }
 
 internal sealed record TenantApplicationAdminChangeResult(
     TenantApplicationAdminChangeStatus Status, TenantApplicationAdminState? State = null);
 
-internal sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, TimeProvider clock)
+public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, TimeProvider clock)
 {
+    private static readonly string NormalizedAdminRole = PandaAuthRoles.Admin.ToUpperInvariant();
+
     internal async Task<TenantApplicationAdminState> ReadAsync(
         TenantApplicationAdminTarget target, CancellationToken ct)
         => (await LatestAsync(target, ct))?.State ?? new(false, 0);
@@ -34,7 +38,7 @@ internal sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, 
         TenantApplicationAdminChange request,
         Func<CancellationToken, Task<bool>> verifyProof,
         Func<CancellationToken, Task<Guid?>> getQualification,
-        CancellationToken ct)
+        CancellationToken ct, bool writesEnabled)
     {
         if (request is not { Active: { } active, ExpectedRevision: >= 0, OperationId: { } operationId }
             || request.ExpectedRevision == long.MaxValue || operationId == Guid.Empty)
@@ -50,6 +54,9 @@ internal sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, 
         if (!await IsCurrentAdminAsync(actor, ct))
             return new(TenantApplicationAdminChangeStatus.Forbidden);
 
+        if (!writesEnabled)
+            return new(TenantApplicationAdminChangeStatus.Unavailable);
+
         var replay = await db.TenantApplicationAdminOperations.AsNoTracking().SingleOrDefaultAsync(
             row => row.Tenant == target.Tenant.Value && row.OperationId == operationId, ct);
         if (replay is not null)
@@ -64,15 +71,25 @@ internal sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, 
         if (previousRevision != request.ExpectedRevision)
             return new(TenantApplicationAdminChangeStatus.Conflict);
 
-        if (!await db.Users.AnyAsync(user => user.Id == target.Subject && (!active || user.Status == UserStatus.Active), ct))
+        var account = await db.Users.AsNoTracking().SingleOrDefaultAsync(user => user.Id == target.Subject, ct);
+        if (account is null)
+            return new(TenantApplicationAdminChangeStatus.NotFound);
+        if (active && account.Status != UserStatus.Active)
             return new(TenantApplicationAdminChangeStatus.Ineligible);
 
         if (!await verifyProof(ct))
+        {
+            // Keep the one-use MFA challenge and its rejection audit consumed.
+            await transaction.CommitAsync(ct);
             return new(TenantApplicationAdminChangeStatus.ProofRequired);
+        }
 
         var qualification = active ? await getQualification(ct) : null;
         if (active && (qualification is null || qualification == Guid.Empty))
+        {
+            await transaction.CommitAsync(ct);
             return new(TenantApplicationAdminChangeStatus.Ineligible);
+        }
 
         var operation = new TenantApplicationAdminOperation
         {
@@ -110,10 +127,13 @@ internal sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, 
             .OrderByDescending(row => row.Revision)
             .FirstOrDefaultAsync(ct);
 
-    private Task<bool> IsCurrentAdminAsync(string actor, CancellationToken ct)
+    internal Task<bool> AccountExistsAsync(string subject, CancellationToken ct)
+        => db.Users.AnyAsync(user => user.Id == subject, ct);
+
+    internal Task<bool> IsCurrentAdminAsync(string actor, CancellationToken ct)
         => (from user in db.Users
             join membership in db.UserRoles on user.Id equals membership.UserId
             join role in db.Roles on membership.RoleId equals role.Id
-            where user.Id == actor && user.Status == UserStatus.Active && role.NormalizedName == "ADMIN"
+            where user.Id == actor && user.Status == UserStatus.Active && role.NormalizedName == NormalizedAdminRole
             select user.Id).AnyAsync(ct);
 }

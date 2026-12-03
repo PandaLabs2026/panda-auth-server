@@ -29,7 +29,7 @@ public sealed class TenantApplicationAdminGrantPostgresTests
 
         var repeated = await service.ChangeAsync(target, actor.Id, grant,
             _ => throw new InvalidOperationException("Replays must not require a fresh proof."),
-            _ => throw new InvalidOperationException("Replays must not query Oasis."), default);
+            _ => throw new InvalidOperationException("Replays must not query Oasis."), default, writesEnabled: true);
         Assert.Equal(granted, repeated);
         Assert.Equal(new TenantApplicationAdminState(false, 2), await service.ReadAsync(target, default));
         Assert.Equal(2, await db.TenantApplicationAdminOperations.CountAsync());
@@ -70,7 +70,7 @@ public sealed class TenantApplicationAdminGrantPostgresTests
 
         var denied = await service.ChangeAsync(target, actor.Id, new(false, 1, Guid.NewGuid()),
             _ => throw new InvalidOperationException("Authorization precedes proof."),
-            _ => throw new InvalidOperationException("Revocation must not query Oasis."), default);
+            _ => throw new InvalidOperationException("Revocation must not query Oasis."), default, writesEnabled: true);
         Assert.Equal(TenantApplicationAdminChangeStatus.Forbidden, denied.Status);
         Assert.Equal(new TenantApplicationAdminState(true, 1), await service.ReadAsync(target, default));
     }
@@ -80,7 +80,7 @@ public sealed class TenantApplicationAdminGrantPostgresTests
         TenantApplicationAdminChange request)
         => service.ChangeAsync(target, actor, request, _ => Task.FromResult(true),
             _ => request.Active == true ? Task.FromResult<Guid?>(Qualification)
-                : throw new InvalidOperationException("Revocation must not query Oasis."), default);
+                : throw new InvalidOperationException("Revocation must not query Oasis."), default, writesEnabled: true);
 
     private static async Task<(PandaUser Actor, TenantApplicationAdminTarget Target)> SeedAsync(PandaAuthDbContext db)
     {

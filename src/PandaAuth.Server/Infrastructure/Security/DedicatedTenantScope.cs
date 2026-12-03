@@ -3,7 +3,7 @@ using PandaAuth.Shared;
 
 namespace PandaAuth.Server.Infrastructure.Security;
 
-internal static class TenantTotpPolicyScope
+internal static class DedicatedTenantScope
 {
     // The deployment must independently establish that its database belongs exclusively to this tenant.
     internal static TenantId? Resolve(AuthOptions options, string? dedicatedTenant)

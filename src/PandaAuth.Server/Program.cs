@@ -406,6 +406,7 @@ static async Task RunServerAsync(string[] args)
     builder.Services.AddScoped<TotpFactorService>();
     builder.Services.AddScoped<MfaService>();
     builder.Services.AddScoped<TenantTotpPolicyService>();
+    builder.Services.AddScoped<TenantApplicationAdminGrantService>();
     // 登录路径 MFA 挑战的 pending cookie（自包含受保护载荷，Auth:LoginMfa 默认关闭）。
     builder.Services.AddScoped<LoginMfaChallengeService>();
     builder.Services.AddSingleton<LoginRateLimiter>();
