@@ -42,6 +42,9 @@ public sealed partial class OasisMembershipJointTests
     private const string QualificationScope = "oasis.admin.qualification.read";
     private const string QualificationAudience = "oasis-admin-qualification-api";
     private const string DecisionClient = "fixture-decision-reader";
+    private const string LegacyClient = "fixture-console";
+    private const string LegacyScope = "oasis.admin.grants.write";
+    private const string LegacyAudience = "fixture-console-api";
 
     [Fact]
     public async Task Real_Oasis_session_observes_tenant_grant_revoke_outage_and_new_membership()
@@ -66,6 +69,8 @@ public sealed partial class OasisMembershipJointTests
         var lookupSecret = RandomNumberGenerator.GetHexString(48);
         var introspectionSecret = RandomNumberGenerator.GetHexString(48);
         var decisionSecret = RandomNumberGenerator.GetHexString(48);
+        var legacySecret = RandomNumberGenerator.GetHexString(48);
+        var legacyIntrospectionSecret = RandomNumberGenerator.GetHexString(48);
         bool lookupUnavailable = false, decisionUnavailable = false;
         HttpMessageInvoker? authBackchannel = null, oasisBackchannel = null;
 
@@ -118,6 +123,7 @@ public sealed partial class OasisMembershipJointTests
             {
                 (LookupClient, lookupSecret, QualificationScope, QualificationAudience),
                 (DecisionClient, decisionSecret, PandaAuthTenantApplicationAdminApi.DecisionScope, PandaAuthTenantApplicationAdminApi.DecisionAudience),
+                (LegacyClient, legacySecret, LegacyScope, LegacyAudience),
             })
             {
                 await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = scopeName, Resources = { audience } });
@@ -127,11 +133,14 @@ public sealed partial class OasisMembershipJointTests
                     Permissions = { Permissions.Endpoints.Token, Permissions.GrantTypes.ClientCredentials, Permissions.Prefixes.Scope + scopeName },
                 });
             }
-            await apps.CreateAsync(new OpenIddictApplicationDescriptor
+            foreach (var (audience, secret) in new[] { (QualificationAudience, introspectionSecret), (LegacyAudience, legacyIntrospectionSecret) })
             {
-                ClientId = QualificationAudience, ClientSecret = introspectionSecret, ClientType = ClientTypes.Confidential,
-                Permissions = { Permissions.Endpoints.Introspection },
-            });
+                await apps.CreateAsync(new OpenIddictApplicationDescriptor
+                {
+                    ClientId = audience, ClientSecret = secret, ClientType = ClientTypes.Confidential,
+                    Permissions = { Permissions.Endpoints.Introspection },
+                });
+            }
         }
 
         const string binding = "Oasis:IdentityBinding:";
@@ -169,6 +178,15 @@ public sealed partial class OasisMembershipJointTests
                 ownerUser, null, null, MembershipStatus.Active));
         }
         oasisSettings[binding + "WorkspaceTenantId"] = workspace.ToString();
+        const string legacySettings = "Oasis:PlatformAdminAccess:";
+        oasisSettings[legacySettings + "ManagementEnabled"] = "true";
+        oasisSettings[legacySettings + "Issuer"] = AuthOrigin;
+        oasisSettings[legacySettings + "OperatorIssuer"] = AuthOrigin;
+        oasisSettings[legacySettings + "WorkspaceId"] = workspace.ToString();
+        oasisSettings[legacySettings + "Audience"] = LegacyAudience;
+        oasisSettings[legacySettings + "ManagementClientId"] = LegacyClient;
+        oasisSettings[legacySettings + "IntrospectionClientId"] = LegacyAudience;
+        oasisSettings[legacySettings + "IntrospectionClientSecret"] = legacyIntrospectionSecret;
         var configured = new ConfigurationBuilder().AddInMemoryCollection(oasisSettings).Build();
         await using var oasis = new WebApplicationFactory<OasisOwner::Program>().WithWebHostBuilder(builder =>
         {
@@ -216,25 +234,76 @@ public sealed partial class OasisMembershipJointTests
         var tokens = await auth.IssueAsync(admin, PandaAuthAdminApi.ClientId, "openid roles " + PandaAuthAdminApi.Scope, callbackUri: adminCallback);
         admin.DefaultRequestHeaders.Authorization = new("Bearer", tokens.GetProperty("access_token").GetString());
         var grantPath = PandaAuthAdminApi.TenantApplicationAdminAccount(Instance, target.Id);
+        using var consoleMachine = auth.Host.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri(AuthOrigin), AllowAutoRedirect = false, HandleCookies = false,
+        });
+        using var consoleToken = await consoleMachine.PostAsync("/connect/token", new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["grant_type"] = GrantTypes.ClientCredentials, ["client_id"] = LegacyClient,
+            ["client_secret"] = legacySecret, ["scope"] = LegacyScope,
+        }));
+        Assert.Equal(HttpStatusCode.OK, consoleToken.StatusCode);
+        using var console = oasis.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri(OasisOrigin), AllowAutoRedirect = false, HandleCookies = false,
+        });
+        console.DefaultRequestHeaders.Authorization = new("Bearer",
+            (await consoleToken.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("access_token").GetString());
 
+        using var ownerScope = oasis.Services.CreateScope();
+        var ownerServices = ownerScope.ServiceProvider;
+        var legacy = ownerServices.GetRequiredService<OasisAdminAccessUseCase>();
+        var legacyStore = ownerServices.GetRequiredService<IOasisAdminAccessStore>();
+        var snapshot = await DrainAndReadLegacyGrantAsync(ownerServices, workspace, ownerUser, auth.UserId, async ct =>
+        {
+            using var rejected = await console.PutAsJsonAsync(
+                $"/internal/platform-admin/v1/workspaces/{workspace}/grants/{OasisAdminAccessUseCase.PermissionKey}/{ownerUser}", new
+                {
+                    state = "revoked", operationId = Guid.NewGuid(), reason = "Fixture write during cutover", expectedVersion = 1,
+                    operatorIssuer = AuthOrigin, operatorSubject = auth.UserId,
+                }, ct);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, rejected.StatusCode);
+            Assert.Equal("PLATFORM_GRANTS_FROZEN", (await rejected.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("code").GetString());
+        });
+        Assert.Equal((workspace, AuthOrigin, target.Id, qualification),
+            (snapshot.TenantId, snapshot.IdentityIssuer, snapshot.IdentitySubject, snapshot.QualificationId));
+        Assert.True(await legacy.HasAccessAsync(workspace, ownerUser, AuthOrigin, target.Id, default));
         await CheckAsync(member, probe, HttpStatusCode.Forbidden);
-        await ChangeAsync(true, 0);
+        var migratedOperation = await ChangeAsync(true, 0);
+        await using (var migrated = auth.Context())
+        {
+            var row = await migrated.TenantApplicationAdminOperations.SingleAsync(item => item.OperationId == migratedOperation);
+            Assert.Equal(snapshot.IdentitySubject, row.Subject);
+            Assert.Equal(snapshot.QualificationId, row.QualificationId);
+        }
         await CheckAsync(member, probe, HttpStatusCode.OK);
         decisionUnavailable = true;
         await CheckAsync(member, protectedRead, HttpStatusCode.ServiceUnavailable, "OASIS_ADMIN_ACCESS_UNAVAILABLE");
         using (var business = await member.GetAsync("/api/v1/auth/me")) Assert.Equal(HttpStatusCode.OK, business.StatusCode);
         decisionUnavailable = false;
         lookupUnavailable = true;
-        await ChangeAsync(false, 1);
+        var revokedOperation = await ChangeAsync(false, 1);
         await CheckAsync(member, probe, HttpStatusCode.Forbidden);
         await CheckAsync(member, protectedRead, HttpStatusCode.Forbidden, "OASIS_ADMIN_ACCESS_DENIED");
+        Assert.True(await legacy.HasAccessAsync(workspace, ownerUser, AuthOrigin, target.Id, default));
+        await using (var revocation = auth.Context())
+        {
+            var committed = await revocation.TenantApplicationAdminOperations.SingleAsync(item => item.OperationId == revokedOperation);
+            Assert.Equal((Tenant, Instance, snapshot.IdentitySubject, false), (committed.Tenant, committed.InstanceKey, committed.Subject, committed.Active));
+            var carryBack = new OasisAdminChange(false, snapshot.Version, committed.OperationId,
+                "Fixture carries back committed revocation", AuthOrigin, committed.ActorSubject);
+            Assert.Equal(OasisAdminChangeStatus.Accepted, (await legacy.ChangeAsync(workspace, ownerUser, carryBack, default)).Status);
+            Assert.Equal(OasisAdminChangeStatus.Accepted, (await legacy.ChangeAsync(workspace, ownerUser, carryBack, default)).Status);
+            Assert.Equal(committed.OperationId, (await legacyStore.LatestAsync(workspace, ownerUser, default))?.Id);
+            Assert.False(await legacy.HasAccessAsync(workspace, ownerUser, AuthOrigin, target.Id, default));
+        }
         lookupUnavailable = false;
         await ChangeAsync(true, 2);
         await CheckAsync(member, probe, HttpStatusCode.OK);
 
-        using var ownerScope = oasis.Services.CreateScope();
-        var members = ownerScope.ServiceProvider.GetRequiredService<ITenantMemberRepository>();
-        var qualifications = ownerScope.ServiceProvider.GetRequiredService<IMemberQualificationStore>();
+        var members = ownerServices.GetRequiredService<ITenantMemberRepository>();
+        var qualifications = ownerServices.GetRequiredService<IMemberQualificationStore>();
         var current = await members.GetByTenantAndUserAsync(workspace, ownerUser);
         await qualifications.ChangeAsync(workspace, null, ownerUser, ownerUser, current, false, "Fixture leaves", DateTimeOffset.UtcNow, default);
         await CheckAsync(member, probe, HttpStatusCode.Forbidden);
@@ -242,6 +311,7 @@ public sealed partial class OasisMembershipJointTests
         await qualifications.ChangeAsync(workspace, null, ownerUser, ownerUser, ended, true, "Fixture rejoins", DateTimeOffset.UtcNow, default);
         Assert.NotEqual(qualification, (await members.GetByTenantAndUserAsync(workspace, ownerUser))!.CurrentQualificationId);
         await CheckAsync(member, probe, HttpStatusCode.Forbidden);
+        Assert.False(await legacy.HasAccessAsync(workspace, ownerUser, AuthOrigin, target.Id, default));
 
         await using var audit = auth.Context();
         var entries = await audit.TenantApplicationAdminOperations.OrderBy(row => row.Revision).ToListAsync();
@@ -249,9 +319,10 @@ public sealed partial class OasisMembershipJointTests
         Assert.All(entries, row => Assert.Equal((Tenant, Instance, target.Id, auth.UserId),
             (row.Tenant, row.InstanceKey, row.Subject, row.ActorSubject)));
 
-        async Task ChangeAsync(bool active, long revision)
+        async Task<Guid> ChangeAsync(bool active, long revision)
         {
-            var change = new TenantApplicationAdminChange(active, revision, Guid.NewGuid());
+            var operation = Guid.NewGuid();
+            var change = new TenantApplicationAdminChange(active, revision, operation);
             using var challenge = await admin.PutAsJsonAsync(grantPath, change);
             Assert.Equal(HttpStatusCode.Forbidden, challenge.StatusCode);
             Assert.True(challenge.Headers.Contains(MfaOperationGrantGate.GrantRequiredHeader));
@@ -271,7 +342,52 @@ public sealed partial class OasisMembershipJointTests
             using var response = await admin.SendAsync(request);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal(new(active, revision + 1), await response.Content.ReadFromJsonAsync<TenantApplicationAdminState>());
+            return operation;
         }
+    }
+
+    private static async Task<OasisAdminAccessOperation> DrainAndReadLegacyGrantAsync(IServiceProvider services, Guid workspace,
+        Guid user, string operatorSubject, Func<CancellationToken, Task> verifyFrozen)
+    {
+        var access = services.GetRequiredService<OasisAdminAccessUseCase>();
+        var store = services.GetRequiredService<IOasisAdminAccessStore>();
+        var transactions = services.GetRequiredService<ITransactionalExecutor>();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var written = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var operation = Guid.NewGuid();
+        var inFlight = transactions.ExecuteAsync(async ct =>
+        {
+            var result = await access.ChangeAsync(workspace, user,
+                new(true, null, operation, "Fixture legacy grant", AuthOrigin, operatorSubject), ct);
+            Assert.Equal(OasisAdminChangeStatus.Accepted, result.Status);
+            written.SetResult();
+            await finish.Task.WaitAsync(ct);
+        }, deadline.Token);
+
+        async Task<OasisAdminAccessOperation> AfterDrainAsync()
+        {
+            await inFlight;
+            var snapshot = await store.LatestAsync(workspace, user, deadline.Token);
+            Assert.NotNull(snapshot);
+            Assert.Equal(operation, snapshot.Id);
+            Assert.True(snapshot.Active);
+            return snapshot;
+        }
+
+        var frozenSnapshot = AfterDrainAsync();
+        try
+        {
+            await written.Task.WaitAsync(deadline.Token);
+            await verifyFrozen(deadline.Token);
+            Assert.False(frozenSnapshot.IsCompleted);
+        }
+        finally
+        {
+            finish.TrySetResult();
+            await inFlight;
+        }
+        return await frozenSnapshot;
     }
 
     private static async Task SignInMemberAsync(HttpClient member, HttpClient auth, string name, string password)
