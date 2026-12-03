@@ -79,3 +79,17 @@ are development defaults, not production port assignments.
 入口持有原数据库租约，拒绝待迁移 Schema；整个登记及 Console 权限追加在一个 Serializable 事务中完成。资源映射、内省 client 类型/权限或专用 secret 漂移即回滚；不静默轮换、不改 Console 原 secret/hash、回调或其它属性，不删原权限或改变其它客户端。重入复用同一身份。成功仅输出 `cloud-config-registration-only-v1` 脱敏结果；失败不回显连接、SQL、secret 或底层异常，不自动重试。关闭 seed 开关、撤销代码或镜像回退都不会撤销已登记权限/token，实际撤销另按精确批次处理。
 
 本入口不注册 API 目标授权、Worker/Helper、mTLS/签名身份，也不证明真实人类登录、配置消费或最终验收；这些仍在原 OrgConfig 首批部署/真实使用批次完成。
+
+## Dedicated machine registration
+
+Run the server with `--register-machine-only` under the deployment's migration identity. Provide the following settings through the deployment's private configuration.
+
+| Key under `Auth:MachineRegistration` | Value |
+| --- | --- |
+| `Enabled` | Explicitly set to `true` for the one-off invocation. |
+| `Issuer`, `Database` | The HTTPS issuer and target database, matching `Auth:Issuer` and `ConnectionStrings:Migration`. |
+| `CallerId`, `CallerSecret` | Dedicated confidential client that uses Client Credentials. |
+| `ResourceId`, `ResourceSecret` | Separate confidential introspection client. Its ID is also the token's sole audience. |
+| `Scope` | A dedicated dotted read scope such as `example.directory.read`. |
+
+The command checks the database schema, takes the migration lease and creates the scope and two clients in one transaction. Repeating an identical registration verifies the existing records and credentials. Conflicting or pre-existing registrations cause the command to fail. After registration, verify token issuance and introspection against the running issuer through the deployment's normal adoption process.
