@@ -164,6 +164,8 @@ public sealed partial class OasisMembershipJointTests
         };
         var ownerUser = Guid.NewGuid();
         var qualification = Guid.NewGuid();
+        var legalEntityId = Guid.NewGuid();
+        const string legalEntityName = "Fixture legal entity";
         var seedConfiguration = new ConfigurationBuilder().AddInMemoryCollection(oasisSettings).Build();
         var seed = new ServiceCollection().AddLogging().AddSingleton<IConfiguration>(seedConfiguration);
         seed.AddOasisInfrastructure(seedConfiguration);
@@ -176,6 +178,8 @@ public sealed partial class OasisMembershipJointTests
             workspace = (await services.GetRequiredService<ITenantStore>().CreateDefaultAsync("Isolated Oasis", ownerUser)).Id;
             await services.GetRequiredService<ITenantMemberRepository>().AddAsync(new TenantMember(qualification, workspace,
                 ownerUser, null, null, MembershipStatus.Active));
+            await services.GetRequiredService<ILegalEntityRepository>()
+                .AddAsync(new LegalEntity(legalEntityId, workspace, legalEntityName));
         }
         oasisSettings[binding + "WorkspaceTenantId"] = workspace.ToString();
         const string legacySettings = "Oasis:PlatformAdminAccess:";
@@ -278,9 +282,10 @@ public sealed partial class OasisMembershipJointTests
             Assert.Equal(snapshot.QualificationId, row.QualificationId);
         }
         await CheckAsync(member, probe, HttpStatusCode.OK);
+        await CheckBusinessAccessAsync();
         decisionUnavailable = true;
         await CheckAsync(member, protectedRead, HttpStatusCode.ServiceUnavailable, "OASIS_ADMIN_ACCESS_UNAVAILABLE");
-        using (var business = await member.GetAsync("/api/v1/auth/me")) Assert.Equal(HttpStatusCode.OK, business.StatusCode);
+        await CheckBusinessAccessAsync();
         decisionUnavailable = false;
         lookupUnavailable = true;
         var revokedOperation = await ChangeAsync(false, 1);
@@ -318,6 +323,16 @@ public sealed partial class OasisMembershipJointTests
         Assert.Equal(new[] { true, false, true }, entries.Select(row => row.Active));
         Assert.All(entries, row => Assert.Equal((Tenant, Instance, target.Id, auth.UserId),
             (row.Tenant, row.InstanceKey, row.Subject, row.ActorSubject)));
+
+        async Task CheckBusinessAccessAsync()
+        {
+            using var response = await member.GetAsync($"/api/v1/core/legal-entities/{legalEntityId}");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var entity = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(legalEntityId, entity.GetProperty("id").GetGuid());
+            Assert.Equal(legalEntityName, entity.GetProperty("name").GetString());
+            Assert.False(entity.GetProperty("canEdit").GetBoolean());
+        }
 
         async Task<Guid> ChangeAsync(bool active, long revision)
         {
