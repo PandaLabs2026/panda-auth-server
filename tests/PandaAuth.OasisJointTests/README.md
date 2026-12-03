@@ -12,4 +12,14 @@ dotnet test tests/PandaAuth.OasisJointTests/PandaAuth.OasisJointTests.csproj --n
 
 夹具 finally 删除任务数据库、SQLite 和私有凭据目录；调用者完成全部检查后另行核对并删除自己创建的测试角色。未创建容器，不能清理其他会话资源。
 
+## Oasis Admin 准入
+
+`Real_Oasis_session_observes_tenant_grant_revoke_outage_and_new_membership` 启动两端实际 Program。使用同一 Oasis OIDC 会话观察授予、撤权和重入后的准入，通过隔离 PandaAuth 签发机器令牌，并通过密码和 TOTP 申请操作证明。测试还核对上游不可用、业务访问和持久化审计。TestServer 保留请求的 HTTPS Host 和回跳地址，套接字与证书由独立环境验收。
+
+使用登记的 Oasis PostgreSQL 开发通道时设置 `OASIS_PG_TESTS=1`，由 Oasis 自建和清理第二个隔离数据库。默认联验使用任务 SQLite。两种模式均需上文的 PandaAuth PostgreSQL。定向运行：
+
+```bash
+dotnet test tests/PandaAuth.OasisJointTests/PandaAuth.OasisJointTests.csproj --filter FullyQualifiedName~Real_Oasis_session_observes_tenant_grant_revoke
+```
+
 组织选择存储的独立协议用例在普通 `PandaAuth.Tests` 中，过滤 `OrganizationProfileProtocolTests` 运行。它需要同一隔离 PostgreSQL 边界以及当前系统 PATH 上与测试数据库兼容的 `pg_dump` / `pg_restore`；仅备份本用例创建的数据库并恢复至新的任务数据库，验证并发冲突、账号隔离和级联删除，finally 删除恢复库。工具缺失视为未完成，不能使用生产数据库或凭据补验。
