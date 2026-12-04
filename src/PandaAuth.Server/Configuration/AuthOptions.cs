@@ -354,7 +354,7 @@ public sealed class PandyAdminSeedOptions : FirstPartyWebSeedOptions
 
 /// <summary>
 /// pandy-mobile：形态同 asst-mobile（公共客户端 + 强制 PKCE + 刷新令牌）；
-/// 回调为 App Links，经配置注入，不做租户展开。
+/// 回调经配置注入，不做租户展开。Pandy Android 使用 cn.pandalabs.pandy://callback。
 /// </summary>
 public sealed class PandyMobileSeedOptions
 {
