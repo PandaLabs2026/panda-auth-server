@@ -3,6 +3,7 @@ using OpenIddict.Abstractions;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 using Microsoft.AspNetCore.Http;
 using PandaAuth.Server.Configuration;
+using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Shared;
 
 namespace PandaAuth.Server.Infrastructure.Security;
@@ -86,7 +87,7 @@ public sealed class TenantRedirectPolicy
         return callbacks is [var registered] && registered == redirectUri.OriginalString;
     }
 
-    public bool IsAllowed(TenantContext context, Uri redirectUri)
+    public bool IsAllowed(TenantContext context, Uri redirectUri, string? clientId = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(redirectUri);
@@ -100,6 +101,10 @@ public sealed class TenantRedirectPolicy
         if (string.Equals(redirectUri.Scheme, "panda", StringComparison.OrdinalIgnoreCase)
             && string.Equals(redirectUri.Host, "callback", StringComparison.OrdinalIgnoreCase))
             return true;
+
+        if (string.Equals(redirectUri.Scheme, "cn.pandalabs.pandy", StringComparison.OrdinalIgnoreCase))
+            return clientId == FirstPartyClients.PandyMobile
+                && string.Equals(redirectUri.OriginalString, "cn.pandalabs.pandy://callback", StringComparison.Ordinal);
 
         if (!string.Equals(redirectUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             return false;

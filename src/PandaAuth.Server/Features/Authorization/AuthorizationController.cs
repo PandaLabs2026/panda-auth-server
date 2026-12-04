@@ -45,7 +45,7 @@ public sealed class AuthorizationController(
 
         if (tenantContextAccessor.Current is { } tenant
             && (!Uri.TryCreate(request.RedirectUri, UriKind.Absolute, out var redirectUri)
-                || (!tenantRedirectPolicy.IsAllowed(tenant, redirectUri)
+                || (!tenantRedirectPolicy.IsAllowed(tenant, redirectUri, request.ClientId)
                     && !await tenantRedirectPolicy.AllowsRegisteredWebCallbackAsync(tenant, request.ClientId, redirectUri,
                         HttpContext.RequestServices.GetRequiredService<IOpenIddictApplicationManager>(),
                         HttpContext.RequestAborted))))
