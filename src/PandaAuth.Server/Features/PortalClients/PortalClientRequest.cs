@@ -19,7 +19,6 @@ internal sealed record PortalClientRequest(JsonElement Json, string Digest, bool
     internal const string ApexIssuer = "https://t0000-auth.pandacloud.cc/";
     internal const string ApexCallback = "https://t0000.pandacloud.cc/callback";
     internal const string ApexLogoutCallback = ApexCallback + "/logout";
-    internal const string PartitionCallback = "https://t0000.s001.pandacloud.cc/callback";
     internal const string Executor = "jiayuhu@tcloud-sh-01";
     internal static readonly string[] PermissionsSet = [Permissions.Endpoints.Authorization, Permissions.Endpoints.Token,
         Permissions.Endpoints.EndSession, Permissions.GrantTypes.AuthorizationCode, Permissions.ResponseTypes.Code, Permissions.Scopes.Profile];

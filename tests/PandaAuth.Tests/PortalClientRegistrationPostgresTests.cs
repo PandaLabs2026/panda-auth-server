@@ -56,8 +56,8 @@ public class PortalClientRegistrationPostgresTests
     {
         await using var fixture = await RegistrationDatabase.CreateAsync();
         var descriptor = PortalClientRequest.Descriptor("proof-apex");
-        descriptor.RedirectUris.Add(new Uri("https://t0000.s001.pandacloud.cc/callback"));
-        descriptor.PostLogoutRedirectUris.Add(new Uri("https://t0000.s001.pandacloud.cc/callback/logout"));
+        descriptor.RedirectUris.Add(new Uri("https://t0000.s001.pandalabs.cn/callback"));
+        descriptor.PostLogoutRedirectUris.Add(new Uri("https://t0000.s001.pandalabs.cn/callback/logout"));
         descriptor.RedirectUris.Add(new Uri("https://t0000.pandacloud.cc/callback"));
         descriptor.PostLogoutRedirectUris.Add(new Uri("https://t0000.pandacloud.cc/callback/logout"));
         descriptor.Permissions.Add(OpenIddictConstants.Permissions.Scopes.Roles);
@@ -104,7 +104,7 @@ public class PortalClientRegistrationPostgresTests
                 descriptor.PostLogoutRedirectUris.Add(new Uri("https://foreign.invalid/callback/logout"));
             }
             if (invalid == "unpaired")
-                descriptor.RedirectUris.Add(new Uri("https://t0000.s001.pandacloud.cc/callback"));
+                descriptor.RedirectUris.Add(new Uri("https://t0000.s001.pandalabs.cn/callback"));
             if (invalid == "extra-scope") descriptor.Permissions.Add("scp:email");
             await using var scope = fixture.Provider.CreateAsyncScope();
             await scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>().CreateAsync(descriptor);
