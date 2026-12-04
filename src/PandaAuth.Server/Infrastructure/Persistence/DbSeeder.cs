@@ -933,7 +933,7 @@ public static class DbSeeder
 
     /// <summary>
     /// 熊猫助理 App 公共客户端（asst-mobile / 并存窗口内的 pandy-mobile；公共客户端 / PKCE）的 upsert 播种：
-    /// 无密钥，仅回调白名单订正；回调为 App Links（https://t####-asst.sNNN.../app/callback/mobile），全部经配置注入。
+    /// 无密钥，回调白名单全部经配置注入。
     /// </summary>
     private static async Task SeedAssistantMobileApplicationAsync(
         IOpenIddictApplicationManager applications, SeedPermissionReconciler reconciliation,
@@ -944,7 +944,7 @@ public static class DbSeeder
         {
             if (redirectUris.Length == 0)
             {
-                throw new InvalidOperationException($"缺少 {configPrefix}:RedirectUris 配置（{clientId} 为 App Links 公共客户端）。");
+                throw new InvalidOperationException($"缺少 {configPrefix}:RedirectUris 配置（{clientId} 为原生公共客户端）。");
             }
 
             var descriptor = new OpenIddictApplicationDescriptor

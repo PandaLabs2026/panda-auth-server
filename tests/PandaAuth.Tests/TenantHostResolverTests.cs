@@ -113,6 +113,20 @@ public sealed class TenantRedirectPolicyTests
         Assert.False(policy.IsAllowed(tenant, new Uri("//t0043-asst.s001.pandalabs.cn/app")));
     }
 
+    [Theory]
+    [InlineData("pandy-mobile", "cn.pandalabs.pandy://callback", true)]
+    [InlineData("asst-mobile", "cn.pandalabs.pandy://callback", false)]
+    [InlineData(null, "cn.pandalabs.pandy://callback", false)]
+    [InlineData("pandy-mobile", "cn.pandalabs.pandy://callback/extra", false)]
+    [InlineData("pandy-mobile", "cn.pandalabs.pandy://callback?next=x", false)]
+    [InlineData("pandy-mobile", "cn.pandalabs.pandy://callback.evil", false)]
+    public void New_native_callback_is_exact_and_bound_to_the_pandy_client(string? clientId, string uri, bool expected)
+    {
+        var tenant = new TenantContext(TenantId.Parse("t0042"), TenantProduct.PandaAuth, "s001",
+            "t0042-auth.s001.pandacloud.cc", 1, TenantRouteState.Ready);
+        Assert.Equal(expected, new TenantRedirectPolicy().IsAllowed(tenant, new Uri(uri), clientId));
+    }
+
     [Fact]
     public void Allows_the_dual_pandy_label_host_of_the_assistant_product_only()
     {
