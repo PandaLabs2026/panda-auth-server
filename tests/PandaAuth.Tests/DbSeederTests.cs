@@ -1242,7 +1242,7 @@ public class DbSeederTests
             options.Seed.PandyMobile = new PandyMobileSeedOptions
             {
                 Enabled = true,
-                RedirectUris = ["https://t0042-pandy.s001.pandacloud.cc/app/callback/mobile"],
+                RedirectUris = ["cn.pandalabs.pandy://callback"],
                 PostLogoutRedirectUris = ["https://t0042-pandy.s001.pandacloud.cc/app/"],
             };
             options.Seed.PandyServer = new PandyServerSeedOptions
@@ -1334,7 +1334,7 @@ public class DbSeederTests
         var pandyMobile = await applications.FindByClientIdAsync(FirstPartyClients.PandyMobile);
         Assert.NotNull(pandyMobile);
         Assert.Equal(ClientTypes.Public, await applications.GetClientTypeAsync(pandyMobile));
-        Assert.Contains("https://t0042-pandy.s001.pandacloud.cc/app/callback/mobile",
+        Assert.Contains("cn.pandalabs.pandy://callback",
             await applications.GetRedirectUrisAsync(pandyMobile));
 
         // pandy-server：与 asst-server 同形态——仅内省端点、无回调面、密钥可验。
