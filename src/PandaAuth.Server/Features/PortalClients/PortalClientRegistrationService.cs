@@ -153,7 +153,7 @@ internal sealed class PortalClientRegistrationService(IServiceScopeFactory scope
             var logoutSet = logout.ToHashSet(StringComparer.Ordinal);
             Require(redirectSet.Count == redirects.Length && logoutSet.Count == logout.Length &&
                 redirectSet.Contains(ApexCallback) &&
-                redirectSet.All(uri => uri is ApexCallback or PartitionCallback or Callback) &&
+                redirectSet.All(uri => uri is ApexCallback or Callback) &&
                 logoutSet.SetEquals(redirectSet.Select(uri => uri + "/logout")), "registration-mismatch");
             // The proof describes the observed apex registration. The populated
             // descriptor is local to this read-only transaction and is never saved.
