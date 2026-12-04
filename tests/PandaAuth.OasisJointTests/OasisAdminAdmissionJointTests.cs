@@ -34,8 +34,7 @@ namespace PandaAuth.Tests;
 public sealed partial class OasisMembershipJointTests
 {
     private const string Tenant = "t9876";
-    private const string Instance = "t9876-oasis";
-    private const string OasisIdentityInstance = "panda-oasis-t9876";
+    private const string Instance = "panda-oasis-t9876";
     private const string AuthOrigin = "https://t9876-auth.pandacloud.cc/";
     private const string DecisionOrigin = "https://auth-service.fixture.test/";
     private const string OasisOrigin = "https://t9876-oasis.pandacloud.cc/";
@@ -157,7 +156,7 @@ public sealed partial class OasisMembershipJointTests
             ["Oasis:Auth:Oidc:Issuer"] = AuthOrigin, ["Oasis:Auth:Oidc:ClientId"] = FirstPartyClients.OasisWeb,
             ["Oasis:Auth:Oidc:ClientSecret"] = SecurityProtocolFixture.Secret,
             [binding + "Enabled"] = "true", [binding + "Issuer"] = AuthOrigin,
-            [binding + "PlatformTenantId"] = Tenant, [binding + "InstanceId"] = OasisIdentityInstance, [admission + "InstanceKey"] = Instance, [binding + "PublicOrigin"] = OasisOrigin,
+            [binding + "PlatformTenantId"] = Tenant, [binding + "InstanceId"] = Instance, [binding + "PublicOrigin"] = OasisOrigin,
             [lookup + "Enabled"] = "true", [lookup + "ServiceOrigin"] = OasisOrigin, [lookup + "CallerClientId"] = LookupClient,
             [lookup + "IntrospectionClientId"] = QualificationAudience, [lookup + "IntrospectionClientSecret"] = introspectionSecret,
             [admission + "AdmissionSource"] = "PandaAuth", [admission + "DecisionOrigin"] = DecisionOrigin,
