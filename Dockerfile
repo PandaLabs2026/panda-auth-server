@@ -37,6 +37,7 @@ LABEL cc.pandalabs.auth.operational-protocol="1" \
       cc.pandalabs.auth.schema-floor="online-signing-v1" \
       cc.pandalabs.auth.tenant-totp-policy="1" \
       cc.pandalabs.auth.activation-migrator="admin-resource-only-v1" \
+      cc.pandalabs.auth.tenant-application-admin-migrator="tenant-application-admin-only-v1" \
       cc.pandalabs.auth.activation-preservation="all-protected-rows-v1"
 RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources \
     && apt-get -o Acquire::Retries=0 -o Acquire::https::Timeout=30 update \

@@ -105,6 +105,14 @@ static async Task RunServerAsync(string[] args)
         return;
     }
 
+    if (TenantApplicationAdminMigrationCommand.IsRequested(args))
+    {
+        var commandBuilder = WebApplication.CreateBuilder([]);
+        Environment.ExitCode = await TenantApplicationAdminMigrationCommand.RunAsync(
+            args, commandBuilder.Configuration, commandBuilder.Environment, Console.Out);
+        return;
+    }
+
     if (AdminResourceMigrationCommand.IsRequested(args))
     {
         var commandBuilder = WebApplication.CreateBuilder([]);
