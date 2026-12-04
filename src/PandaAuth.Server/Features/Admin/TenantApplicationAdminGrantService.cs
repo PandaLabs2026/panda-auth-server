@@ -16,6 +16,7 @@ internal enum TenantApplicationAdminChangeStatus
     Invalid,
     Forbidden,
     Conflict,
+    QualificationChanged,
     ProofRequired,
     Ineligible,
     NotFound,
@@ -51,6 +52,9 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
         if (request is not { Active: { } active, ExpectedRevision: >= 0, OperationId: { } operationId }
             || request.ExpectedRevision == long.MaxValue || operationId == Guid.Empty)
             return new(TenantApplicationAdminChangeStatus.Invalid);
+        if (request.ExpectedQualificationId is { } expected
+            && (expected == Guid.Empty || !active || request.ExpectedRevision != 0))
+            return new(TenantApplicationAdminChangeStatus.Invalid);
 
         Guid? qualification = null;
         var qualificationUnavailable = false;
@@ -58,7 +62,8 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
         // calling Oasis, then repeat the checks under the account locks before any write.
         if (active)
         {
-            var preflight = await InspectAsync(target, actor, active, request.ExpectedRevision.Value, operationId, writesEnabled, ct);
+            var preflight = await InspectAsync(target, actor, active, request.ExpectedRevision.Value, operationId,
+                request.ExpectedQualificationId, writesEnabled, ct);
             if (preflight is null)
             {
                 try
@@ -83,11 +88,14 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
         foreach (var id in accountIds)
             await AccountSecurityTransaction.LockUserAsync(db, id, ct);
 
-        if (await InspectAsync(target, actor, active, request.ExpectedRevision.Value, operationId, writesEnabled, ct) is { } stopped)
+        if (await InspectAsync(target, actor, active, request.ExpectedRevision.Value, operationId,
+            request.ExpectedQualificationId, writesEnabled, ct) is { } stopped)
             return stopped;
 
         if (qualificationUnavailable)
             return new(TenantApplicationAdminChangeStatus.Unavailable);
+        if (request.ExpectedQualificationId is { } expectedQualification && qualification != expectedQualification)
+            return new(TenantApplicationAdminChangeStatus.QualificationChanged);
         if (active && (qualification is null || qualification == Guid.Empty))
             return new(TenantApplicationAdminChangeStatus.Ineligible);
 
@@ -129,7 +137,8 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
     }
 
     private async Task<TenantApplicationAdminChangeResult?> InspectAsync(TenantApplicationAdminTarget target,
-        string actor, bool active, long expectedRevision, Guid operationId, bool writesEnabled, CancellationToken ct)
+        string actor, bool active, long expectedRevision, Guid operationId, Guid? expectedQualification,
+        bool writesEnabled, CancellationToken ct)
     {
         if (!await IsCurrentAdminAsync(actor, ct))
             return new(TenantApplicationAdminChangeStatus.Forbidden);
@@ -142,6 +151,7 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
         if (replay is not null)
             return replay.InstanceKey == target.InstanceKey && replay.Subject == target.Subject
                 && replay.ActorSubject == actor && replay.Active == active && replay.Revision - 1 == expectedRevision
+                && (expectedQualification is null || expectedQualification == replay.QualificationId)
                 ? new(TenantApplicationAdminChangeStatus.Applied, replay.State)
                 : new(TenantApplicationAdminChangeStatus.Conflict);
 
