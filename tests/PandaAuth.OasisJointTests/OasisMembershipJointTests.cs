@@ -32,7 +32,7 @@ namespace PandaAuth.Tests;
 
 // Opt-in owning-host test. Both real Programs and their real authorization/persistence paths run;
 // only socket transport is replaced by TestServer, never membership or token issuance.
-public sealed class OasisMembershipJointTests
+public sealed partial class OasisMembershipJointTests
 {
     [Fact]
     public async Task Actual_organization_projection_obeys_consent_email_avatar_and_membership_revocation()

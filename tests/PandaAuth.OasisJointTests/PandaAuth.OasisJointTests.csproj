@@ -13,6 +13,7 @@
   <ItemGroup>
     <ProjectReference Include="../../src/PandaAuth.Server/PandaAuth.Server.csproj" />
     <ProjectReference Include="../../../panda-oasis-server/src/oasis/oasis.csproj" Aliases="OasisOwner" />
+    <ProjectReference Include="../../../panda-oasis-server/tests/oasis.tests/oasis.tests.csproj" Aliases="OasisFixtures" />
     <Compile Include="../PandaAuth.Tests/SecurityProtocolFixture.cs" Link="SecurityProtocolFixture.cs" />
     <Compile Include="../PandaAuth.Tests/ProtocolHostContentRoot.cs" Link="ProtocolHostContentRoot.cs" />
     <Compile Include="../PandaAuth.Tests/PostgresTestBoundary.cs" Link="PostgresTestBoundary.cs" />
