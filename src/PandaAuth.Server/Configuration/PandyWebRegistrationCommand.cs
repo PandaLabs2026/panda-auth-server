@@ -34,7 +34,7 @@ internal static class PandyWebRegistrationCommand
         try
         {
             var connection = new NpgsqlConnectionStringBuilder(configuration.GetConnectionString("Migration"));
-            if (!MatchesTarget(connection, environment))
+            if (!PandyRegistrationTarget.Matches(connection, environment))
                 return Refuse(output, "ConnectionStrings:Migration", "pandy_web_registration_provider_invalid");
 
             await using var provider = Features.PortalClients.PortalClientCommand.Services(connection.ConnectionString);
@@ -64,18 +64,6 @@ internal static class PandyWebRegistrationCommand
             // Keep database and client credentials out of the public receipt.
             return Refuse(output, Section, "pandy_web_registration_failed");
         }
-    }
-
-    private static bool MatchesTarget(NpgsqlConnectionStringBuilder connection, IHostEnvironment environment)
-    {
-        if (!string.IsNullOrEmpty(connection.Options) || !string.IsNullOrEmpty(connection.SearchPath))
-            return false;
-
-        return environment.IsDevelopment()
-            ? connection is { Host: "127.0.0.1", Port: 43823, Database: { } database }
-                && database.StartsWith("panda_auth_quality_", StringComparison.Ordinal)
-            : environment.IsProduction() && connection is
-                { Host: "pandalabs-postgres", Port: 5432, Database: "panda_auth_t0000", Username: "panda_auth_t0000_migrator" };
     }
 
     private static async Task<bool> CreateOrMatchAsync(IOpenIddictApplicationManager applications, string secret)
