@@ -61,6 +61,14 @@ static async Task RunServerAsync(string[] args)
         return;
     }
 
+    if (PandyMobileRegistrationCommand.IsRequested(args))
+    {
+        var commandBuilder = WebApplication.CreateBuilder([]);
+        Environment.ExitCode = await PandyMobileRegistrationCommand.RunAsync(args,
+            commandBuilder.Configuration, commandBuilder.Environment, Console.Out);
+        return;
+    }
+
     if (PandeskPilotRegistrationCommand.IsRequested(args))
     {
         var commandBuilder = WebApplication.CreateBuilder([]);
