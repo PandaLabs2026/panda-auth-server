@@ -56,8 +56,6 @@ public class PortalClientRegistrationPostgresTests
     {
         await using var fixture = await RegistrationDatabase.CreateAsync();
         var descriptor = PortalClientRequest.Descriptor("proof-apex");
-        descriptor.RedirectUris.Add(new Uri("https://t0000.s001.pandalabs.cn/callback"));
-        descriptor.PostLogoutRedirectUris.Add(new Uri("https://t0000.s001.pandalabs.cn/callback/logout"));
         descriptor.RedirectUris.Add(new Uri("https://t0000.pandacloud.cc/callback"));
         descriptor.PostLogoutRedirectUris.Add(new Uri("https://t0000.pandacloud.cc/callback/logout"));
         descriptor.Permissions.Add(OpenIddictConstants.Permissions.Scopes.Roles);
@@ -83,8 +81,10 @@ public class PortalClientRegistrationPostgresTests
         var observedManager = observedScope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
         var observed = new OpenIddictApplicationDescriptor();
         await observedManager.PopulateAsync(observed, (await observedManager.FindByClientIdAsync("proof-apex"))!);
-        Assert.Equal(3, observed.RedirectUris.Count);
-        Assert.Equal(3, observed.PostLogoutRedirectUris.Count);
+        Assert.Equal(descriptor.RedirectUris.OrderBy(uri => uri.AbsoluteUri),
+            observed.RedirectUris.OrderBy(uri => uri.AbsoluteUri));
+        Assert.Equal(descriptor.PostLogoutRedirectUris.OrderBy(uri => uri.AbsoluteUri),
+            observed.PostLogoutRedirectUris.OrderBy(uri => uri.AbsoluteUri));
         Assert.Equal((1, 0), await fixture.CountsAsync());
     }
 
@@ -92,7 +92,7 @@ public class PortalClientRegistrationPostgresTests
     public async Task ReadOnlyProof_ApexRejectsUnknownAndUnpairedCallbacksWithoutAudit()
     {
         await using var fixture = await RegistrationDatabase.CreateAsync();
-        foreach (var invalid in new[] { "unknown", "unpaired", "missing", "extra-scope" })
+        foreach (var invalid in new[] { "unknown", "retired", "unpaired", "missing", "extra-scope" })
         {
             var descriptor = PortalClientRequest.Descriptor("proof-" + invalid);
             descriptor.RedirectUris.Add(new Uri("https://t0000.pandacloud.cc/callback"));
@@ -103,15 +103,20 @@ public class PortalClientRegistrationPostgresTests
                 descriptor.RedirectUris.Add(new Uri("https://foreign.invalid/callback"));
                 descriptor.PostLogoutRedirectUris.Add(new Uri("https://foreign.invalid/callback/logout"));
             }
+            if (invalid == "retired")
+            {
+                descriptor.RedirectUris.Add(new Uri("https://t0000.s001.pandacloud.cc/callback"));
+                descriptor.PostLogoutRedirectUris.Add(new Uri("https://t0000.s001.pandacloud.cc/callback/logout"));
+            }
             if (invalid == "unpaired")
-                descriptor.RedirectUris.Add(new Uri("https://t0000.s001.pandalabs.cn/callback"));
+                descriptor.PostLogoutRedirectUris.Remove(new Uri(PortalClientRequest.LogoutCallback));
             if (invalid == "extra-scope") descriptor.Permissions.Add("scp:email");
             await using var scope = fixture.Provider.CreateAsyncScope();
             await scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>().CreateAsync(descriptor);
             var failure = await Assert.ThrowsAsync<PortalClientClosedException>(() => fixture.Service.VerifyAsync(ApexRequest("proof-" + invalid)));
             Assert.Equal("registration-mismatch", failure.Message);
         }
-        Assert.Equal((4, 0), await fixture.CountsAsync());
+        Assert.Equal((5, 0), await fixture.CountsAsync());
     }
 
     private static byte[] ApexRequest(string clientId)
