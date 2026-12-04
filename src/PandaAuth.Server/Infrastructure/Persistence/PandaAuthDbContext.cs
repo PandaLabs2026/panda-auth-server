@@ -39,6 +39,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
 
 
     internal DbSet<TenantTotpPolicy> TenantTotpPolicies => Set<TenantTotpPolicy>();
+    internal DbSet<TenantApplicationAdminOperation> TenantApplicationAdminOperations => Set<TenantApplicationAdminOperation>();
 
     public DbSet<MfaTotpFactor> TotpFactors => Set<MfaTotpFactor>();
 
@@ -70,6 +71,20 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.HasData(new TenantTotpPolicy());
         });
 
+        builder.Entity<TenantApplicationAdminOperation>(entity =>
+        {
+            entity.ToTable(TenantApplicationAdminOperation.TableName, table =>
+            {
+                table.HasCheckConstraint("CK_application_admin_revision", "\"Revision\" > 0");
+                table.HasCheckConstraint("CK_application_admin_qualification", "\"Active\" = (\"QualificationId\" IS NOT NULL)");
+            });
+            entity.HasKey(x => new { x.Tenant, x.OperationId });
+            entity.Property(x => x.Tenant).HasMaxLength(5);
+            entity.Property(x => x.InstanceKey).HasMaxLength(128);
+            entity.Property(x => x.Subject).HasMaxLength(450);
+            entity.Property(x => x.ActorSubject).HasMaxLength(450);
+            entity.HasIndex(x => new { x.Tenant, x.InstanceKey, x.Subject, x.Revision }).IsUnique();
+        });
         builder.Entity<PandaUser>(entity =>
         {
             entity.ToTable("panda_users");

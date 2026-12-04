@@ -155,7 +155,7 @@ public sealed class TenantTotpPolicyService(
             .SingleAsync(cancellationToken);
 
     private TenantId? ConfiguredTenant()
-        => TenantTotpPolicyScope.Resolve(options.Value, options.Value.TenantTotpDedicatedTenant);
+        => DedicatedTenantScope.Resolve(options.Value, options.Value.TenantTotpDedicatedTenant);
 
     private Task<bool> IsAdminAsync(string userId, CancellationToken cancellationToken)
         => AdminIds(db).AnyAsync(id => id == userId, cancellationToken);

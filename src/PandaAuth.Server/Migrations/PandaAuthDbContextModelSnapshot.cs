@@ -1122,6 +1122,55 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("signing_keys", (string)null);
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.TenantApplicationAdminOperation", b =>
+                {
+                    b.Property<string>("Tenant")
+                        .HasMaxLength(5)
+                        .HasColumnType("character varying(5)");
+
+                    b.Property<Guid>("OperationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("Active")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("ActorSubject")
+                        .IsRequired()
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.Property<string>("InstanceKey")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTimeOffset>("OccurredAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("QualificationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("Revision")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("Subject")
+                        .IsRequired()
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.HasKey("Tenant", "OperationId");
+
+                    b.HasIndex("Tenant", "InstanceKey", "Subject", "Revision")
+                        .IsUnique();
+
+                    b.ToTable("panda_tenant_application_admin_operations", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_application_admin_qualification", "\"Active\" = (\"QualificationId\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_application_admin_revision", "\"Revision\" > 0");
+                        });
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.TenantTotpPolicy", b =>
                 {
                     b.Property<int>("Id")

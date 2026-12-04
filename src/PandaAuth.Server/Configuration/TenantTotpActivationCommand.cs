@@ -18,7 +18,7 @@ internal static class TenantTotpActivationCommand
 
         var auth = configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
         if (auth.TenantTotpDedicatedTenant != expectedTenant
-            || TenantTotpPolicyScope.Resolve(auth, expectedTenant) is null)
+            || DedicatedTenantScope.Resolve(auth, expectedTenant) is null)
             return Invalid(output, "tenant_totp_activation_tenant_mismatch");
 
         try
