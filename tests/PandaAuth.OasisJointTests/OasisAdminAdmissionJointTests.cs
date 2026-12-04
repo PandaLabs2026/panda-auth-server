@@ -34,7 +34,7 @@ namespace PandaAuth.Tests;
 public sealed partial class OasisMembershipJointTests
 {
     private const string Tenant = "t9876";
-    private const string Instance = "t9876-oasis";
+    private const string Instance = "panda-oasis-t9876";
     private const string AuthOrigin = "https://t9876-auth.pandacloud.cc/";
     private const string DecisionOrigin = "https://auth-service.fixture.test/";
     private const string OasisOrigin = "https://t9876-oasis.pandacloud.cc/";
