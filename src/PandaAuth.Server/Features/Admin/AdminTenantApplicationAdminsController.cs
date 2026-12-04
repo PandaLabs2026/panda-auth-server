@@ -56,10 +56,14 @@ public sealed class AdminTenantApplicationAdminsController(
         if (Actor is not { } actor) return Forbidden();
         if (!IsRegistered(instanceKey) || !TenantApplicationAdminOptions.IsSubject(subject)) return NotFound();
 
+        var settings = options.Value.TenantApplicationAdmin;
+        var importRequested = request.ExpectedQualificationId.HasValue;
+        var writesEnabled = settings.WritesEnabled != settings.MigrationImportEnabled
+            && (importRequested ? settings.MigrationImportEnabled : settings.WritesEnabled);
         IActionResult? proofDenied = null;
         var result = await grants.ChangeAsync(new(tenant, instanceKey, subject), actor, request,
             VerifyProofAsync, cancellationToken => qualification.GetQualificationAsync(instanceKey, subject, cancellationToken),
-            ct, writesEnabled: options.Value.TenantApplicationAdmin.WritesEnabled);
+            ct, writesEnabled);
 
         return result.Status switch
         {
@@ -67,6 +71,7 @@ public sealed class AdminTenantApplicationAdminsController(
             TenantApplicationAdminChangeStatus.Invalid => BadRequest(),
             TenantApplicationAdminChangeStatus.Forbidden => Forbidden(),
             TenantApplicationAdminChangeStatus.Conflict => Conflict(),
+            TenantApplicationAdminChangeStatus.QualificationChanged => Conflict(new { code = "qualification_changed" }),
             TenantApplicationAdminChangeStatus.ProofRequired => proofDenied ?? Forbidden(),
             TenantApplicationAdminChangeStatus.NotFound => NotFound(),
             TenantApplicationAdminChangeStatus.Unavailable => StatusCode(StatusCodes.Status503ServiceUnavailable),
@@ -76,16 +81,19 @@ public sealed class AdminTenantApplicationAdminsController(
 
         async Task<bool> VerifyProofAsync(CancellationToken cancellationToken)
         {
+            var parameters = new Dictionary<string, string?>
+            {
+                ["tenant"] = tenant.Value,
+                ["instanceKey"] = instanceKey,
+                ["active"] = request.Active == true ? "true" : "false",
+                ["expectedRevision"] = request.ExpectedRevision!.Value.ToString(CultureInfo.InvariantCulture),
+                ["operationId"] = request.OperationId!.Value.ToString("D"),
+            };
+            if (request.ExpectedQualificationId is { } expectedQualification)
+                parameters["expectedQualificationId"] = expectedQualification.ToString("D");
+
             proofDenied = await MfaOperationGrantGate.ConsumeAsync(this, mfa, audit, actor,
-                MfaOperations.AdminUpdateTenantApplicationAdmin, subject,
-                new Dictionary<string, string?>
-                {
-                    ["tenant"] = tenant.Value,
-                    ["instanceKey"] = instanceKey,
-                    ["active"] = request.Active == true ? "true" : "false",
-                    ["expectedRevision"] = request.ExpectedRevision!.Value.ToString(CultureInfo.InvariantCulture),
-                    ["operationId"] = request.OperationId!.Value.ToString("D"),
-                }, cancellationToken);
+                MfaOperations.AdminUpdateTenantApplicationAdmin, subject, parameters, cancellationToken);
             return proofDenied is null;
         }
     }

@@ -82,6 +82,67 @@ public sealed class TenantApplicationAdminGrantTests
             });
     }
 
+    [PostgresFact]
+    public async Task Import_requires_the_frozen_qualification_and_binds_it_to_the_proof_and_replay()
+    {
+        await using var fixture = await CreateFixtureAsync(writesEnabled: false, importEnabled: true);
+        using var browser = await SignInAsync(fixture);
+        var target = await AddAccountAsync(fixture);
+        var path = PandaAuthAdminApi.TenantApplicationAdminAccount(Instance, target);
+        var sourceOperation = Guid.NewGuid();
+        var stale = Guid.NewGuid();
+
+        using var drift = await ImportAsync(stale);
+        Assert.Equal(HttpStatusCode.Conflict, drift.StatusCode);
+        Assert.Equal("qualification_changed", (await drift.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        Assert.Equal(new(false, 0), await browser.GetFromJsonAsync<TenantApplicationAdminState>(path));
+
+        using var challenge = await ImportAsync(Qualification);
+        Assert.Equal(HttpStatusCode.Forbidden, challenge.StatusCode);
+        var binding = await challenge.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(Qualification.ToString("D"), binding.GetProperty("parameters").GetProperty("expectedQualificationId").GetString());
+        using var ordinaryWrite = await ImportAsync(null);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, ordinaryWrite.StatusCode);
+        var unrelatedBinding = JsonSerializer.SerializeToElement(new
+        {
+            operation = binding.GetProperty("operation"),
+            targetId = binding.GetProperty("targetId"),
+            parameters = binding.GetProperty("parameters").EnumerateObject()
+                .Where(item => item.Name != "expectedQualificationId")
+                .ToDictionary(item => item.Name, item => item.Value),
+        });
+        var proof = await IssueProofAsync(fixture, browser, unrelatedBinding);
+        using var differentIntent = await ImportAsync(Qualification, proof);
+        Assert.Equal(HttpStatusCode.Forbidden, differentIntent.StatusCode);
+        Assert.Equal(new(false, 0), await browser.GetFromJsonAsync<TenantApplicationAdminState>(path));
+
+        var importProof = await IssueProofAsync(fixture, browser, binding);
+        using var imported = await ImportAsync(Qualification, importProof);
+        Assert.Equal(HttpStatusCode.OK, imported.StatusCode);
+        using var retry = await ImportAsync(Qualification);
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        using var changedRetry = await ImportAsync(stale);
+        Assert.Equal(HttpStatusCode.Conflict, changedRetry.StatusCode);
+        await using var db = fixture.Context();
+        var audit = await db.TenantApplicationAdminOperations.SingleAsync(row => row.Subject == target);
+        Assert.Equal((sourceOperation, fixture.UserId, (Guid?)Qualification, 1L),
+            (audit.OperationId, audit.ActorSubject, audit.QualificationId, audit.Revision));
+
+        async Task<HttpResponseMessage> ImportAsync(Guid? expected, Guid? operationProof = null)
+        {
+            using var message = new HttpRequestMessage(HttpMethod.Put, path)
+            {
+                Content = JsonContent.Create(new
+                {
+                    active = true, expectedRevision = 0, operationId = sourceOperation, expectedQualificationId = expected,
+                }),
+            };
+            if (operationProof is { } proofId)
+                message.Headers.Add(MfaOperationGrantGate.GrantHeader, proofId.ToString("D"));
+            return await browser.SendAsync(message);
+        }
+    }
+
     [PostgresTheory]
     [InlineData("member")]
     [InlineData("application-admin")]
@@ -155,7 +216,7 @@ public sealed class TenantApplicationAdminGrantTests
 
     private static Uri TenantOrigin(string tenant) => new($"https://{tenant}-auth.pandacloud.cc/");
 
-    private static Task<SecurityProtocolFixture> CreateFixtureAsync(bool writesEnabled = true, string tenant = Tenant)
+    private static Task<SecurityProtocolFixture> CreateFixtureAsync(bool writesEnabled = true, string tenant = Tenant, bool importEnabled = false)
         => SecurityProtocolFixture.CreateAsync(
             services => services.AddScoped<ITenantApplicationAdminQualification, FixtureQualification>(),
             new Dictionary<string, string>
@@ -168,6 +229,7 @@ public sealed class TenantApplicationAdminGrantTests
                 ["Auth:TenantRouting:Bindings:0:Zone"] = "",
                 ["Auth:TenantApplicationAdmin:DedicatedTenant"] = tenant,
                 ["Auth:TenantApplicationAdmin:WritesEnabled"] = writesEnabled.ToString(),
+                ["Auth:TenantApplicationAdmin:MigrationImportEnabled"] = importEnabled.ToString(),
                 [$"Auth:TenantApplicationAdmin:Applications:{Instance}"] = "Isolated test app",
             });
 
