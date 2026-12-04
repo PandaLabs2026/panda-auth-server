@@ -46,6 +46,8 @@ public sealed class AuthOptions
     /// <summary>Deployment-verified dedicated database owner. Required for tenant TOTP policy activation.</summary>
     public string? TenantTotpDedicatedTenant { get; set; }
 
+    public TenantApplicationAdminOptions TenantApplicationAdmin { get; set; } = new();
+
     /// <summary>泄露密码检测（HIBP k-anonymity）；默认关闭——自托管部署可能没有稳定外网出口。</summary>
     public HibpOptions Hibp { get; set; } = new();
 

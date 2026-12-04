@@ -84,7 +84,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         catch { await fixture.DisposeAsync(); throw; }
     }
 
-    internal async Task RegisterClientAsync(string clientId, string? scopeName = null, string? audience = null)
+    internal async Task RegisterClientAsync(string clientId, string? scopeName = null, string? audience = null, Uri? callbackUri = null)
     {
         using var scope = Host.Services.CreateScope();
         if (scopeName is not null)
@@ -101,7 +101,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         {
             ClientId = clientId, ClientSecret = Secret, ClientType = ClientTypes.Confidential,
             ConsentType = ConsentTypes.Implicit,
-            RedirectUris = { new Uri("http://localhost/callback") },
+            RedirectUris = { callbackUri ?? new Uri("http://localhost/callback") },
             Permissions =
             {
                 Permissions.Endpoints.Authorization, Permissions.Endpoints.Token,
@@ -143,10 +143,11 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
     }
 
     internal async Task<JsonElement> IssueAsync(HttpClient browser, string clientId, string scopes = "openid roles offline_access",
-        Func<Task>? beforeExchange = null, HttpStatusCode expected = HttpStatusCode.OK)
+        Func<Task>? beforeExchange = null, HttpStatusCode expected = HttpStatusCode.OK, Uri? callbackUri = null)
     {
+        var redirectUri = callbackUri?.AbsoluteUri ?? "http://localhost/callback";
         var authorize = "/connect/authorize?client_id=" + Uri.EscapeDataString(clientId) +
-            "&redirect_uri=http%3A%2F%2Flocalhost%2Fcallback&response_type=code&scope=" + Uri.EscapeDataString(scopes) +
+            "&redirect_uri=" + Uri.EscapeDataString(redirectUri) + "&response_type=code&scope=" + Uri.EscapeDataString(scopes) +
             "&state=security-state&nonce=security-nonce&code_challenge_method=S256&code_challenge=" +
             Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(SHA256.HashData(Encoding.ASCII.GetBytes(Verifier)));
         var callback = await CompleteAuthorizationAsync(browser, authorize);
@@ -156,7 +157,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         using var exchange = new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["client_id"] = clientId, ["client_secret"] = Secret, ["grant_type"] = GrantTypes.AuthorizationCode,
-            ["code"] = query["code"].ToString(), ["redirect_uri"] = "http://localhost/callback", ["code_verifier"] = Verifier,
+            ["code"] = query["code"].ToString(), ["redirect_uri"] = redirectUri, ["code_verifier"] = Verifier,
         });
         using var response = await browser.PostAsync("/connect/token", exchange);
         Assert.Equal(expected, response.StatusCode);

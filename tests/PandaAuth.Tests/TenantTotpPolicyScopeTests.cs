@@ -19,7 +19,7 @@ public sealed class TenantTotpPolicyScopeTests
     public void Requires_an_explicit_tenant_matching_the_auth_issuer(string tenant, string issuer, bool allowed)
     {
         var options = new AuthOptions { Issuer = issuer };
-        Assert.Equal(allowed, TenantTotpPolicyScope.Resolve(options, tenant) is not null);
+        Assert.Equal(allowed, DedicatedTenantScope.Resolve(options, tenant) is not null);
     }
 
     [Theory]
@@ -42,7 +42,7 @@ public sealed class TenantTotpPolicyScopeTests
             },
         };
 
-        Assert.Equal(allowed, TenantTotpPolicyScope.Resolve(options, "t0042") is not null);
+        Assert.Equal(allowed, DedicatedTenantScope.Resolve(options, "t0042") is not null);
     }
 
     [Fact]
@@ -62,6 +62,6 @@ public sealed class TenantTotpPolicyScopeTests
             },
         };
 
-        Assert.Null(TenantTotpPolicyScope.Resolve(options, "t0042"));
+        Assert.Null(DedicatedTenantScope.Resolve(options, "t0042"));
     }
 }
