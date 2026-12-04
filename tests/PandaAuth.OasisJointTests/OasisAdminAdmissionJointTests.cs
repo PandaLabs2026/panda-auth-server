@@ -166,6 +166,8 @@ public sealed partial class OasisMembershipJointTests
         var qualification = Guid.NewGuid();
         var legalEntityId = Guid.NewGuid();
         const string legalEntityName = "Fixture legal entity";
+        var salesApp = new Application(Guid.NewGuid(), "Isolated Sales", "", BuiltInAppKeys.SalesWorkbench);
+        var ownedAccount = Guid.NewGuid();
         var seedConfiguration = new ConfigurationBuilder().AddInMemoryCollection(oasisSettings).Build();
         var seed = new ServiceCollection().AddLogging().AddSingleton<IConfiguration>(seedConfiguration);
         seed.AddOasisInfrastructure(seedConfiguration);
@@ -176,8 +178,25 @@ public sealed partial class OasisMembershipJointTests
             await services.GetRequiredService<IUserRepository>().AddAsync(new User(ownerUser, target.Email!, "Isolation member",
                 providerIssuer: AuthOrigin, providerSubject: target.Id));
             workspace = (await services.GetRequiredService<ITenantStore>().CreateDefaultAsync("Isolated Oasis", ownerUser)).Id;
-            await services.GetRequiredService<ITenantMemberRepository>().AddAsync(new TenantMember(qualification, workspace,
-                ownerUser, null, null, MembershipStatus.Active));
+            var seededMembers = services.GetRequiredService<ITenantMemberRepository>();
+            await seededMembers.AddAsync(new TenantMember(qualification, workspace, ownerUser, null, null, MembershipStatus.Active));
+            await services.GetRequiredService<IApplicationRepository>().AddAsync(salesApp);
+            var now = DateTimeOffset.UtcNow;
+            await services.GetRequiredService<ITenantAppEnablementRepository>().AddAsync(new TenantAppEnablement(
+                Guid.NewGuid(), workspace, salesApp.Id, TenantAppEnablementStatus.Active, ownerUser, now, now));
+            await seededMembers.AddAsync(new TenantMember(Guid.NewGuid(), workspace, ownerUser, salesApp.Id,
+                """["sales_rep"]""", MembershipStatus.Active));
+            var people = services.GetRequiredService<IPersonRepository>();
+            var salesperson = new Person(Guid.NewGuid(), "Isolation salesperson", workspace, userId: ownerUser);
+            var otherOwner = new Person(Guid.NewGuid(), "Other salesperson", workspace);
+            await people.AddAsync(salesperson);
+            await people.AddAsync(otherOwner);
+            var dueAt = now.AddDays(-2);
+            var accounts = services.GetRequiredService<IAccountRepository>();
+            await accounts.AddAsync(new Account(ownedAccount, salesApp.Id, "My customer", nextActionNote: "Call back",
+                nextActionDueAt: dueAt, ownerPersonId: salesperson.Id, tenantId: workspace));
+            await accounts.AddAsync(new Account(Guid.NewGuid(), salesApp.Id, "Another customer", nextActionNote: "Call back",
+                nextActionDueAt: dueAt, ownerPersonId: otherOwner.Id, tenantId: workspace));
             await services.GetRequiredService<ILegalEntityRepository>()
                 .AddAsync(new LegalEntity(legalEntityId, workspace, legalEntityName));
         }
@@ -282,15 +301,19 @@ public sealed partial class OasisMembershipJointTests
             Assert.Equal(snapshot.QualificationId, row.QualificationId);
         }
         await CheckAsync(member, probe, HttpStatusCode.OK);
+        var personalQueue = $"/api/v1/tenant-apps/{salesApp.Id}/sales/personal-follow-ups?tenantId={workspace}";
+        await CheckPersonalQueueAsync();
         await CheckBusinessAccessAsync();
         decisionUnavailable = true;
         await CheckAsync(member, protectedRead, HttpStatusCode.ServiceUnavailable, "OASIS_ADMIN_ACCESS_UNAVAILABLE");
         await CheckBusinessAccessAsync();
+        await CheckPersonalQueueAsync();
         decisionUnavailable = false;
         lookupUnavailable = true;
         var revokedOperation = await ChangeAsync(false, 1);
         await CheckAsync(member, probe, HttpStatusCode.Forbidden);
         await CheckAsync(member, protectedRead, HttpStatusCode.Forbidden, "OASIS_ADMIN_ACCESS_DENIED");
+        await CheckPersonalQueueAsync();
         Assert.True(await legacy.HasAccessAsync(workspace, ownerUser, AuthOrigin, target.Id, default));
         await using (var revocation = auth.Context())
         {
@@ -317,6 +340,17 @@ public sealed partial class OasisMembershipJointTests
         Assert.NotEqual(qualification, (await members.GetByTenantAndUserAsync(workspace, ownerUser))!.CurrentQualificationId);
         await CheckAsync(member, probe, HttpStatusCode.Forbidden);
         Assert.False(await legacy.HasAccessAsync(workspace, ownerUser, AuthOrigin, target.Id, default));
+
+        async Task CheckPersonalQueueAsync()
+        {
+            using var response = await member.GetAsync(personalQueue);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var queue = await response.Content.ReadFromJsonAsync<JsonElement>();
+            var action = Assert.Single(queue.GetProperty("overdue").EnumerateArray());
+            Assert.Equal(ownedAccount, action.GetProperty("sourceId").GetGuid());
+            Assert.Empty(queue.GetProperty("today").EnumerateArray());
+            Assert.Empty(queue.GetProperty("tomorrow").EnumerateArray());
+        }
 
         await using var audit = auth.Context();
         var entries = await audit.TenantApplicationAdminOperations.OrderBy(row => row.Revision).ToListAsync();
