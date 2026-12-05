@@ -391,7 +391,9 @@ public sealed class NativeLoginRouteTests
         settings[resource + "Scope"] = apiScope;
         settings[resource + "Audiences:0"] = PandeskCustomerRead.Audience;
         settings[resource + "Audiences:1"] = PandeskCustomerRead.IntrospectionAudience;
-        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: settings, userId: passwordOnly ? null : PilotSubject);
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: settings,
+            userId: passwordOnly ? null : PilotSubject,
+            targetMigration: passwordOnly ? "20261129155727_AddTenantTotpPolicy" : null);
         if (passwordOnly)
         {
             await using var setup = fixture.Host.Services.CreateAsyncScope();
