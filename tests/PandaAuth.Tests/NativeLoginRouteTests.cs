@@ -15,6 +15,9 @@ using Microsoft.Extensions.Hosting;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Features.Authorization;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Server.Infrastructure.Security.Mfa;
 using PandaAuth.Shared;
 using Xunit;
 using static OpenIddict.Abstractions.OpenIddictConstants;
@@ -364,14 +367,17 @@ public sealed class NativeLoginRouteTests
     [InlineData("totp")]
     [InlineData("exchange")]
     [InlineData("introspection")]
+    [InlineData("password-only")]
     public async Task Dedicated_native_resource_is_separate_from_the_read_only_client(string admissionStage)
     {
         const string unapprovedSubject = "53a0cb4c-0438-4026-8c0f-57c7e7a84309";
         var requirePilotAdmission = admissionStage != "consumer";
+        var passwordOnly = admissionStage == "password-only";
         const string resource = "Auth:NativeLogin:ResourceAccess:";
         const string apiScope = "fixture.native.api";
         const string resourceClient = "native-resource-fixture";
         var settings = PilotSettings();
+        if (passwordOnly) settings["Auth:TenantTotpDedicatedTenant"] = "t0000";
         settings[resource + "Enabled"] = "true";
         settings[resource + "ClientId"] = resourceClient;
         const string subjectKey = PilotConfig + "AllowedSubjectsJson";
@@ -385,8 +391,20 @@ public sealed class NativeLoginRouteTests
         settings[resource + "Scope"] = apiScope;
         settings[resource + "Audiences:0"] = PandeskCustomerRead.Audience;
         settings[resource + "Audiences:1"] = PandeskCustomerRead.IntrospectionAudience;
-        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: settings, userId: PilotSubject);
-        await fixture.EnableTotpAsync();
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: settings, userId: passwordOnly ? null : PilotSubject);
+        if (passwordOnly)
+        {
+            await using var setup = fixture.Host.Services.CreateAsyncScope();
+            var users = setup.ServiceProvider.GetRequiredService<UserService>();
+            Assert.True((await users.CreateAsync(new PandaUser
+            {
+                Id = PilotSubject, UserName = "policy-member", EmailConfirmed = true,
+            }, fixture.AdminPassword)).Succeeded);
+            var policy = setup.ServiceProvider.GetRequiredService<TenantTotpPolicyService>();
+            Assert.Equal(TenantTotpMode.Disabled, (await policy.ActivateAsync(default))?.Mode);
+        }
+        else
+            await fixture.EnableTotpAsync();
         using var scope = fixture.Host.Services.CreateScope();
         var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
         foreach (var name in new[] { PandeskCustomerRead.Scope, apiScope })
@@ -422,10 +440,15 @@ public sealed class NativeLoginRouteTests
             ["nonce"] = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32)),
             ["step"] = "password", ["username"] = "security-admin", ["password"] = fixture.AdminPassword,
         };
+        if (passwordOnly)
+        {
+            fields["username"] = "policy-member";
+            fields["accept_password_only"] = "true";
+        }
         var configuration = fixture.Host.Services.GetRequiredService<IConfiguration>();
-        if (admissionStage is "consumer" or "password")
+        if (admissionStage is "consumer" or "password" or "password-only")
             configuration[subjectKey] = unapprovedSubjects;
-        if (admissionStage == "password")
+        if (admissionStage is "password" or "password-only")
         {
             using var denied = await client.PostAsync(Path, new FormUrlEncodedContent(fields));
             Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
@@ -433,29 +456,39 @@ public sealed class NativeLoginRouteTests
         }
 
         using var started = await client.PostAsync(Path, new FormUrlEncodedContent(fields));
-        Assert.Equal(HttpStatusCode.Accepted, started.StatusCode);
-        var pending = await started.Content.ReadFromJsonAsync<JsonElement>();
-        var verify = new Dictionary<string, string>(fields);
-        verify.Remove("username");
-        verify.Remove("password");
-        verify["step"] = "totp";
-        verify["challenge"] = pending.GetProperty("challenge").GetString()!;
-        verify["otp"] = fixture.CurrentTotpCode();
-        verify["client_id"] = PilotClient;
-        using var wrongChallenge = await client.PostAsync(Path, new FormUrlEncodedContent(verify));
-        Assert.Equal(HttpStatusCode.Conflict, wrongChallenge.StatusCode);
-        verify["client_id"] = resourceClient;
-        if (admissionStage == "totp") configuration[subjectKey] = unapprovedSubjects;
-        using var verified = await client.PostAsync(Path, new FormUrlEncodedContent(verify));
-        if (admissionStage == "totp")
+        JsonElement approval;
+        if (passwordOnly)
         {
-            Assert.Equal(HttpStatusCode.Conflict, verified.StatusCode);
-            var rejected = await verified.Content.ReadFromJsonAsync<JsonElement>();
-            Assert.False(rejected.TryGetProperty("authorization_code", out _));
-            return;
+            Assert.Equal(HttpStatusCode.OK, started.StatusCode);
+            Assert.False(started.Headers.Contains("Set-Cookie"));
+            approval = await started.Content.ReadFromJsonAsync<JsonElement>();
         }
-        Assert.Equal(HttpStatusCode.OK, verified.StatusCode);
-        var approval = await verified.Content.ReadFromJsonAsync<JsonElement>();
+        else
+        {
+            Assert.Equal(HttpStatusCode.Accepted, started.StatusCode);
+            var pending = await started.Content.ReadFromJsonAsync<JsonElement>();
+            var verify = new Dictionary<string, string>(fields);
+            verify.Remove("username");
+            verify.Remove("password");
+            verify["step"] = "totp";
+            verify["challenge"] = pending.GetProperty("challenge").GetString()!;
+            verify["otp"] = fixture.CurrentTotpCode();
+            verify["client_id"] = PilotClient;
+            using var wrongChallenge = await client.PostAsync(Path, new FormUrlEncodedContent(verify));
+            Assert.Equal(HttpStatusCode.Conflict, wrongChallenge.StatusCode);
+            verify["client_id"] = resourceClient;
+            if (admissionStage == "totp") configuration[subjectKey] = unapprovedSubjects;
+            using var verified = await client.PostAsync(Path, new FormUrlEncodedContent(verify));
+            if (admissionStage == "totp")
+            {
+                Assert.Equal(HttpStatusCode.Conflict, verified.StatusCode);
+                var rejected = await verified.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.False(rejected.TryGetProperty("authorization_code", out _));
+                return;
+            }
+            Assert.Equal(HttpStatusCode.OK, verified.StatusCode);
+            approval = await verified.Content.ReadFromJsonAsync<JsonElement>();
+        }
 
         var exchange = new Dictionary<string, string>
         {
@@ -487,7 +520,13 @@ public sealed class NativeLoginRouteTests
         Assert.DoesNotContain(PandeskCustomerRead.Scope, issuedScopes);
 
         Assert.False(claims.TryGetProperty(NativeLoginRoute.PilotRevisionClaim, out _));
-        if (admissionStage == "introspection")
+        if (passwordOnly)
+        {
+            Assert.False(claims.TryGetProperty(MfaClaimTypes.Method, out _));
+            Assert.False(claims.TryGetProperty(MfaClaimTypes.VerifiedAt, out _));
+            Assert.False(claims.TryGetProperty(NativeLoginRoute.PasswordOnlyPolicyRevisionClaim, out _));
+        }
+        if (admissionStage is "introspection" or "password-only")
         {
             configuration[subjectKey] = unapprovedSubjects;
             using var rejected = await client.PostAsync("/connect/introspect", new FormUrlEncodedContent(introspect));
@@ -508,7 +547,7 @@ public sealed class NativeLoginRouteTests
         Assert.Equal(HttpStatusCode.BadRequest, closed.StatusCode);
         fields["client_id"] = PilotClient;
         using var stillReadable = await client.PostAsync(Path, new FormUrlEncodedContent(fields));
-        Assert.Equal(HttpStatusCode.Accepted, stillReadable.StatusCode);
+        Assert.Equal(passwordOnly ? HttpStatusCode.OK : HttpStatusCode.Accepted, stillReadable.StatusCode);
     }
 
     private static Dictionary<string, string> PilotSettings() => new()
