@@ -183,6 +183,17 @@ public sealed class AuthorizationController(
             return InvalidGrant("账号不存在或已被冻结。");
         }
 
+        var passwordPolicy = authResult.Principal!.FindAll(NativeLoginRoute.PasswordOnlyPolicyRevisionClaim).ToArray();
+        if (passwordPolicy.Length != 0)
+        {
+            var policy = HttpContext.RequestServices.GetService<TenantTotpPolicyService>();
+            if (!request.IsAuthorizationCodeGrantType() || passwordPolicy.Length != 1 || !user.EmailConfirmed
+                || !long.TryParse(passwordPolicy[0].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var revision)
+                || policy is null
+                || await policy.StateForAsync(user.Id, HttpContext.RequestAborted) != (TenantTotpMode.Disabled, revision))
+                return InvalidGrant("租户登录策略已变更，请重新登录。");
+        }
+
         var requiresPilotAdmission = isPilotClient || dedicated?.RequirePilotSubjectAdmission is true;
         if ((requiresPilotAdmission && (configuration is null || !native!.AllowsSubject(user.Id, configuration)))
             || (isPilotClient && !authResult.Principal!.HasScope(PandeskCustomerRead.Scope)))

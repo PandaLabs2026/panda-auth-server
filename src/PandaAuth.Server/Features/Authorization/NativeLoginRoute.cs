@@ -22,6 +22,7 @@ internal static class NativeLoginRoute
 {
     private const string Path = "/connect/native/authorize-challenge";
     internal const string Callback = "connect/native/callback";
+    internal const string PasswordOnlyPolicyRevisionClaim = "urn:pandaauth:internal:native-password-policy-revision";
     private static readonly TimeSpan AuthorizationCodeLifetime = TimeSpan.FromMinutes(1);
 
     internal const string PilotConfig = "Auth:NativeLogin:T0000Pilot";
@@ -186,7 +187,7 @@ internal static class NativeLoginRoute
         var ip = http.Connection.RemoteIpAddress?.ToString();
         var result = pending.Step switch
         {
-            "password" => await flow.StartAsync(pending.Binding, pending.UserName!, pending.Secret!, ip, http.Request.Headers.UserAgent.ToString(), ct),
+            "password" => await flow.StartAsync(pending.Binding, pending.UserName!, pending.Secret!, ip, http.Request.Headers.UserAgent.ToString(), ct, pending.AcceptPasswordOnly),
             "totp" => await flow.VerifyTotpAsync(pending.Binding, pending.Handle, pending.Secret!, ip, ct),
             _ => await flow.CancelAsync(pending.Binding, pending.Handle, ip, ct),
         };
@@ -198,9 +199,12 @@ internal static class NativeLoginRoute
                 new Claim(PandaAuthClaims.SecurityVersion, AccountSecurityVersion.From(user)),
                 new Claim(LoginSessionService.AuthenticatedAtClaim, now),
                 new Claim(PandaAuthClaims.SsoSessionId, Guid.NewGuid().ToString("N")),
-                new Claim(MfaClaimTypes.Method, MfaClaimTypes.Totp),
-                new Claim(MfaClaimTypes.VerifiedAt, now),
             ], OpenIddictServerAspNetCoreDefaults.AuthenticationScheme));
+            if (result.PasswordOnlyPolicyRevision is null)
+                ((ClaimsIdentity)authenticated.Identity!).AddClaims([
+                    new Claim(MfaClaimTypes.Method, MfaClaimTypes.Totp),
+                    new Claim(MfaClaimTypes.VerifiedAt, now),
+                ]);
             authorization.ControllerContext = new ControllerContext { HttpContext = http };
             var principal = await authorization.CreatePrincipalAsync(user, protocol.GetScopes(), authenticated);
             if (pending.Binding.ResourceRevision is not null)
@@ -223,6 +227,9 @@ internal static class NativeLoginRoute
                     return Json(http, 400, new { error = Errors.InvalidScope });
                 if (settings.PilotRevision is { } revision) SetPilotRevision(principal, revision);
             }
+            if (result.PasswordOnlyPolicyRevision is { } policyRevision)
+                ((ClaimsIdentity)principal.Identity!).AddClaim(
+                    new Claim(PasswordOnlyPolicyRevisionClaim, policyRevision.ToString(CultureInfo.InvariantCulture)));
             principal.SetAuthorizationCodeLifetime(AuthorizationCodeLifetime);
             return Results.SignIn(principal, authenticationScheme: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         }
@@ -378,12 +385,13 @@ internal static class NativeLoginRoute
         private static PendingRequest? ReadStep(IFormCollection form, NativeLoginBinding binding)
         {
             var step = form["step"].ToString();
-            if (step == "password" && form.Count == 7)
+            var acceptPasswordOnly = form.Count == 8 && form["accept_password_only"].ToString() == "true";
+            if (step == "password" && (form.Count == 7 && !form.ContainsKey("accept_password_only") || acceptPasswordOnly))
             {
                 var userName = form["username"].ToString().Trim();
                 var password = form["password"].ToString();
                 return userName.Length is > 0 and <= BusinessInputLimits.Name && password.Length is > 0 and <= BusinessInputLimits.NewPassword
-                    ? new PendingRequest(binding, step, Guid.Empty, userName, password) : null;
+                    ? new PendingRequest(binding, step, Guid.Empty, userName, password, acceptPasswordOnly) : null;
             }
             if (!Guid.TryParseExact(form["challenge"].ToString(), "N", out var handle)) return null;
             if (step == "cancel" && form.Count == 6) return new(binding, step, handle, null, null);
@@ -408,12 +416,14 @@ internal static class NativeLoginRoute
         }
     }
 
-    private sealed class PendingRequest(NativeLoginBinding binding, string step, Guid handle, string? userName, string? secret)
+    private sealed class PendingRequest(NativeLoginBinding binding, string step, Guid handle, string? userName, string? secret,
+        bool acceptPasswordOnly = false)
     {
         internal NativeLoginBinding Binding { get; } = binding;
         internal string Step { get; } = step;
         internal Guid Handle { get; } = handle;
         internal string? UserName { get; } = userName;
         internal string? Secret { get; } = secret;
+        internal bool AcceptPasswordOnly { get; } = acceptPasswordOnly;
     }
 }
