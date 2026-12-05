@@ -19,10 +19,11 @@ namespace PandaAuth.Tests;
 public sealed class TenantTotpProtocolTests
 {
     [PostgresFact]
-    public async Task DisabledNativeUsesBrowserAndRequiredBrowserEnrollmentDoesNotIssueAnEarlySession()
+    public async Task NativePasswordOnlyFollowsTenantPolicyAndRequiredEnrollmentDoesNotIssueAnEarlySession()
     {
         var settings = NativeLoginRouteTests.Settings();
         settings["Auth:TenantTotpDedicatedTenant"] = "t9876";
+        settings["Auth:RateLimit:AccountPerMinute"] = "10";
         await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: settings);
         await NativeLoginRouteTests.RegisterAsync(fixture, NativeLoginRouteTests.ClientId);
         const string password = "Isolated!PolicyPass12345";
@@ -56,11 +57,37 @@ public sealed class TenantTotpProtocolTests
         Assert.Equal("browser_login_required", (await native.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
         Assert.False(native.Headers.Contains("Set-Cookie"));
 
+        using var accepted = await NativePasswordAsync(password);
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+        Assert.False(accepted.Headers.Contains("Set-Cookie"));
+        var acceptedCode = (await accepted.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("authorization_code").GetString()!;
+        using var tokens = await RedeemAsync(acceptedCode);
+        Assert.Equal(HttpStatusCode.OK, tokens.StatusCode);
+        var identity = (await tokens.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id_token").GetString()!;
+        using var claims = JsonDocument.Parse(WebEncoders.Base64UrlDecode(identity.Split('.')[1]));
+        Assert.DoesNotContain("totp", claims.RootElement.GetRawText(), StringComparison.OrdinalIgnoreCase);
+        using var replay = await RedeemAsync(acceptedCode);
+        Assert.Equal(HttpStatusCode.BadRequest, replay.StatusCode);
+
+        using var incorrect = await NativePasswordAsync("AnIncorrectIsolatedPassword");
+        Assert.Equal(HttpStatusCode.Unauthorized, incorrect.StatusCode);
+        Assert.False((await incorrect.Content.ReadFromJsonAsync<JsonElement>()).TryGetProperty("authorization_code", out _));
+
+        using var pendingPassword = await NativePasswordAsync(password);
+        Assert.Equal(HttpStatusCode.OK, pendingPassword.StatusCode);
+        var pendingCode = (await pendingPassword.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("authorization_code").GetString()!;
+
         await using (var change = fixture.Host.Services.CreateAsyncScope())
         {
             var policy = change.ServiceProvider.GetRequiredService<TenantTotpPolicyService>();
             Assert.Equal(TenantTotpMode.Required, (await policy.SetRequiredAsync(fixture.UserId, 1, required: true, default))?.Mode);
         }
+
+        using var stale = await RedeemAsync(pendingCode);
+        Assert.Equal(HttpStatusCode.BadRequest, stale.StatusCode);
+        using var requiresEnrollment = await NativePasswordAsync(password);
+        Assert.Equal(HttpStatusCode.Conflict, requiresEnrollment.StatusCode);
+        Assert.Equal("browser_login_required", (await requiresEnrollment.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
 
         using var loginPage = await browser.GetAsync("/account/login");
         using var login = await PostAsync("/account/login", await loginPage.Content.ReadAsStringAsync(),
@@ -94,6 +121,29 @@ public sealed class TenantTotpProtocolTests
         using var activeStatus = await browser.GetAsync("/account/mfa/user/status");
         Assert.Equal(HttpStatusCode.OK, activeStatus.StatusCode);
         Assert.True((await activeStatus.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("hasActiveFactor").GetBoolean());
+
+        Task<HttpResponseMessage> NativePasswordAsync(string candidate) =>
+            browser.PostAsync(NativeLoginRouteTests.Path, new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["step"] = "password",
+                ["client_id"] = NativeLoginRouteTests.ClientId,
+                ["code_challenge"] = challenge,
+                ["code_challenge_method"] = "S256",
+                ["nonce"] = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32)),
+                ["username"] = member.UserName!,
+                ["password"] = candidate,
+                ["accept_password_only"] = "true",
+            }));
+
+        Task<HttpResponseMessage> RedeemAsync(string code) =>
+            browser.PostAsync("/connect/token", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["grant_type"] = "authorization_code",
+                ["client_id"] = NativeLoginRouteTests.ClientId,
+                ["code"] = code,
+                ["code_verifier"] = verifier,
+                ["redirect_uri"] = new Uri(browser.BaseAddress!, "/connect/native/callback").AbsoluteUri,
+            }));
 
         Task<HttpResponseMessage> PostAsync(string path, string html, Dictionary<string, string> fields)
         {

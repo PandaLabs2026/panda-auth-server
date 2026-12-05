@@ -47,7 +47,8 @@ internal enum NativeLoginStatus
     Verified,
 }
 
-internal sealed record NativeLoginResult(NativeLoginStatus Status, Guid? Challenge = null, PandaUser? User = null);
+internal sealed record NativeLoginResult(NativeLoginStatus Status, Guid? Challenge = null, PandaUser? User = null,
+    long? PasswordOnlyPolicyRevision = null);
 
 internal sealed class NativeLoginChallengeService(
     MfaChallengeStore challenges,
@@ -67,7 +68,8 @@ internal sealed class NativeLoginChallengeService(
     private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
 
     internal async Task<NativeLoginResult> StartAsync(
-        NativeLoginBinding binding, string username, string password, string? ipAddress, string? userAgent, CancellationToken ct)
+        NativeLoginBinding binding, string username, string password, string? ipAddress, string? userAgent, CancellationToken ct,
+        bool acceptPasswordOnly = false)
     {
         username = username.Trim();
         using var ipLease = limiter.AttemptByIp(ipAddress);
@@ -76,7 +78,7 @@ internal sealed class NativeLoginChallengeService(
         if (!accountLease.IsAcquired) return new(NativeLoginStatus.RateLimited);
 
         var account = await users.FindByNameAsync(username);
-        var (verified, failure) = await VerifyPasswordAsync(binding, account, password, ct);
+        var (verified, failure, policyRevision) = await VerifyPasswordAsync(binding, account, password, acceptPasswordOnly, ct);
         await loginAudit.RecordAsync(new LoginLog
         {
             UserId = account?.Id,
@@ -89,6 +91,8 @@ internal sealed class NativeLoginChallengeService(
         }, ct);
         if (verified is null) return new(NativeLoginStatus.InvalidCredentials);
         if (failure == "browser_login_required") return new(NativeLoginStatus.BrowserLoginRequired);
+        if (policyRevision is not null)
+            return new(NativeLoginStatus.Verified, User: verified, PasswordOnlyPolicyRevision: policyRevision);
 
         var pending = new PendingUser(verified.Id, AccountSecurityVersion.From(verified));
         var value = JsonSerializer.SerializeToUtf8Bytes(pending);
@@ -132,36 +136,39 @@ internal sealed class NativeLoginChallengeService(
         return new(cancelled is null ? NativeLoginStatus.InvalidChallenge : NativeLoginStatus.Cancelled);
     }
 
-    private async Task<(PandaUser? User, string? Failure)> VerifyPasswordAsync(NativeLoginBinding binding, PandaUser? account, string password, CancellationToken ct)
+    private async Task<(PandaUser? User, string? Failure, long? PasswordOnlyPolicyRevision)> VerifyPasswordAsync(
+        NativeLoginBinding binding, PandaUser? account, string password, bool acceptPasswordOnly, CancellationToken ct)
     {
         if (account is not { Status: UserStatus.Active })
         {
             await hasher.VerifyAsync(dummyPassword.Value, password, ct);
-            return (null, account is null ? "user_not_found" : "account_frozen");
+            return (null, account is null ? "user_not_found" : "account_frozen", null);
         }
 
         if (!AllowsSubject(binding, account.Id))
         {
             await hasher.VerifyAsync(dummyPassword.Value, password, ct);
-            return (null, "pilot_subject_not_allowed");
+            return (null, "pilot_subject_not_allowed", null);
         }
 
         var passwordResult = await sessions.CheckPasswordSignInAsync(account, password, lockoutOnFailure: true);
         if (!passwordResult.Succeeded && !passwordResult.RequiresMfaReconfiguration)
-            return (null, passwordResult.IsLockedOut ? "locked_out" : passwordResult.IsNotAllowed ? "not_allowed" : "wrong_password");
+            return (null, passwordResult.IsLockedOut ? "locked_out" : passwordResult.IsNotAllowed ? "not_allowed" : "wrong_password", null);
         if (passwordResult.User is not { SecurityStamp.Length: > 0 } verified)
-            return (null, "not_allowed");
+            return (null, "not_allowed", null);
 
-        var mode = tenantTotp is null ? TenantTotpMode.Legacy : (await tenantTotp.StateForAsync(verified.Id, ct)).Mode;
+        var (mode, revision) = tenantTotp is null ? (TenantTotpMode.Legacy, 0L) : await tenantTotp.StateForAsync(verified.Id, ct);
         if (mode == TenantTotpMode.Disabled)
-            return (verified, "browser_login_required");
+            return acceptPasswordOnly && passwordResult.Succeeded && verified.EmailConfirmed
+                ? (verified, null, revision)
+                : (verified, "browser_login_required", null);
 
         var hasTotp = await mfa.HasVerifiableFactorAsync(verified.Id, ct);
         if (mode == TenantTotpMode.Required && (!verified.EmailConfirmed || !hasTotp))
-            return (verified, "browser_login_required");
+            return (verified, "browser_login_required", null);
         if (!verified.EmailConfirmed || !hasTotp)
-            return (null, "not_allowed");
-        return (verified, null);
+            return (null, "not_allowed", null);
+        return (verified, null, null);
     }
 
     private bool Matches(NativeLoginBinding binding, PandaUser? user, PendingUser pending)
