@@ -37,6 +37,28 @@ public sealed class AdminTenantApplicationAdminsController(
         return Ok(Applications().ToArray());
     }
 
+    [HttpGet(PandaAuthAdminApi.TenantApplicationAdminAccountsTemplate)]
+    public async Task<IActionResult> Accounts(string instanceKey, int? page, int? pageSize, CancellationToken ct)
+    {
+        if (!TryGetTenant(out var tenant)) return NotFound();
+        if (Actor is not { } actor || !await grants.IsCurrentAdminAsync(actor, ct)) return Forbidden();
+        if (!IsRegistered(instanceKey)) return NotFound();
+
+        return Ok(await grants.ListAdministratorsAsync(tenant, instanceKey, Math.Max(1, page ?? 1),
+            Math.Clamp(pageSize ?? AdminUsersController.DefaultPageSize, 1, AdminUsersController.MaxPageSize), ct));
+    }
+
+    [HttpGet(PandaAuthAdminApi.TenantApplicationAdminOperationsTemplate)]
+    public async Task<IActionResult> Operations(string instanceKey, int? page, int? pageSize, CancellationToken ct)
+    {
+        if (!TryGetTenant(out var tenant)) return NotFound();
+        if (Actor is not { } actor || !await grants.IsCurrentAdminAsync(actor, ct)) return Forbidden();
+        if (!IsRegistered(instanceKey)) return NotFound();
+
+        return Ok(await grants.ListOperationsAsync(tenant, instanceKey, Math.Max(1, page ?? 1),
+            Math.Clamp(pageSize ?? AdminUsersController.DefaultPageSize, 1, AdminUsersController.MaxPageSize), ct));
+    }
+
     [HttpGet(PandaAuthAdminApi.TenantApplicationAdminAccountTemplate)]
     public async Task<IActionResult> Get(string instanceKey, string subject, CancellationToken ct)
     {
@@ -117,10 +139,16 @@ public sealed class AdminTenantApplicationAdminsController(
     }
 
     private IEnumerable<TenantApplicationAdminApp> Applications()
-        => options.Value.TenantApplicationAdmin.Applications
+    {
+        var settings = options.Value.TenantApplicationAdmin;
+        return settings.Applications
             .Where(pair => IsInstanceKey(pair.Key) && !string.IsNullOrWhiteSpace(pair.Value))
             .OrderBy(pair => pair.Key, StringComparer.Ordinal)
-            .Select(pair => new TenantApplicationAdminApp(pair.Key, pair.Value));
+            .Select(pair => new TenantApplicationAdminApp(pair.Key, pair.Value)
+            {
+                WritesEnabled = settings.WritesEnabled && !settings.MigrationImportEnabled,
+            });
+    }
 
     private bool IsRegistered(string instanceKey)
         => Applications().Any(app => string.Equals(app.InstanceKey, instanceKey, StringComparison.Ordinal));

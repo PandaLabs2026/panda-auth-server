@@ -29,9 +29,12 @@ public sealed class TenantApplicationAdminGrantTests
         var target = await AddAccountAsync(fixture);
         using var apps = await browser.GetAsync(PandaAuthAdminApi.TenantApplicationAdminApps);
         Assert.Equal(HttpStatusCode.OK, apps.StatusCode);
-        Assert.Equal(new(Instance, "Isolated test app"),
+        Assert.Equal(new(Instance, "Isolated test app") { WritesEnabled = true },
             Assert.Single((await apps.Content.ReadFromJsonAsync<TenantApplicationAdminApp[]>())!));
         var path = PandaAuthAdminApi.TenantApplicationAdminAccount(Instance, target);
+        var accountsPath = PandaAuthAdminApi.TenantApplicationAdminAccounts(Instance) + "?page=1&pageSize=1";
+        var operationsPath = PandaAuthAdminApi.TenantApplicationAdminOperations(Instance) + "?page=1&pageSize=1";
+        Assert.Empty((await browser.GetFromJsonAsync<JsonElement>(accountsPath)).GetProperty("items").EnumerateArray());
         Assert.Equal(new(false, 0), await browser.GetFromJsonAsync<TenantApplicationAdminState>(path));
 
         var grant = new TenantApplicationAdminChange(true, 0, Guid.NewGuid());
@@ -51,6 +54,9 @@ public sealed class TenantApplicationAdminGrantTests
         using var granted = await ChangeAsync(browser, path, grant, validProof);
         Assert.Equal(HttpStatusCode.OK, granted.StatusCode);
         Assert.Equal(new(true, 1), await granted.Content.ReadFromJsonAsync<TenantApplicationAdminState>());
+        var admin = Assert.Single((await browser.GetFromJsonAsync<JsonElement>(accountsPath)).GetProperty("items").EnumerateArray());
+        Assert.Equal(target, admin.GetProperty("subject").GetString());
+        Assert.Equal(1, admin.GetProperty("revision").GetInt64());
 
         using var conflict = await ChangeAsync(browser, path, grant with { Active = false });
         Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
@@ -61,6 +67,15 @@ public sealed class TenantApplicationAdminGrantTests
         using var revoked = await ChangeAsync(browser, path, revoke, revokeProof);
         Assert.Equal(HttpStatusCode.OK, revoked.StatusCode);
         Assert.Equal(new(false, 2), await revoked.Content.ReadFromJsonAsync<TenantApplicationAdminState>());
+        Assert.Empty((await browser.GetFromJsonAsync<JsonElement>(accountsPath)).GetProperty("items").EnumerateArray());
+        var history = await browser.GetFromJsonAsync<JsonElement>(operationsPath);
+        Assert.Equal(2, history.GetProperty("total").GetInt32());
+        var recent = Assert.Single(history.GetProperty("items").EnumerateArray());
+        Assert.Equal(target, recent.GetProperty("subject").GetString());
+        Assert.False(recent.GetProperty("active").GetBoolean());
+        Assert.False(recent.TryGetProperty("qualificationId", out _));
+        using var unknown = await browser.GetAsync($"{PandaAuthAdminApi.TenantApplicationAdminApps}/unknown/accounts");
+        Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
 
         using var replay = await ChangeAsync(browser, path, grant);
         Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
@@ -167,6 +182,10 @@ public sealed class TenantApplicationAdminGrantTests
 
         using var list = await browser.GetAsync(PandaAuthAdminApi.TenantApplicationAdminApps);
         Assert.Equal(HttpStatusCode.Forbidden, list.StatusCode);
+        using var accounts = await browser.GetAsync(PandaAuthAdminApi.TenantApplicationAdminAccounts(Instance));
+        Assert.Equal(HttpStatusCode.Forbidden, accounts.StatusCode);
+        using var operations = await browser.GetAsync(PandaAuthAdminApi.TenantApplicationAdminOperations(Instance));
+        Assert.Equal(HttpStatusCode.Forbidden, operations.StatusCode);
         var target = await AddAccountAsync(fixture);
         using var put = await ChangeAsync(browser, PandaAuthAdminApi.TenantApplicationAdminAccount(Instance, target),
             new(true, 0, Guid.NewGuid()));

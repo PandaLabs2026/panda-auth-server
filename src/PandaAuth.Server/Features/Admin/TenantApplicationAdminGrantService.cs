@@ -34,6 +34,37 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
         TenantApplicationAdminTarget target, CancellationToken ct)
         => (await LatestAsync(target, ct))?.State ?? new(false, 0);
 
+    internal async Task<AdminPageResult<TenantApplicationAdministrator>> ListAdministratorsAsync(
+        TenantId tenant, string instanceKey, int page, int pageSize, CancellationToken ct)
+    {
+        var history = ApplicationOperations(tenant, instanceKey);
+        var current = from row in history
+                      join user in db.Users.AsNoTracking() on row.Subject equals user.Id
+                      where row.Active && !history.Any(later => later.Subject == row.Subject && later.Revision > row.Revision)
+                      select new { row.Subject, UserName = user.UserName ?? user.Id, row.Revision };
+        var total = await current.CountAsync(ct);
+        var items = await current.OrderBy(row => row.UserName).ThenBy(row => row.Subject)
+            .Skip(PaginationOffset.Calculate(page, pageSize)).Take(pageSize)
+            .Select(row => new TenantApplicationAdministrator(row.Subject, row.UserName, row.Revision)).ToListAsync(ct);
+        return new(items, total, page, pageSize);
+    }
+
+    internal async Task<AdminPageResult<TenantApplicationAdminAuditEntry>> ListOperationsAsync(
+        TenantId tenant, string instanceKey, int page, int pageSize, CancellationToken ct)
+    {
+        var history = ApplicationOperations(tenant, instanceKey);
+        var total = await history.CountAsync(ct);
+        var items = await history.OrderByDescending(row => row.OccurredAt).ThenBy(row => row.Subject).ThenByDescending(row => row.Revision)
+            .Skip(PaginationOffset.Calculate(page, pageSize)).Take(pageSize)
+            .Select(row => new TenantApplicationAdminAuditEntry(row.Subject, row.ActorSubject, row.Active, row.Revision, row.OccurredAt))
+            .ToListAsync(ct);
+        return new(items, total, page, pageSize);
+    }
+
+    private IQueryable<TenantApplicationAdminOperation> ApplicationOperations(TenantId tenant, string instanceKey)
+        => db.TenantApplicationAdminOperations.AsNoTracking()
+            .Where(row => row.Tenant == tenant.Value && row.InstanceKey == instanceKey);
+
     internal Task<bool> IsAllowedAsync(TenantApplicationAdminTarget target, Guid qualificationId, CancellationToken ct)
         => db.TenantApplicationAdminOperations.AsNoTracking()
             .Where(row => row.Tenant == target.Tenant.Value && row.InstanceKey == target.InstanceKey && row.Subject == target.Subject)
