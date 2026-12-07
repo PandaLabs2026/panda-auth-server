@@ -166,6 +166,12 @@ static async Task RunServerAsync(string[] args)
         return;
     }
     var builder = WebApplication.CreateBuilder(commandMode > 0 ? [] : args);
+    if (builder.Configuration.GetValue<bool>("Auth:PublicRegistrationPilot") &&
+        (!builder.Environment.IsDevelopment() ||
+         !Uri.TryCreate(builder.Configuration["Auth:Issuer"], UriKind.Absolute, out var registrationIssuer) ||
+         !registrationIssuer.IsLoopback))
+        throw new InvalidOperationException("The public registration pilot requires Development and a loopback issuer.");
+
     if (commandMode > 0)
     {
         Environment.ExitCode = await PortalClientCommand.RunAsync(commandMode == 2, builder.Configuration, Console.Out, Console.Error, verify: commandMode == 3);

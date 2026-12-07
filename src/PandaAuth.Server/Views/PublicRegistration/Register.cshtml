@@ -1,0 +1,13 @@
+@model PandaAuth.Server.Features.Account.RegistrationForm
+@{
+    ViewData["Title"] = "注册 PandaAccount";
+}
+<h1>注册 PandaAccount</h1>
+<form method="post" action="/account/register">
+    @Html.AntiForgeryToken()
+    <input type="hidden" name="ReturnUrl" value="@Model.ReturnUrl" />
+    @Html.ValidationSummary()
+    <label for="registration-email">测试邮箱</label>
+    <input id="registration-email" name="Email" type="email" autocomplete="email" maxlength="256" required />
+    <button type="submit">发送验证码</button>
+</form>

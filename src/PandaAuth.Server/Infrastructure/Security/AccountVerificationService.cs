@@ -80,11 +80,27 @@ public sealed class AccountVerificationService(
         return AccountVerificationResult.Success();
     }
 
-    public async Task<AccountVerificationResult> ConsumeEmailConfirmationAsync(
+    public Task<AccountVerificationResult> ConsumeEmailConfirmationAsync(
         string userId, string token, CancellationToken cancellationToken = default)
+        => ConsumeEmailConfirmationCoreAsync(userId, token, null, cancellationToken);
+
+    internal Task<AccountVerificationResult> CompletePublicRegistrationAsync(
+        string userId, string token, string password, CancellationToken cancellationToken)
+        => UserService.ValidatePassword(password).Succeeded
+            ? ConsumeEmailConfirmationCoreAsync(userId, token, password, cancellationToken)
+            : Task.FromResult(AccountVerificationResult.Fail(AccountVerificationError.PasswordPolicy));
+
+    private async Task<AccountVerificationResult> ConsumeEmailConfirmationCoreAsync(
+        string userId, string token, string? registrationPassword, CancellationToken cancellationToken)
     {
+        bool CanConfirm(PandaUser user) => registrationPassword is null ||
+            (user.RegisterChannel == RegisterChannel.Email && !user.EmailConfirmed && user.PasswordHash is null);
+        Task<AccountResult> UpdateConfirmedAsync(PandaUser user) => registrationPassword is null
+            ? users.UpdateAsync(user)
+            : users.ReplacePasswordAsync(user, registrationPassword);
+
         var user = await users.FindByIdAsync(userId);
-        if (user is null || user.Status != UserStatus.Active || string.IsNullOrWhiteSpace(user.Email))
+        if (user is null || user.Status != UserStatus.Active || string.IsNullOrWhiteSpace(user.Email) || !CanConfirm(user))
             return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
         var normalizedTarget = users.NormalizeEmail(user.Email)!;
@@ -102,10 +118,10 @@ public sealed class AccountVerificationService(
                 return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
             user = await users.FindByIdAsync(user.Id);
-            if (user is null || user.Status != UserStatus.Active)
+            if (user is null || user.Status != UserStatus.Active || !CanConfirm(user))
                 return AccountVerificationResult.Fail(AccountVerificationError.AccountUnavailable);
             user.EmailConfirmed = true;
-            var update = await users.UpdateAsync(user);
+            var update = await UpdateConfirmedAsync(user);
             if (!update.Succeeded)
                 return MapAccountFailure(update, candidate!);
             await transaction.CommitAsync(cancellationToken);
@@ -116,10 +132,10 @@ public sealed class AccountVerificationService(
                 return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
             user = await users.FindByIdAsync(user.Id);
-            if (user is null || user.Status != UserStatus.Active)
+            if (user is null || user.Status != UserStatus.Active || !CanConfirm(user))
                 return AccountVerificationResult.Fail(AccountVerificationError.AccountUnavailable);
             user.EmailConfirmed = true;
-            var update = await users.UpdateAsync(user);
+            var update = await UpdateConfirmedAsync(user);
             if (!update.Succeeded)
                 return MapAccountFailure(update, candidate!);
         }
