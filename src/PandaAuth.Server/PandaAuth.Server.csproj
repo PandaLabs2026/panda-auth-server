@@ -25,6 +25,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Content Include="$(NuGetPackageRoot)magick.net-q8-x64/15.1.0/Notice.txt" Link="ThirdPartyNotices/Magick.NET-15.1.0.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$([System.IO.Path]::Combine('$(NuGetPackageRoot)', 'magick.net-q8-x64/15.1.0/Notice.txt'))" Link="ThirdPartyNotices/Magick.NET-15.1.0.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

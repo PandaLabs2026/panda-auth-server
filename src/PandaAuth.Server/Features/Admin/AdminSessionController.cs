@@ -2,8 +2,10 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using OpenIddict.Validation.AspNetCore;
+using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Shared;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 
 namespace PandaAuth.Server.Features.Admin;
@@ -23,7 +25,10 @@ public sealed class AdminSessionController(PandaAuthDbContext db) : Controller
     {
         if (!AdminApiAuthorization.HasResource(User)) return Forbid();
         var subject = User.FindFirst(Claims.Subject)?.Value;
-        if (string.IsNullOrEmpty(subject)) return Forbid();
+        if (string.IsNullOrEmpty(subject) || !await db.Users.AnyAsync(
+                user => user.Id == subject && user.Status == UserStatus.Active &&
+                        user.Audience == AccountAudience.Platform, cancellationToken))
+            return Forbid();
 
         var totpBound = await db.TotpFactors.AnyAsync(
             factor => factor.UserId == subject && factor.RevokedAt == null && factor.ConfirmedAt != null,

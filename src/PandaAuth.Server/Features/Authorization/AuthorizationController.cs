@@ -90,6 +90,9 @@ public sealed class AuthorizationController(
             }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         }
 
+        if (!await AllowsAccountAsync(user, request.ClientId))
+            return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+
         // 邮箱确认门（与 Admin 面的 RequireConfirmedEmailAttribute 对齐）：未确认邮箱不发授权码，
         // 否则 admin 建号后用户无需验邮箱即可拿到带 email claim 的令牌。刻意保留登录能力——
         // 自助确认邮件流程（重发/点击确认链接）需要用户先登录才能操作，把登录也锁死会形成死锁。
@@ -183,6 +186,9 @@ public sealed class AuthorizationController(
             return InvalidGrant("账号不存在或已被冻结。");
         }
 
+        if (!await AllowsAccountAsync(user, request.ClientId))
+            return InvalidGrant("账号不适用于此客户端。");
+
         var passwordPolicy = authResult.Principal!.FindAll(NativeLoginRoute.PasswordOnlyPolicyRevisionClaim).ToArray();
         if (passwordPolicy.Length != 0)
         {
@@ -214,6 +220,10 @@ public sealed class AuthorizationController(
         dedicated?.Mark(principal);
         return SignIn(principal, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
+
+    private Task<bool> AllowsAccountAsync(PandaUser user, string? clientId) =>
+        HttpContext.RequestServices.GetRequiredService<AccountAdmission>()
+            .AllowsAsync(user, clientId, HttpContext.RequestAborted);
 
     private NativeLoginRoute.ApiResource? ConfiguredNativeResource =>
         HttpContext.RequestServices.GetService<NativeLoginRoute.ApiResource>();
@@ -409,13 +419,16 @@ public sealed class AuthorizationController(
         //
         // 另注：本服务签发的 AT 是**加密的 JWE**（OpenIddict 注册了加密密钥），载荷不可直接解码；
         // 资源服务器应经 `/connect/introspect` 读取声明（需授予该客户端内省权限），而不是解 JWT。
-        if (scopes.Contains(Scopes.Roles))
+        if (user.Audience == AccountAudience.Platform)
         {
-            var roles = await userManager.GetRolesAsync(user);
-            identity.AddClaims(roles.Select(role => new Claim(Claims.Role, role)));
-        }
+            if (scopes.Contains(Scopes.Roles))
+            {
+                var roles = await userManager.GetRolesAsync(user);
+                identity.AddClaims(roles.Select(role => new Claim(Claims.Role, role)));
+            }
 
-        identity.AddClaims(await claimsPolicy.GetClaimsAsync(user, scopes.ToHashSet(StringComparer.Ordinal)));
+            identity.AddClaims(await claimsPolicy.GetClaimsAsync(user, scopes.ToHashSet(StringComparer.Ordinal)));
+        }
 
         identity.SetScopes(scopes);
         // audience 与机器主体同规:scope 实体的 Resources(fleet.* → fleet-api、mgmt.* → panda-mgmt-api)

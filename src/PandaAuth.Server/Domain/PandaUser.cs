@@ -2,6 +2,12 @@ using PandaAuth.Shared;
 
 namespace PandaAuth.Server.Domain;
 
+public enum AccountAudience
+{
+    Platform = 0,
+    Public = 1
+}
+
 // Persistent IDs are also the OpenIddict subject. Never regenerate them on migration.
 public sealed class PandaUser
 {
@@ -22,6 +28,7 @@ public sealed class PandaUser
     public bool LockoutEnabled { get; set; } = true;
     public DateTimeOffset? LockoutEnd { get; set; }
     public int AccessFailedCount { get; set; }
+    public AccountAudience Audience { get; set; } = AccountAudience.Platform;
     public UserStatus Status { get; set; } = UserStatus.Active;
     public RegisterChannel RegisterChannel { get; set; } = RegisterChannel.Password;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

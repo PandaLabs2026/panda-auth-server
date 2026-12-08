@@ -87,7 +87,9 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
         });
         builder.Entity<PandaUser>(entity =>
         {
-            entity.ToTable("panda_users");
+            entity.ToTable("panda_users", table =>
+                table.HasCheckConstraint("CK_panda_users_audience", "\"Audience\" IN (0, 1)"));
+            entity.Property(x => x.Audience).HasDefaultValue(AccountAudience.Platform);
             entity.HasKey(x => x.Id);
             entity.Property(x => x.UserName).HasMaxLength(256);
             entity.Property(x => x.NormalizedUserName).HasMaxLength(256);

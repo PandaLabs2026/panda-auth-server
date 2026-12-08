@@ -675,6 +675,11 @@ namespace PandaAuth.Server.Migrations
                     b.Property<int>("AccessFailedCount")
                         .HasColumnType("integer");
 
+                    b.Property<int>("Audience")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
                     b.Property<string>("ConcurrencyStamp")
                         .IsConcurrencyToken()
                         .HasColumnType("text");
@@ -733,7 +738,10 @@ namespace PandaAuth.Server.Migrations
                     b.HasIndex("NormalizedUserName")
                         .IsUnique();
 
-                    b.ToTable("panda_users", (string)null);
+                    b.ToTable("panda_users", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_panda_users_audience", "\"Audience\" IN (0, 1)");
+                        });
                 });
 
             modelBuilder.Entity("PandaAuth.Server.Domain.PandaUserClaim", b =>
