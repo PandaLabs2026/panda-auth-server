@@ -84,7 +84,13 @@ public sealed class TenantRedirectPolicy
             return false;
 
         var callbacks = await applications.GetRedirectUrisAsync(application, cancellationToken);
-        return callbacks is [var registered] && registered == redirectUri.OriginalString;
+        if (callbacks is [var registered])
+            return registered == redirectUri.OriginalString;
+        return property == T0000WebRegistrationCommand.HostedRegistrationProperty &&
+            properties.TryGetValue(T0000WebRegistrationCommand.HostedCallbackTransitionProperty, out var transition) &&
+            transition.ValueKind == JsonValueKind.True && callbacks is [var first, var second] &&
+            Uri.TryCreate(first, UriKind.Absolute, out var firstUri) && Uri.TryCreate(second, UriKind.Absolute, out var secondUri) &&
+            T0000WebRegistrationCommand.IsHostedCallbackPair(firstUri, secondUri) && callbacks.Contains(redirectUri.OriginalString);
     }
 
     public bool IsAllowed(TenantContext context, Uri redirectUri, string? clientId = null)
