@@ -23,6 +23,7 @@ public sealed record LoginOutcome(
 public sealed class LoginSessionService(UserService users, TimeProvider clock, IConfiguration? configuration = null)
 {
     public const string Scheme = "PandaAuth.Login.v2";
+    public const string PublicScheme = "PandaAuth.PublicLogin.v1";
     public const string ReconfigurationScheme = "PandaAuth.MfaReconfiguration.v1";
     public const string StampClaim = "panda_security_stamp";
     public const string AuthenticatedAtClaim = "panda_authenticated_at";
@@ -33,7 +34,7 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     public async Task SignInAsync(HttpContext context, PandaUser user, bool isPersistent)
     {
         var principal = await BuildPrincipalAsync(user, method: null);
-        await context.SignInAsync(Scheme, principal, new AuthenticationProperties { IsPersistent = isPersistent });
+        await context.SignInAsync(SchemeFor(user.Audience), principal, new AuthenticationProperties { IsPersistent = isPersistent });
     }
 
     /// <summary>
@@ -50,15 +51,22 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             throw new ArgumentOutOfRangeException(nameof(method));
         }
         var principal = await BuildPrincipalAsync(user, method);
-        await context.SignInAsync(Scheme, principal, new AuthenticationProperties { IsPersistent = false });
+        await context.SignInAsync(SchemeFor(user.Audience), principal, new AuthenticationProperties { IsPersistent = false });
     }
+
+    internal static string SchemeFor(AccountAudience audience) => audience switch
+    {
+        AccountAudience.Platform => Scheme,
+        AccountAudience.Public => PublicScheme,
+        _ => throw new ArgumentOutOfRangeException(nameof(audience)),
+    };
 
     private async Task<ClaimsPrincipal> BuildPrincipalAsync(PandaUser user, string? method)
     {
         // Fetch again after optimistic retries; never issue a ticket from stale account state.
         var current = await users.ReloadAsync(user.Id);
         if (current is null || current.Status != UserStatus.Active ||
-            current.SecurityStamp != user.SecurityStamp)
+            current.SecurityStamp != user.SecurityStamp || current.Audience != user.Audience)
             throw new InvalidOperationException("Account changed during sign-in.");
         var claims = new List<Claim>
         {
@@ -75,17 +83,17 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             claims.Add(new Claim(MfaClaimTypes.VerifiedAt,
                 clock.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)));
         }
-        return new ClaimsPrincipal(new ClaimsIdentity(claims, Scheme));
+        return new ClaimsPrincipal(new ClaimsIdentity(claims, SchemeFor(current.Audience)));
     }
 
-    public async Task SignOutAsync(HttpContext context)
+    public async Task SignOutAsync(HttpContext context, string scheme = Scheme)
     {
-        var ticket = await context.AuthenticateAsync(Scheme);
+        var ticket = await context.AuthenticateAsync(scheme);
         if (configuration?.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled) == true &&
             ticket.Principal?.FindFirstValue(PandaAuthClaims.SsoSessionId) is { } sid)
             await context.RequestServices.GetRequiredService<SessionRevocationService>()
                 .RevokeAsync(PandaAuthSessionApi.SsoPartition, sid, context.RequestAborted);
-        await context.SignOutAsync(Scheme);
+        await context.SignOutAsync(scheme);
     }
 
     public async Task SignInForMfaReconfigurationAsync(HttpContext context, PandaUser user)
@@ -162,8 +170,12 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         var userId = principal.FindFirstValue(ClaimTypes.NameIdentifier) ?? principal.FindFirstValue("sub");
         var stamp = principal.FindFirstValue(StampClaim);
         var user = await users.FindByIdAsync(userId ?? string.Empty);
-        if (user is null || user.Status != UserStatus.Active || string.IsNullOrEmpty(user.SecurityStamp) ||
-            user.SecurityStamp != stamp || !AccountSecurityVersion.Matches(principal, user))
+        var expectedAudience = context.Scheme.Name == PublicScheme
+            ? AccountAudience.Public
+            : AccountAudience.Platform;
+        if (user is null || user.Status != UserStatus.Active || user.Audience != expectedAudience ||
+            string.IsNullOrEmpty(user.SecurityStamp) || user.SecurityStamp != stamp ||
+            !AccountSecurityVersion.Matches(principal, user))
         {
             context.RejectPrincipal();
             await context.HttpContext.SignOutAsync(context.Scheme.Name);
@@ -217,6 +229,18 @@ public static class UserStoreRegistration
                         context.HttpContext.RequestServices.GetRequiredService<UserService>(),
                         context.HttpContext.RequestServices.GetRequiredService<SessionRevocationService>());
                 };
+            })
+            .AddCookie(LoginSessionService.PublicScheme, options =>
+            {
+                options.LoginPath = "/account/public/login";
+                options.Cookie.Name = LoginSessionService.PublicScheme;
+                options.Cookie.HttpOnly = true;
+                options.Cookie.SameSite = SameSiteMode.Lax;
+                options.Cookie.SecurePolicy = securePolicy;
+                options.Events.OnValidatePrincipal = context => LoginSessionService.ValidateCookieAsync(
+                    context,
+                    context.HttpContext.RequestServices.GetRequiredService<UserService>(),
+                    context.HttpContext.RequestServices.GetRequiredService<SessionRevocationService>());
             })
             .AddCookie(LoginSessionService.ReconfigurationScheme, options =>
             {

@@ -57,7 +57,12 @@ public sealed class AuthorizationController(
             }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         }
 
-        var authResult = await HttpContext.AuthenticateAsync(LoginSessionService.Scheme);
+        var admission = HttpContext.RequestServices.GetRequiredService<AccountAdmission>();
+        var audience = await admission.ResolveAsync(request.ClientId, HttpContext.RequestAborted);
+        if (audience is null)
+            return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        var loginScheme = LoginSessionService.SchemeFor(audience.Value);
+        var authResult = await HttpContext.AuthenticateAsync(loginScheme);
         if (authResult is not { Succeeded: true })
         {
             // prompt=none：客户端声明不得出现交互界面——未认证时按 OIDC 必须把
@@ -66,23 +71,23 @@ public sealed class AuthorizationController(
 
             return Challenge(
                 new AuthenticationProperties { RedirectUri = BuildAuthenticationRedirectUri(request) },
-                LoginSessionService.Scheme);
+                loginScheme);
         }
 
         // Legacy or malformed cookies must establish a new real login, never synthesize "now".
         if (!FleetHumanPrincipalClaims.TryReadAuthenticationTime(authResult.Principal, LoginSessionService.AuthenticatedAtClaim, out var authenticatedAt))
         {
-            await signInManager.SignOutAsync(HttpContext);
+            await signInManager.SignOutAsync(HttpContext, loginScheme);
             if (request.HasPromptValue(PromptValues.None)) return LoginRequired("当前会话不包含有效的认证时间，且请求要求不进行交互（prompt=none）。");
             return Challenge(
                 new AuthenticationProperties { RedirectUri = BuildAuthenticationRedirectUri(request) },
-                LoginSessionService.Scheme);
+                loginScheme);
         }
 
         var user = await userManager.GetUserAsync(authResult.Principal!);
         if (user is null || user.Status != UserStatus.Active)
         {
-            await signInManager.SignOutAsync(HttpContext);
+            await signInManager.SignOutAsync(HttpContext, loginScheme);
             return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
             {
                 [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.InvalidGrant,
@@ -90,7 +95,7 @@ public sealed class AuthorizationController(
             }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         }
 
-        if (!await AllowsAccountAsync(user, request.ClientId))
+        if (!AccountAdmission.Allows(user.Audience, audience))
             return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 
         // 邮箱确认门（与 Admin 面的 RequireConfirmedEmailAttribute 对齐）：未确认邮箱不发授权码，
@@ -112,7 +117,7 @@ public sealed class AuthorizationController(
             ExceedsMaxAge(request.MaxAge, authenticatedAt, clock.GetUtcNow().ToUnixTimeSeconds());
         if (requiresReauthentication)
         {
-            await signInManager.SignOutAsync(HttpContext);
+            await signInManager.SignOutAsync(HttpContext, loginScheme);
             if (request.HasPromptValue(PromptValues.None)) return LoginRequired("当前会话不满足认证新鲜度要求，且请求要求不进行交互（prompt=none）。");
             return Challenge(
                 new AuthenticationProperties { RedirectUri = BuildAuthenticationRedirectUri(request) },
@@ -337,22 +342,37 @@ public sealed class AuthorizationController(
     [HttpPost("logout")]
     public async Task<IActionResult> Logout()
     {
-        // A validated id_token_hint identifies the login group even if the IDP Cookie is absent.
-        if (HttpContext.GetOpenIddictServerRequest() is not null &&
-            HttpContext.RequestServices.GetRequiredService<IConfiguration>()
-                .GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled))
+        var scheme = LoginSessionService.Scheme;
+        string? hintedSid = null;
+        if (HttpContext.GetOpenIddictServerRequest() is not null)
         {
             var protocol = await HttpContext.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
-            var hintedSid = protocol.Principal?.FindFirstValue(PandaAuthClaims.SsoSessionId);
-            if (Guid.TryParseExact(hintedSid, "N", out _))
+            if (protocol.Succeeded && protocol.Principal?.GetClaim(Claims.Subject) is { Length: > 0 } subject)
+            {
+                var account = await userManager.FindByIdAsync(subject);
+                if (account is { Audience: AccountAudience.Public })
+                    scheme = LoginSessionService.PublicScheme;
+                hintedSid = protocol.Principal.FindFirstValue(PandaAuthClaims.SsoSessionId);
+            }
+
+            if (Guid.TryParseExact(hintedSid, "N", out _) &&
+                HttpContext.RequestServices.GetRequiredService<IConfiguration>()
+                    .GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled))
+            {
                 await HttpContext.RequestServices.GetRequiredService<PandaAuth.Server.Features.SessionState.SessionRevocationService>()
-                    .RevokeAsync(PandaAuthSessionApi.SsoPartition, hintedSid, HttpContext.RequestAborted);
+                    .RevokeAsync(PandaAuthSessionApi.SsoPartition, hintedSid!, HttpContext.RequestAborted);
+            }
         }
-        // 尽力注销本地登录 Cookie；OpenIddict 负责校验 post_logout_redirect_uri 并完成协议层登出。
-        if (User.Identity?.IsAuthenticated == true)
+
+        var session = await HttpContext.AuthenticateAsync(scheme);
+        if (session.Succeeded && (hintedSid is null ||
+            session.Principal?.FindFirstValue(PandaAuthClaims.SsoSessionId) == hintedSid))
         {
-            await signInManager.SignOutAsync(HttpContext);
+            await signInManager.SignOutAsync(HttpContext, scheme);
         }
+
+        if (scheme == LoginSessionService.PublicScheme)
+            return SignOut(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 
         // 登出兜底清理 MFA 会话残留：pending 挑战 cookie（5 分钟 TTL 内可凭验证码重入完成登录）
         // 与遗留重配置 cookie 若不清除，登出后的共享设备仍能继续第二因子/重配置流程；

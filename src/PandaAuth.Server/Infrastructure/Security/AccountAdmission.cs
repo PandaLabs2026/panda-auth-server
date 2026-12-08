@@ -11,24 +11,27 @@ internal sealed class AccountAdmission(IOpenIddictApplicationManager application
     internal static bool Allows(AccountAudience account, AccountAudience? client) =>
         account is AccountAudience.Platform or AccountAudience.Public && account == client;
 
-    internal async Task<bool> AllowsAsync(PandaUser account, string? clientId, CancellationToken cancellationToken)
+    internal async Task<bool> AllowsAsync(PandaUser account, string? clientId, CancellationToken cancellationToken) =>
+        Allows(account.Audience, await ResolveAsync(clientId, cancellationToken));
+
+    internal async Task<AccountAudience?> ResolveAsync(string? clientId, CancellationToken cancellationToken)
     {
         if (string.IsNullOrEmpty(clientId))
-            return false;
+            return null;
 
         var client = await applications.FindByClientIdAsync(clientId, cancellationToken);
         if (client is null)
-            return false;
+            return null;
 
         var properties = await applications.GetPropertiesAsync(client, cancellationToken);
         if (!properties.TryGetValue(AudienceProperty, out var audience))
-            return Allows(account.Audience, AccountAudience.Platform);
+            return AccountAudience.Platform;
 
-        return audience.ValueKind == JsonValueKind.String && Allows(account.Audience, audience.GetString() switch
+        return audience.ValueKind == JsonValueKind.String ? audience.GetString() switch
         {
             "platform" => AccountAudience.Platform,
             "public" => AccountAudience.Public,
             _ => null
-        });
+        } : null;
     }
 }

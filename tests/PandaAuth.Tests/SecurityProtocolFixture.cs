@@ -143,14 +143,15 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
     }
 
     internal async Task<JsonElement> IssueAsync(HttpClient browser, string clientId, string scopes = "openid roles offline_access",
-        Func<Task>? beforeExchange = null, HttpStatusCode expected = HttpStatusCode.OK, Uri? callbackUri = null)
+        Func<Task>? beforeExchange = null, HttpStatusCode expected = HttpStatusCode.OK, Uri? callbackUri = null,
+        string userName = "security-admin")
     {
         var redirectUri = callbackUri?.AbsoluteUri ?? "http://localhost/callback";
         var authorize = "/connect/authorize?client_id=" + Uri.EscapeDataString(clientId) +
             "&redirect_uri=" + Uri.EscapeDataString(redirectUri) + "&response_type=code&scope=" + Uri.EscapeDataString(scopes) +
             "&state=security-state&nonce=security-nonce&code_challenge_method=S256&code_challenge=" +
             Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(SHA256.HashData(Encoding.ASCII.GetBytes(Verifier)));
-        var callback = await CompleteAuthorizationAsync(browser, authorize);
+        var callback = await CompleteAuthorizationAsync(browser, authorize, userName);
         var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(callback.Query);
         Assert.True(query.ContainsKey("code"), "Authorization did not return a code.");
         if (beforeExchange is not null) await beforeExchange();
@@ -165,7 +166,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         return result.RootElement.Clone();
     }
 
-    internal async Task<Uri> CompleteAuthorizationAsync(HttpClient browser, string authorize)
+    internal async Task<Uri> CompleteAuthorizationAsync(HttpClient browser, string authorize, string userName = "security-admin")
     {
         using var challenge = await browser.GetAsync(authorize);
         Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
@@ -175,9 +176,9 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         using var form = new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["__RequestVerificationToken"] = WebUtility.HtmlDecode(hidden.Groups[1].Value),
-            ["UserName"] = "security-admin", ["Password"] = password, ["ReturnUrl"] = authorize,
+            ["UserName"] = userName, ["Password"] = password, ["ReturnUrl"] = authorize,
         });
-        using var login = await browser.PostAsync("/account/login", form);
+        using var login = await browser.PostAsync(new Uri(browser.BaseAddress!, challenge.Headers.Location!).AbsolutePath, form);
         Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
         if (mfaSecret is not null)
         {

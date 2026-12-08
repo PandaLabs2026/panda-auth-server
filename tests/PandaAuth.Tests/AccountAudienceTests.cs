@@ -88,15 +88,22 @@ public sealed class AccountAudienceTests
             await applications.UpdateAsync(client, descriptor);
         }
 
-        await using (var db = fixture.Context())
+        await fixture.RegisterClientAsync("platform-admission-test");
+        using (var scope = fixture.Host.Services.CreateScope())
         {
-            var user = await db.Users.SingleAsync(user => user.Id == fixture.UserId);
-            user.Audience = AccountAudience.Public;
-            await db.SaveChangesAsync();
+            var users = scope.ServiceProvider.GetRequiredService<UserService>();
+            Assert.True((await users.CreateAsync(new PandaUser
+            {
+                UserName = "public-member",
+                Email = "public-member@example.test",
+                EmailConfirmed = true,
+                Audience = AccountAudience.Public,
+            }, fixture.AdminPassword)).Succeeded);
         }
 
         using var browser = fixture.Browser();
-        var result = await fixture.IssueAsync(browser, clientId, "openid");
+        await fixture.IssueAsync(browser, "platform-admission-test", "openid");
+        var result = await fixture.IssueAsync(browser, clientId, "openid", userName: "public-member");
         Assert.False(string.IsNullOrWhiteSpace(result.GetProperty("access_token").GetString()));
     }
 }

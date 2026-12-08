@@ -3,7 +3,7 @@
     ViewData["Title"] = "登录";
 }
 
-<form asp-action="Login" asp-controller="Account" method="post">
+<form action="@Context.Request.Path" asp-antiforgery="true" method="post">
     <input type="hidden" asp-for="ReturnUrl" />
     <div asp-validation-summary="All" class="error" role="alert" tabindex="-1" autofocus="@(ViewData.ModelState.IsValid ? null : "autofocus")"></div>
     <label asp-for="UserName">用户名 / 邮箱</label>
