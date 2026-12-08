@@ -187,9 +187,8 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
             Assert.True(csrf.Success);
             // 同一 30 秒时间步内的重复登录会被 TOTP 防重放拒绝（LastAcceptedTimeStep）；
             // 协议测试多次签发属测试编排而非重放，提交前重置时间步标记。
-            using (var reset = Host.Services.CreateScope())
+            await using (var db = Context())
             {
-                var db = reset.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
                 var factor = await db.TotpFactors.SingleAsync(item => item.UserId == UserId && item.RevokedAt == null && item.ConfirmedAt != null);
                 factor.LastAcceptedTimeStep = null;
                 await db.SaveChangesAsync();
