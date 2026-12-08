@@ -14,6 +14,7 @@ using OpenIddict.Abstractions;
 using OpenIddict.Server.AspNetCore;
 using PandaAuth.Shared;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 
@@ -102,6 +103,14 @@ public sealed class AuthorizationController(
             }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         }
 
+        if (!PublicRegistrationAdmission.Allows(user, request.ClientId, request.GetScopes(),
+                HttpContext.RequestServices.GetRequiredService<IConfiguration>()))
+            return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
+            {
+                [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.AccessDenied,
+                [OpenIddictServerAspNetCoreConstants.Properties.ErrorDescription] = "此账号无权访问该应用。",
+            }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+
         // prompt=login / max_age 超龄：客户端要求一次比当前会话更新的认证。先注销当前会话再挑战，
         // 强制回登录页——静默放行会让过期会话继续发码，auth_time 语义失真（Fleet auth_time 契约）。
         var requiresReauthentication = request.HasPromptValue(PromptValues.Login) ||
@@ -182,6 +191,10 @@ public sealed class AuthorizationController(
         {
             return InvalidGrant("账号不存在或已被冻结。");
         }
+
+        if (configuration is not null && !PublicRegistrationAdmission.Allows(user, request.ClientId,
+                authResult.Principal!.GetScopes(), configuration))
+            return InvalidGrant("此账号无权访问该应用。");
 
         var passwordPolicy = authResult.Principal!.FindAll(NativeLoginRoute.PasswordOnlyPolicyRevisionClaim).ToArray();
         if (passwordPolicy.Length != 0)

@@ -25,7 +25,8 @@ public sealed class PublicRegistrationProtocolTests
         var mailbox = new Mailbox();
         await using var fixture = await SecurityProtocolFixture.CreateAsync(
             services => services.RemoveAll<IEmailSender>().AddSingleton<IEmailSender>(mailbox),
-            new Dictionary<string, string> { ["Auth:PublicRegistrationPilot"] = "true" });
+            new Dictionary<string, string> { ["Auth:PublicRegistrationPilot"] = "true",
+                ["Auth:PublicRegistrationPilotClientId"] = "knowledge-personal-pilot" });
         using var first = fixture.Browser();
         using var second = fixture.Browser();
         const string register = "/account/register";

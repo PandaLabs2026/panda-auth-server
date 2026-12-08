@@ -11,7 +11,11 @@ using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.AspNetCore.WebUtilities;
+using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Infrastructure.Messaging;
+using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Shared;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -34,9 +38,21 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
         var registryConnection = Environment.GetEnvironmentVariable("PANDA_PILOT_PG_REGISTRY");
         await using var fixture = await SecurityProtocolFixture.CreateAsync(
             services => services.RemoveAll<IEmailSender>().AddSingleton<IEmailSender>(mailbox),
-            new Dictionary<string, string> { ["Auth:Issuer"] = auth.AbsoluteUri, ["Auth:PublicRegistrationPilot"] = "true" },
+            new Dictionary<string, string> { ["Auth:Issuer"] = auth.AbsoluteUri, ["Auth:PublicRegistrationPilot"] = "true",
+                ["Auth:PublicRegistrationPilotClientId"] = "knowledge-personal-pilot" },
             factory => factory.UseKestrel(server => server.Listen(IPAddress.Loopback, authPort)));
         await fixture.RegisterClientAsync("knowledge-personal-pilot", callbackUri: new Uri(knowledge, "callback/pandaauth"));
+        var platformPilot = Environment.GetEnvironmentVariable("PANDA_PILOT_PLATFORM_ADMISSION") == "1";
+        if (platformPilot)
+        {
+            using var scope = fixture.Host.Services.CreateScope();
+            await CloudControlRegistrationTests.PrepareAsync(scope.ServiceProvider);
+            await CloudControlRegistration.ApplyOnlyAsync(scope.ServiceProvider, new AuthOptions {
+                Issuer = PandaMadeScopes.CloudIssuer, CloudControl = new() { Enabled = true },
+            });
+            await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience);
+            await fixture.EnableTotpAsync();
+        }
 
         var root = Directory.CreateTempSubdirectory("knowledge-personal-");
         using var rsa = RSA.Create(2048);
@@ -98,6 +114,7 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
                 RemoveFixtureCredentials(browserRunner);
                 browserRunner.ArgumentList.Add(browserScript);
                 browserRunner.ArgumentList.Add(knowledge.AbsoluteUri);
+                if (platformPilot) browserRunner.ArgumentList.Add(auth.AbsoluteUri);
                 using var browserProcess = Process.Start(browserRunner) ?? throw new InvalidOperationException("Could not start browser tests.");
                 try
                 {
@@ -107,6 +124,7 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
                 }
                 finally { if (!browserProcess.HasExited) browserProcess.Kill(entireProcessTree: true); }
                 Assert.Equal(2, await SpaceCount());
+                if (platformPilot) await VerifyPlatformAdministrator();
                 return;
             }
             var a = await RegisterAndSave(alice, "alice@example.test", "Alice isolated draft");
@@ -140,6 +158,64 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
             await using var command = new Npgsql.NpgsqlCommand(
                 "SELECT count(*) FROM personal_registry.spaces WHERE account_key IS NOT NULL", registry);
             return Convert.ToInt32(await command.ExecuteScalarAsync());
+        }
+
+        async Task VerifyPlatformAdministrator()
+        {
+            using var admin = new HttpClient(new HttpClientHandler {
+                CookieContainer = new CookieContainer(), UseProxy = false, AllowAutoRedirect = false,
+            }) { BaseAddress = auth, Timeout = TimeSpan.FromSeconds(25) };
+            var adminTokens = await fixture.IssueAsync(admin, PandaAuthAdminApi.ClientId,
+                "openid roles offline_access " + PandaAuthAdminApi.Scope);
+            var adminAccess = adminTokens.GetProperty("access_token").GetString()!;
+            Assert.Equal(HttpStatusCode.OK, await SecurityProtocolFixture.ReadAdminAsync(admin, adminAccess));
+            using (var create = new HttpRequestMessage(HttpMethod.Post, PandaAuthAdminApi.Users) {
+                Content = JsonContent.Create(new AdminCreateUserRequest("platform-receipt-user", "platform-receipt@example.test",
+                    null, "Aa9!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(20)), false)),
+            })
+            {
+                create.Headers.Authorization = new("Bearer", adminAccess);
+                using var response = await admin.SendAsync(create);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            }
+            await using (var context = fixture.Context())
+                Assert.True(context.Users.Any(user => user.Email == "platform-receipt@example.test"));
+            receipt.WriteLine("PASS: existing Auth administrator signed in with TOTP and read and created a synthetic user");
+
+            const string verifier = "cloud-control-pkce-verifier-012345678901234567890123456789";
+            foreach (var (client, scope) in new[] {
+                (FirstPartyClients.CloudConsoleWeb, CloudControlScopes.ResourcesRead),
+                (FirstPartyClients.CloudOperationWeb, CloudControlScopes.SummaryRead),
+                (FirstPartyClients.FleetAdminWeb, "fleet.read"),
+            })
+            {
+                using var authorization = await admin.GetAsync(CloudControlProtocolTests.Fixture.AuthorizationRequest(client, [scope]));
+                Assert.Equal(HttpStatusCode.Redirect, authorization.StatusCode);
+                var location = authorization.Headers.Location!;
+                Assert.Equal(CloudControlProtocolTests.Callback(client).AbsolutePath, location.AbsolutePath);
+                var code = QueryHelpers.ParseQuery(location.Query)["code"].ToString();
+                Assert.False(string.IsNullOrEmpty(code), $"Administrator must receive an authorization code for {client}.");
+                using var exchanged = await admin.PostAsync("/connect/token", new FormUrlEncodedContent(new Dictionary<string,string> {
+                    ["client_id"] = client, ["client_secret"] = "existing-fixture-secret", ["grant_type"] = "authorization_code",
+                    ["code"] = code, ["redirect_uri"] = CloudControlProtocolTests.Callback(client).AbsoluteUri,
+                    ["code_verifier"] = verifier,
+                }));
+                Assert.Equal(HttpStatusCode.OK, exchanged.StatusCode);
+                using var tokens = JsonDocument.Parse(await exchanged.Content.ReadAsStringAsync());
+                using var introspected = await admin.PostAsync("/connect/introspect", new FormUrlEncodedContent(new Dictionary<string,string> {
+                    ["client_id"] = FirstPartyClients.FleetApi, ["client_secret"] = "api-fixture-secret",
+                    ["token"] = tokens.RootElement.GetProperty("access_token").GetString()!,
+                }));
+                Assert.Equal(HttpStatusCode.OK, introspected.StatusCode);
+                using var result = JsonDocument.Parse(await introspected.Content.ReadAsStringAsync());
+                var principal = result.RootElement;
+                Assert.True(principal.GetProperty("active").GetBoolean());
+                Assert.Equal(fixture.UserId, principal.GetProperty("sub").GetString());
+                Assert.Equal(auth.AbsoluteUri, principal.GetProperty("iss").GetString());
+                Assert.Equal(client, principal.GetProperty("client_id").GetString());
+                Assert.Contains(scope, principal.GetProperty("scope").GetString()!.Split(' '));
+                receipt.WriteLine($"PASS: administrator preserved registered PKCE and resource scope for {client}");
+            }
         }
 
         HttpClient Browser() => new(new HttpClientHandler {
