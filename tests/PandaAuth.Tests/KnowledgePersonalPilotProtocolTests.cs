@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Net.Mail;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -28,7 +29,9 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
         var knowledgePort = FreePort();
         var auth = new Uri($"http://127.0.0.1:{authPort}/");
         var knowledge = new Uri($"https://localhost:{knowledgePort}/");
-        var mailbox = new Mailbox();
+        var mailPort = Environment.GetEnvironmentVariable("PANDA_PILOT_SMTP_PORT");
+        var mailbox = new Mailbox(mailPort is null ? null : int.Parse(mailPort));
+        var registryConnection = Environment.GetEnvironmentVariable("PANDA_PILOT_PG_REGISTRY");
         await using var fixture = await SecurityProtocolFixture.CreateAsync(
             services => services.RemoveAll<IEmailSender>().AddSingleton<IEmailSender>(mailbox),
             new Dictionary<string, string> { ["Auth:Issuer"] = auth.AbsoluteUri, ["Auth:PublicRegistrationPilot"] = "true" },
@@ -48,19 +51,29 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
         var spaces = root.CreateSubdirectory("spaces");
         var keys = root.CreateSubdirectory("keys");
         var frontend = root.CreateSubdirectory("frontend");
-        await File.WriteAllTextAsync(Path.Combine(frontend.FullName, "index.html"), "<!doctype html><title>Knowledge personal protocol fixture</title>");
+        var frontendPath = Environment.GetEnvironmentVariable("PANDA_PILOT_FRONTEND");
+        if (frontendPath is null)
+            await File.WriteAllTextAsync(Path.Combine(frontend.FullName, "index.html"), "<!doctype html><title>Knowledge personal protocol fixture</title>");
 
         var start = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true };
+        RemoveFixtureCredentials(start);
         start.ArgumentList.Add(knowledgeDll);
         var settings = new Dictionary<string, string> {
             ["ASPNETCORE_ENVIRONMENT"] = "Development",
             ["PilotMode"] = "personal", ["PilotPort"] = knowledgePort.ToString(),
             ["Knowledge__PublicIssuer"] = auth.AbsoluteUri, ["Knowledge__ClientId"] = "knowledge-personal-pilot",
             ["Knowledge__ClientSecret"] = SecurityProtocolFixture.Secret, ["Knowledge__PersonalSpaceRoot"] = spaces.FullName,
-            ["Knowledge__Frontend"] = frontend.FullName, ["Knowledge__KeyPath"] = keys.FullName,
+            ["Knowledge__Frontend"] = frontendPath ?? frontend.FullName, ["Knowledge__KeyPath"] = keys.FullName,
             ["Kestrel__Certificates__Default__Path"] = certPath,
             ["Kestrel__Certificates__Default__Password"] = certPassword,
         };
+        if (registryConnection is not null)
+        {
+            settings["PilotStorage"] = "postgres";
+            settings["Knowledge__PersonalPostgres__Registry"] = registryConnection;
+            settings["Knowledge__PersonalPostgres__Slot1"] = Required("PANDA_PILOT_PG_SLOT1");
+            settings["Knowledge__PersonalPostgres__Slot2"] = Required("PANDA_PILOT_PG_SLOT2");
+        }
         foreach (var pair in settings) start.Environment[pair.Key] = pair.Value;
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start Knowledge.");
         var output = process.StandardOutput.ReadToEndAsync();
@@ -78,10 +91,28 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
                 await Task.Delay(250);
             }
             Assert.Equal(HttpStatusCode.Unauthorized, (await alice.GetAsync(new Uri(knowledge, "api/pilot/session"))).StatusCode);
+            var browserScript = Environment.GetEnvironmentVariable("PANDA_PILOT_BROWSER_SCRIPT");
+            if (browserScript is not null)
+            {
+                var browserRunner = new ProcessStartInfo("node");
+                RemoveFixtureCredentials(browserRunner);
+                browserRunner.ArgumentList.Add(browserScript);
+                browserRunner.ArgumentList.Add(knowledge.AbsoluteUri);
+                using var browserProcess = Process.Start(browserRunner) ?? throw new InvalidOperationException("Could not start browser tests.");
+                try
+                {
+                    using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+                    await browserProcess.WaitForExitAsync(deadline.Token);
+                    Assert.Equal(0, browserProcess.ExitCode);
+                }
+                finally { if (!browserProcess.HasExited) browserProcess.Kill(entireProcessTree: true); }
+                Assert.Equal(2, await SpaceCount());
+                return;
+            }
             var a = await RegisterAndSave(alice, "alice@example.test", "Alice isolated draft");
             var b = await RegisterAndSave(bob, "bob@example.test", "Bob isolated draft");
             Assert.NotEqual(a.Id, b.Id);
-            Assert.Equal(2, spaces.EnumerateFiles("*.db").Count());
+            Assert.Equal(2, await SpaceCount());
             await VerifyForeignDenied(alice, b.Id);
             await VerifyForeignDenied(bob, a.Id);
             using var logout = await Write(alice, HttpMethod.Post, "account/logout", new { });
@@ -90,14 +121,25 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
             using var fresh = Browser();
             await Login(fresh, "alice@example.test", a.Password);
             await VerifyDraft(fresh, a.Id, "Alice isolated draft");
-            Assert.Equal(2, spaces.EnumerateFiles("*.db").Count());
+            Assert.Equal(2, await SpaceCount());
         }
+
         finally
         {
             if (!process.HasExited) process.Kill(entireProcessTree: true);
             await process.WaitForExitAsync();
             await Task.WhenAll(output, errors);
             root.Delete(recursive: true);
+        }
+
+        async Task<int> SpaceCount()
+        {
+            if (registryConnection is null) return spaces.EnumerateFiles("*.db").Count();
+            await using var registry = new Npgsql.NpgsqlConnection(registryConnection);
+            await registry.OpenAsync();
+            await using var command = new Npgsql.NpgsqlCommand(
+                "SELECT count(*) FROM personal_registry.spaces WHERE account_key IS NOT NULL", registry);
+            return Convert.ToInt32(await command.ExecuteScalarAsync());
         }
 
         HttpClient Browser() => new(new HttpClientHandler {
@@ -228,13 +270,30 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
-    private sealed class Mailbox : IEmailSender
+    private static string Required(string name) => Environment.GetEnvironmentVariable(name)
+        ?? throw new InvalidOperationException($"Missing {name}.");
+
+    private static void RemoveFixtureCredentials(ProcessStartInfo process)
+    {
+        foreach (var name in process.Environment.Keys.Where(name =>
+                     name is "PANDA_AUTH_TEST_POSTGRES" or "POSTGRES_PASSWORD" or "ConnectionStrings__KnowledgeMigration" ||
+                     name.StartsWith("PANDA_PILOT_PG_", StringComparison.Ordinal)).ToArray())
+            process.Environment.Remove(name);
+    }
+
+    private sealed class Mailbox(int? port) : IEmailSender
     {
         internal ConcurrentDictionary<string, string> Tokens { get; } = new();
-        public Task SendEmailConfirmationAsync(string email, string token, CancellationToken ct)
+        public async Task SendEmailConfirmationAsync(string email, string token, CancellationToken ct)
         {
+            if (port is not null)
+            {
+                using var client = new SmtpClient("127.0.0.1", port.Value);
+                var template = EmailTemplates.EmailConfirmation(token);
+                using var message = new MailMessage("panda-account@example.test", email, template.Subject, template.Html) { IsBodyHtml = true };
+                await client.SendMailAsync(message, ct);
+            }
             Tokens[email] = token;
-            return Task.CompletedTask;
         }
         public Task SendAsync(string email, string subject, string htmlBody, CancellationToken ct) => throw new NotSupportedException();
         public Task SendPasswordResetNoticeAsync(string email, CancellationToken ct) => throw new NotSupportedException();
