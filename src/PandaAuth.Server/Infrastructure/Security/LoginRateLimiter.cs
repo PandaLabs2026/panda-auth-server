@@ -44,6 +44,15 @@ public sealed class LoginRateLimiter : IDisposable
     public RateLimitLease AttemptByIp(string? ipAddress)
         => _limiterCache.Acquire(IpCacheKey(ipAddress), _options.IpPerMinute);
 
+    internal RateLimitLease AttemptPublicRegistrationByIp(string? ipAddress)
+        => _limiterCache.Acquire("public-registration:" + IpCacheKey(ipAddress), _options.IpPerMinute);
+
+    internal RateLimitLease AttemptPublicLoginByIp(string? ipAddress)
+        => _limiterCache.Acquire("public:" + IpCacheKey(ipAddress), _options.IpPerMinute);
+
+    internal RateLimitLease AttemptPublicLoginByAccount(string userName)
+        => _limiterCache.Acquire("public:" + AccountCacheKey(userName), _options.AccountPerMinute);
+
     public RateLimitLease AttemptByAccount(string userName)
         => _limiterCache.Acquire(AccountCacheKey(userName), _options.AccountPerMinute);
 

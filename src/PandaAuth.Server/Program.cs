@@ -358,6 +358,9 @@ static async Task RunServerAsync(string[] args)
                     options.AddEncryptionKey(key.PrivateKey);
                 }
             }
+            options.AddEventHandler<OpenIddict.Server.OpenIddictServerEvents.ProcessSignInContext>(handler =>
+                handler.UseSingletonHandler<PublicRegistrationIdentityTokenHandler>()
+                    .SetOrder(OpenIddict.Server.OpenIddictServerHandlers.PrepareIdentityTokenPrincipal.Descriptor.Order + 1));
             options.AddEventHandler<OpenIddict.Server.OpenIddictServerEvents.GenerateTokenContext>(handler =>
                 handler.UseSingletonHandler<SelectLiveSigningKey>().SetOrder(int.MinValue + 100_500));
             options.AddEventHandler<OpenIddict.Server.OpenIddictServerEvents.ValidateTokenContext>(handler =>
@@ -498,6 +501,7 @@ static async Task RunServerAsync(string[] args)
 
     builder.Services.AddSingleton(TimeProvider.System);
     builder.Services.AddScoped<AccountVerificationService>();
+    builder.Services.AddScoped<PublicRegistrationService>();
     // login_logs / admin_audit_logs 保留策略：后台按天删除超期审计记录（Auth:Audit:RetentionDays，默认 90 天）。
     builder.Services.AddHostedService<LoginLogRetentionService>();
     builder.Services.AddHostedService<SecurityDataRetentionService>();

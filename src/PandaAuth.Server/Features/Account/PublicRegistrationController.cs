@@ -1,0 +1,128 @@
+using System.ComponentModel.DataAnnotations;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Mvc;
+using PandaAuth.Server.Infrastructure.Security;
+
+namespace PandaAuth.Server.Features.Account;
+
+[Route("~/account/public/register")]
+public sealed class PublicRegistrationController(IDataProtectionProvider protection, IConfiguration configuration) : Controller
+{
+    internal const string IntentPurpose = "PandaAuth.PublicRegistration.Intent.v1";
+    internal const string ResultPurpose = "PandaAuth.PublicRegistration.Result.v1";
+    internal const string ResultCookie = "PandaAuth.PublicRegistration.v1";
+    internal const string EnabledConfiguration = "Auth:PublicRegistration:Enabled";
+
+    [HttpGet]
+    public IActionResult Index(string? intent)
+    {
+        NoStore();
+        var transaction = Resolve(intent);
+        return transaction is null
+            ? BadRequest()
+            : Page(transaction, new PublicRegistrationForm { Intent = intent! });
+    }
+
+    [HttpPost("send")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> Send(PublicRegistrationForm form, CancellationToken ct)
+    {
+        NoStore();
+        var transaction = Resolve(form.Intent);
+        if (transaction is null)
+            return BadRequest();
+
+        var limiter = HttpContext.RequestServices.GetRequiredService<LoginRateLimiter>();
+        using var lease = limiter.AttemptPublicRegistrationByIp(HttpContext.Connection.RemoteIpAddress?.ToString());
+        if (!lease.IsAcquired)
+            return StatusCode(StatusCodes.Status429TooManyRequests);
+        if (!ModelState.IsValid || string.IsNullOrWhiteSpace(form.Email))
+            return Page(transaction, new PublicRegistrationForm { Intent = form.Intent });
+
+        var registration = HttpContext.RequestServices.GetRequiredService<PublicRegistrationService>();
+        var challenge = await registration.BeginAsync(transaction.Id, form.Email, ct);
+        ModelState.Clear();
+        return Page(transaction, new PublicRegistrationForm { Intent = form.Intent, Challenge = challenge });
+    }
+
+    [HttpPost("complete")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> Complete(PublicRegistrationForm form, CancellationToken ct)
+    {
+        NoStore();
+        var transaction = Resolve(form.Intent);
+        if (transaction is null || form.Challenge is not { } challenge)
+            return BadRequest();
+
+        var limiter = HttpContext.RequestServices.GetRequiredService<LoginRateLimiter>();
+        using var lease = limiter.AttemptPublicRegistrationByIp(HttpContext.Connection.RemoteIpAddress?.ToString());
+        if (!lease.IsAcquired)
+            return StatusCode(StatusCodes.Status429TooManyRequests);
+
+        var registration = HttpContext.RequestServices.GetRequiredService<PublicRegistrationService>();
+        if (!ModelState.IsValid || form.Proof is null || form.Password is null ||
+            await registration.CompleteAsync(transaction.Id, challenge, form.Proof, form.Password, ct) is not { } account)
+        {
+            ModelState.Clear();
+            ModelState.AddModelError(string.Empty, "无法完成注册。请检查验证码和密码，或返回登录。");
+            return Page(transaction, new PublicRegistrationForm { Intent = form.Intent, Challenge = challenge });
+        }
+
+        var result = new PublicRegistrationResult(challenge, account.Id, transaction.ClientId, transaction.Nonce, transaction.State);
+        var token = protection.CreateProtector(ResultPurpose).ToTimeLimitedDataProtector()
+            .Protect(JsonSerializer.Serialize(result), TimeSpan.FromMinutes(5));
+        Response.Cookies.Append(ResultCookie, token, new CookieOptions
+        {
+            HttpOnly = true, Secure = Request.IsHttps, SameSite = SameSiteMode.Lax, MaxAge = TimeSpan.FromMinutes(5),
+            Path = Request.PathBase.Add("/connect/authorize").Value,
+        });
+        await HttpContext.RequestServices.GetRequiredService<LoginSessionService>().SignInAsync(HttpContext, account, false);
+        return LocalRedirect(transaction.ReturnUrl);
+    }
+
+    private IActionResult Page(PublicRegistrationIntent transaction, PublicRegistrationForm form)
+    {
+        ViewData["LoginReturnUrl"] = transaction.ReturnUrl;
+        return View("PublicRegistration", form);
+    }
+
+    private PublicRegistrationIntent? Resolve(string? protectedIntent)
+    {
+        if (!configuration.GetValue<bool>(EnabledConfiguration) || string.IsNullOrEmpty(protectedIntent))
+            return null;
+
+        try
+        {
+            return JsonSerializer.Deserialize<PublicRegistrationIntent>(
+                protection.CreateProtector(IntentPurpose).ToTimeLimitedDataProtector().Unprotect(protectedIntent));
+        }
+        catch (Exception exception) when (exception is CryptographicException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    private void NoStore()
+    {
+        Response.Headers.CacheControl = "no-store";
+        Response.Headers["Referrer-Policy"] = "no-referrer";
+    }
+}
+
+public sealed class PublicRegistrationForm
+{
+    [Required]
+    public string Intent { get; init; } = "";
+    [EmailAddress, StringLength(254)]
+    public string? Email { get; init; }
+    public Guid? Challenge { get; init; }
+    [StringLength(32)]
+    public string? Proof { get; init; }
+    [StringLength(128)]
+    public string? Password { get; init; }
+}
+
+internal sealed record PublicRegistrationIntent(Guid Id, string ClientId, string Nonce, string State, string ReturnUrl);
+internal sealed record PublicRegistrationResult(Guid Challenge, string Subject, string ClientId, string Nonce, string State);

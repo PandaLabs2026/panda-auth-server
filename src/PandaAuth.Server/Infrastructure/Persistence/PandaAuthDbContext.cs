@@ -7,6 +7,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     : DbContext(options)
 {
     public DbSet<PandaUser> Users => Set<PandaUser>();
+    public DbSet<PublicRegistrationChallenge> PublicRegistrationChallenges => Set<PublicRegistrationChallenge>();
     public DbSet<UserProfile> UserProfiles => Set<UserProfile>();
     public DbSet<ProfileOrganizationVisibility> ProfileOrganizationVisibilities => Set<ProfileOrganizationVisibility>();
     public DbSet<ProfileAvatar> ProfileAvatars => Set<ProfileAvatar>();
@@ -84,6 +85,15 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.Property(x => x.Subject).HasMaxLength(450);
             entity.Property(x => x.ActorSubject).HasMaxLength(450);
             entity.HasIndex(x => new { x.Tenant, x.InstanceKey, x.Subject, x.Revision }).IsUnique();
+        });
+        builder.Entity<PublicRegistrationChallenge>(entity =>
+        {
+            entity.ToTable("panda_public_registration_challenges");
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Email).HasMaxLength(254);
+            entity.Property(x => x.NormalizedEmail).HasMaxLength(256);
+            entity.Property(x => x.ProofHash).HasMaxLength(64);
+            entity.HasIndex(x => new { x.NormalizedEmail, x.IssuedAt });
         });
         builder.Entity<PandaUser>(entity =>
         {

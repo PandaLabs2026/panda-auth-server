@@ -76,13 +76,17 @@ public sealed class AccountController(
         var userAgent = Request.Headers.UserAgent.ToString();
         var normalizedUserName = model.UserName.Trim();
 
-        using var ipLease = loginRateLimiter.AttemptByIp(ipAddress);
+        using var ipLease = audience == AccountAudience.Public
+            ? loginRateLimiter.AttemptPublicLoginByIp(ipAddress)
+            : loginRateLimiter.AttemptByIp(ipAddress);
         if (!ipLease.IsAcquired)
         {
             return ViewWithError("尝试过于频繁，请稍后再试。", StatusCodes.Status429TooManyRequests);
         }
 
-        using var accountLease = loginRateLimiter.AttemptByAccount(normalizedUserName);
+        using var accountLease = audience == AccountAudience.Public
+            ? loginRateLimiter.AttemptPublicLoginByAccount(normalizedUserName)
+            : loginRateLimiter.AttemptByAccount(normalizedUserName);
         if (!accountLease.IsAcquired)
         {
             return ViewWithError("尝试过于频繁，请稍后再试。", StatusCodes.Status429TooManyRequests);

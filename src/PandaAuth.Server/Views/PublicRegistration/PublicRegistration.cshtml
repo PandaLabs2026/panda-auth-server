@@ -1,0 +1,33 @@
+@model PandaAuth.Server.Features.Account.PublicRegistrationForm
+@{
+    ViewData["Title"] = "注册 Panda Labs 账号";
+}
+<h1>注册 Panda Labs 账号</h1>
+<div asp-validation-summary="ModelOnly"></div>
+@if (Model.Challenge is { } challenge)
+{
+    <p>如果这个邮箱可以注册，你将收到验证码。</p>
+    <form asp-action="Complete" method="post">
+        <input type="hidden" name="Intent" value="@Model.Intent" />
+        <input type="hidden" name="Challenge" value="@challenge" />
+        <label for="proof">邮箱验证码</label>
+        <input id="proof" name="Proof" autocomplete="one-time-code" required maxlength="32" />
+        <label for="password">设置密码</label>
+        <input id="password" name="Password" type="password" autocomplete="new-password" required maxlength="128" />
+        <button type="submit">完成注册</button>
+    </form>
+}
+else
+{
+    <form asp-action="Send" method="post">
+        <input type="hidden" name="Intent" value="@Model.Intent" />
+        <label for="email">邮箱</label>
+        <input id="email" name="Email" type="email" autocomplete="email" required maxlength="254" />
+        <button type="submit">发送验证码</button>
+    </form>
+}
+
+@if (ViewData["LoginReturnUrl"] is string returnUrl)
+{
+    <p><a href="@Url.Action("PublicLogin", "Account", new { returnUrl })">已有账号？登录</a></p>
+}

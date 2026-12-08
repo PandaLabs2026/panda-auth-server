@@ -1,6 +1,10 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.AspNetCore.DataProtection;
+using PandaAuth.Server.Features.Account;
 using Microsoft.AspNetCore;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
@@ -61,6 +65,22 @@ public sealed class AuthorizationController(
         var audience = await admission.ResolveAsync(request.ClientId, HttpContext.RequestAborted);
         if (audience is null)
             return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        var isRegistration = Request.Query.TryGetValue(PandaAuthPublicRegistration.IntentParameter, out var registration);
+        if (isRegistration &&
+            (registration.Count != 1 || registration[0] != PandaAuthPublicRegistration.IntentValue ||
+             audience != AccountAudience.Public ||
+             !HttpContext.RequestServices.GetRequiredService<IConfiguration>().GetValue<bool>(PublicRegistrationController.EnabledConfiguration) ||
+             string.IsNullOrWhiteSpace(request.ClientId) ||
+             string.IsNullOrWhiteSpace(request.Nonce) || string.IsNullOrWhiteSpace(request.State) ||
+             request.ResponseType != ResponseTypes.Code || request.CodeChallengeMethod != CodeChallengeMethods.Sha256 ||
+             !await admission.AllowsRegistrationAsync(request.ClientId, HttpContext.RequestAborted)))
+        {
+            return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
+            {
+                [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.InvalidRequest,
+            }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        }
+
         var loginScheme = LoginSessionService.SchemeFor(audience.Value);
         var authResult = await HttpContext.AuthenticateAsync(loginScheme);
         if (authResult is not { Succeeded: true })
@@ -68,6 +88,16 @@ public sealed class AuthorizationController(
             // prompt=none：客户端声明不得出现交互界面——未认证时按 OIDC 必须把
             // error=login_required 302 回 redirect_uri，而不是把用户送去登录页。
             if (request.HasPromptValue(PromptValues.None)) return LoginRequired("用户未认证，而请求要求不进行交互（prompt=none）。");
+            if (isRegistration)
+            {
+                var transaction = new PublicRegistrationIntent(Guid.NewGuid(), request.ClientId!, request.Nonce!,
+                    request.State!, BuildAuthenticationRedirectUri(request, removeRegistrationIntent: true));
+                var protector = HttpContext.RequestServices.GetRequiredService<IDataProtectionProvider>()
+                    .CreateProtector(PublicRegistrationController.IntentPurpose).ToTimeLimitedDataProtector();
+                var intent = protector.Protect(JsonSerializer.Serialize(transaction), TimeSpan.FromMinutes(20));
+                return RedirectToAction(nameof(PublicRegistrationController.Index), "PublicRegistration", new { intent });
+            }
+
 
             return Challenge(
                 new AuthenticationProperties { RedirectUri = BuildAuthenticationRedirectUri(request) },
@@ -125,6 +155,27 @@ public sealed class AuthorizationController(
         }
 
         var principal = await CreatePrincipalAsync(user, request.GetScopes(), authResult.Principal);
+
+        if (user.Audience == AccountAudience.Public &&
+            HttpContext.RequestServices.GetRequiredService<IConfiguration>().GetValue<bool>(PublicRegistrationController.EnabledConfiguration) &&
+            Request.Cookies.TryGetValue(PublicRegistrationController.ResultCookie, out var receipt))
+        {
+            var result = ReadRegistrationResult(receipt);
+            if (result is not null && result.Subject == user.Id && result.ClientId == request.ClientId &&
+                result.Nonce == request.Nonce && result.State == request.State &&
+                await admission.AllowsRegistrationAsync(result.ClientId, HttpContext.RequestAborted) &&
+                await HttpContext.RequestServices.GetRequiredService<PublicRegistrationService>()
+                    .TryIssueResultAsync(result.Challenge, HttpContext.RequestAborted))
+            {
+                ((ClaimsIdentity)principal.Identity!).AddClaim(
+                    new Claim(PandaAuthPublicRegistration.ResultClaim, result.Challenge.ToString("N")));
+                Response.Cookies.Delete(PublicRegistrationController.ResultCookie, new CookieOptions
+                {
+                    Path = Request.PathBase.Add("/connect/authorize").Value,
+                    Secure = Request.IsHttps, HttpOnly = true, SameSite = SameSiteMode.Lax,
+                });
+            }
+        }
 
         // P0：内部生态客户端 ConsentType=Implicit，自动同意；交互式授权确认页属 Phase 1。
         return SignIn(principal, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
@@ -212,6 +263,11 @@ public sealed class AuthorizationController(
 
         var principal = await CreatePrincipalAsync(user, authResult.Principal!.GetScopes(), authResult.Principal,
             Claims.AuthenticationTime);
+        if (request.IsAuthorizationCodeGrantType() && user.Audience == AccountAudience.Public &&
+            authResult.Principal.GetClaim(PandaAuthPublicRegistration.ResultClaim) is { } registrationResult &&
+            Guid.TryParseExact(registrationResult, "N", out _))
+            HttpContext.Items[typeof(PublicRegistrationIdentityTokenHandler)] = registrationResult;
+
         var resource = ConfiguredNativeResource;
         if (NativeLoginRoute.HasInvalidPandeskResources(principal)
             || (principal.GetScopes().Any(IsNativeOnlyScope) && !request.IsAuthorizationCodeGrantType())
@@ -224,6 +280,20 @@ public sealed class AuthorizationController(
         if (requiresPilotAdmission) NativeLoginRoute.SetPilotRevision(principal, native!.PilotRevision!);
         dedicated?.Mark(principal);
         return SignIn(principal, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+    }
+
+    private PublicRegistrationResult? ReadRegistrationResult(string receipt)
+    {
+        try
+        {
+            var protector = HttpContext.RequestServices.GetRequiredService<IDataProtectionProvider>()
+                .CreateProtector(PublicRegistrationController.ResultPurpose).ToTimeLimitedDataProtector();
+            return JsonSerializer.Deserialize<PublicRegistrationResult>(protector.Unprotect(receipt));
+        }
+        catch (Exception exception) when (exception is CryptographicException or JsonException)
+        {
+            return null;
+        }
     }
 
     private Task<bool> AllowsAccountAsync(PandaUser user, string? clientId) =>
@@ -510,12 +580,15 @@ public sealed class AuthorizationController(
     // A real interactive login satisfies prompt=login and max_age=0 for this authorization transaction.
     // Remove only those satisfied requirements from the protected local return URL; preserve the rest
     // of the authorization request (state, nonce, PKCE, scopes, redirect URI, and other prompt values).
-    private string BuildAuthenticationRedirectUri(OpenIddictRequest request)
+    private string BuildAuthenticationRedirectUri(OpenIddictRequest request, bool removeRegistrationIntent = false)
     {
         var query = QueryHelpers.ParseQuery(Request.QueryString.Value ?? string.Empty);
         var builder = new QueryBuilder();
         foreach (var (key, values) in query)
         {
+            if (removeRegistrationIntent && string.Equals(key, PandaAuthPublicRegistration.IntentParameter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
             if (string.Equals(key, "prompt", StringComparison.OrdinalIgnoreCase) && request.HasPromptValue(PromptValues.Login))
             {
                 var prompts = values.SelectMany(value => (value ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries))

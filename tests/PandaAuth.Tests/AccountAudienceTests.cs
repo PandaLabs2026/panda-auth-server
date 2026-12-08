@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore.Migrations;
 using Npgsql;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Shared;
 using Xunit;
 
 namespace PandaAuth.Tests;
@@ -63,9 +64,10 @@ public sealed class AccountAudienceTests
         await db.SaveChangesAsync();
 
         var migrations = db.Database.GetMigrations().ToArray();
-        Assert.EndsWith("_AddAccountAudience", migrations[^1]);
+        var audienceMigration = Assert.Single(migrations, migration => migration.EndsWith("_AddAccountAudience", StringComparison.Ordinal));
+        var previousMigration = migrations[Array.IndexOf(migrations, audienceMigration) - 1];
         var error = await Assert.ThrowsAsync<PostgresException>(() =>
-            db.GetService<IMigrator>().MigrateAsync(migrations[^2]));
+            db.GetService<IMigrator>().MigrateAsync(previousMigration));
 
         Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
         Assert.Equal(AccountAudience.Public,
@@ -105,5 +107,27 @@ public sealed class AccountAudienceTests
         await fixture.IssueAsync(browser, "platform-admission-test", "openid");
         var result = await fixture.IssueAsync(browser, clientId, "openid", userName: "public-member");
         Assert.False(string.IsNullOrWhiteSpace(result.GetProperty("access_token").GetString()));
+    }
+
+    [PostgresFact]
+    public async Task PlatformClientCannotSelectPublicRegistration()
+    {
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(
+            settings: new Dictionary<string, string> { ["Auth:PublicRegistration:Enabled"] = "true" });
+        const string clientId = "platform-registration-test";
+        await fixture.RegisterClientAsync(clientId);
+        using var browser = fixture.Browser();
+        using var response = await browser.GetAsync(
+            "/connect/authorize?client_id=" + clientId +
+            "&redirect_uri=http%3A%2F%2Flocalhost%2Fcallback&response_type=code&scope=openid" +
+            "&state=registration-state&nonce=registration-nonce&code_challenge_method=S256" +
+            "&code_challenge=" + new string('a', 43) +
+            "&" + PandaAuthPublicRegistration.IntentParameter + "=" + PandaAuthPublicRegistration.IntentValue);
+
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        var callback = response.Headers.Location!;
+        Assert.Equal("/callback", callback.AbsolutePath);
+        Assert.Equal("invalid_request",
+            Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(callback.Query)["error"].ToString());
     }
 }
