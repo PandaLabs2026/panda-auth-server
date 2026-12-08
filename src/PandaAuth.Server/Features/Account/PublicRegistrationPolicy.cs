@@ -18,6 +18,7 @@ public sealed class PublicRegistrationPolicy
 
     internal bool Enabled { get; private init; }
     internal bool IsCanary { get; private init; }
+    private bool RequireCohortForSignIn { get; init; }
     internal int IpPerMinute { get; private init; }
     internal int AccountPerMinute { get; private init; }
 
@@ -27,11 +28,12 @@ public sealed class PublicRegistrationPolicy
         var pilotClient = configuration[PilotClientKey];
         var canary = configuration.GetSection(CanarySection);
         var enabled = canary.GetValue<bool>("Enabled");
+        var requireCohort = canary.GetValue<bool>("RequireCohortForSignIn");
         var client = canary["ClientId"];
         var expectedIssuer = canary["Issuer"];
         var issuer = configuration["Auth:Issuer"];
 
-        if (enabled || client is not null || expectedIssuer is not null)
+        if (enabled || requireCohort || client is not null || expectedIssuer is not null)
         {
             if (pilotEnabled || pilotClient is not null || !environment.IsProduction() ||
                 client != CanaryClientId || !string.Equals(expectedIssuer, issuer, StringComparison.Ordinal) ||
@@ -41,7 +43,7 @@ public sealed class PublicRegistrationPolicy
 
             var policy = new PublicRegistrationPolicy
             {
-                clientId = client, Enabled = enabled, IsCanary = true,
+                clientId = client, Enabled = enabled, IsCanary = true, RequireCohortForSignIn = requireCohort,
                 IpPerMinute = canary.GetValue("IpPerMinute", 20),
                 AccountPerMinute = canary.GetValue("AccountPerMinute", 5),
             };
@@ -58,9 +60,13 @@ public sealed class PublicRegistrationPolicy
                     string.IsNullOrWhiteSpace(configuration["Email:NotifyClientCertificateFile"]) ||
                     endpoints.Length == 0 || !endpoints.All(IsHttpsEndpoint))
                     throw new InvalidOperationException("Public registration canary requires the Notify client certificate transport.");
+            }
+
+            if (enabled || requireCohort)
+            {
                 var emails = canary.GetSection("AllowedEmails").Get<string[]>() ?? [];
-                if (emails.Length is < 1 or > 100)
-                    throw new InvalidOperationException("Public registration canary requires 1 to 100 allowed addresses.");
+                if (emails.Length > 100 || (enabled && emails.Length == 0))
+                    throw new InvalidOperationException("Public registration canary requires 1 to 100 addresses while registration is open, and at most 100 otherwise.");
                 var format = new EmailAddressAttribute();
                 foreach (var email in emails)
                 {
@@ -83,8 +89,14 @@ public sealed class PublicRegistrationPolicy
     }
 
     internal static bool Allows(PublicRegistrationPolicy? policy, PandaUser user, string? requestedClient, IEnumerable<string> scopes)
-        => !user.IsPublicSelfRegistered || (policy?.clientId is { } designated && requestedClient == designated &&
-            scopes.SequenceEqual([Scopes.OpenId]));
+    {
+        var designated = policy?.clientId is { } client && requestedClient == client;
+        if (policy is { RequireCohortForSignIn: true } && designated)
+            return user.IsPublicSelfRegistered && user.EmailConfirmed &&
+                user.Email is { } email && policy.Accepts(email) && scopes.SequenceEqual([Scopes.OpenId]);
+
+        return !user.IsPublicSelfRegistered || (designated && scopes.SequenceEqual([Scopes.OpenId]));
+    }
 
     internal bool Accepts(string email) => IsCanary
         ? allowedEmails.Contains(UserService.Normalize(email)!)
