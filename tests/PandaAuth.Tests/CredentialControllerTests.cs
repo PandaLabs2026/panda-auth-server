@@ -128,8 +128,8 @@ public class CredentialControllerTests
             new ForgotPasswordViewModel { Email = "nobody@example.com" }, CancellationToken.None);
 
         // 中性跳转到重置页（无错误），且没有真实发送。
-        var redirect = Assert.IsType<RedirectToActionResult>(result);
-        Assert.Equal("ResetPassword", redirect.ActionName);
+        var redirect = Assert.IsType<LocalRedirectResult>(result);
+        Assert.Equal("/account/reset-password", redirect.Url);
         Assert.Equal("nobody@example.com", controller.TempData["ResetEmail"]);
         Assert.Empty(sender.Messages);
     }

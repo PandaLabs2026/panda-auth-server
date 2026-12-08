@@ -3,6 +3,7 @@ namespace PandaAuth.Server.Domain;
 public enum PasswordResetPurpose
 {
     PasswordReset,
+    PublicPasswordReset,
 }
 
 /// <summary>

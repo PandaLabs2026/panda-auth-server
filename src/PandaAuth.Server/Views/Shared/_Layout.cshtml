@@ -1,16 +1,22 @@
+@{
+    var publicName = ViewData["PublicIdentityName"] as string;
+}
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light" />
-    <title>PandaAuth</title>
-    <!-- 品牌资产走 /account/brand/*：公网 Caddy 只把 /account/* 等前缀分给 IDP，
-         根路径 /brand/* 会落到门户 catch-all 而 404（见 Program.cs 的同名挂载注释）。 -->
-    <link rel="icon" type="image/png" sizes="32x32" href="/account/brand/favicon-32.png" />
-    <link rel="icon" type="image/png" sizes="16x16" href="/account/brand/favicon-16.png" />
-    <link rel="icon" type="image/x-icon" href="/account/brand/favicon.ico" />
-    <link rel="apple-touch-icon" href="/account/brand/apple-touch-icon.png" />
+    <title>@(publicName ?? "PandaAuth")</title>
+    @if (publicName is null)
+    {
+        <!-- 品牌资产走 /account/brand/*：公网 Caddy 只把 /account/* 等前缀分给 IDP，
+             根路径 /brand/* 会落到门户 catch-all 而 404（见 Program.cs 的同名挂载注释）。 -->
+        <link rel="icon" type="image/png" sizes="32x32" href="/account/brand/favicon-32.png" />
+        <link rel="icon" type="image/png" sizes="16x16" href="/account/brand/favicon-16.png" />
+        <link rel="icon" type="image/x-icon" href="/account/brand/favicon.ico" />
+        <link rel="apple-touch-icon" href="/account/brand/apple-touch-icon.png" />
+    }
     <style>
         /* Light default mirrors the light tokens in panda-auth/design/tokens.css. */
         :root { --pa-primary: #2E6F96; --pa-primary-hover: #25597A; --pa-on-primary: #FFFFFF; --pa-text: #2B3438; --pa-bg: #FAFAF8; --pa-surface: #FFFFFF; --pa-border: #DDE3E5; --pa-focus-ring: #2F6F4F; --muted: #58666C; }
@@ -44,11 +50,21 @@
 <body>
     <main class="card" aria-labelledby="identity-title">
         <div class="brand">
-            <img src="/account/brand/pandaauth-logo-horizontal.png" alt="PandaAuth by PandaLabs" />
+            @if (publicName is null)
+            {
+                <img src="/account/brand/pandaauth-logo-horizontal.png" alt="PandaAuth by PandaLabs" />
+            }
+            else
+            {
+                <strong>@publicName</strong>
+            }
         </div>
         <h1 id="identity-title" tabindex="-1">@ViewData["Title"]</h1>
         @RenderBody()
-        <footer>PandaAuth · 统一身份认证</footer>
+        @if (publicName is null)
+        {
+            <footer>PandaAuth · 统一身份认证</footer>
+        }
     </main>
 </body>
 </html>

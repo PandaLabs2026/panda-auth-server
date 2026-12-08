@@ -28,7 +28,7 @@ namespace PandaAuth.Tests;
 public sealed class BambooInternetJointTests
 {
     [PostgresFact]
-    public async Task PublicRegistrationOpensWorkspaceThroughBothRealServers()
+    public async Task PublicRegistrationOpensWorkspaceAndInvitedAccountJoinsAfterConsent()
     {
         const string issuer = "https://auth.pandacloud.cc/";
         const string bambooOrigin = "https://bamboo.pandacloud.cc";
@@ -96,41 +96,73 @@ public sealed class BambooInternetJointTests
             await using var bamboo = (WebApplication)factory.GetMethod("Build", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [builder])!;
             await bamboo.StartAsync();
-            using var browser = new HttpClient(new CookieContainerHandler
+            using var owner = BambooClient();
+            using var invitee = BambooClient();
+            using var ownerAuth = AuthClient(true);
+            using var inviteeAuth = AuthClient(true);
+            const string inviteeAddress = "bamboo-invited@example.test";
+            var workspace = await RegisterAsync(owner, ownerAuth, address);
+            using var invitation = await MutateAsync(owner, HttpMethod.Post, $"/api/internet/workspaces/{workspace}/invitations",
+                new { email = inviteeAddress, role = "reader" });
+            invitation.EnsureSuccessStatusCode();
+            var invite = await invitation.Content.ReadFromJsonAsync<JsonElement>();
+            var personal = await RegisterAsync(invitee, inviteeAuth, inviteeAddress);
+            Assert.NotEqual(workspace, personal);
+            using var joined = await MutateAsync(invitee, HttpMethod.Post, "/api/internet/invitations/accept",
+                new { token = invite.GetProperty("token").GetString() });
+            joined.EnsureSuccessStatusCode();
+            var session = await invitee.GetFromJsonAsync<JsonElement>("/api/internet/session");
+            var member = Assert.Single(session.GetProperty("workspaces").EnumerateArray(),
+                item => item.GetProperty("id").GetGuid() == workspace);
+            Assert.Equal("reader", member.GetProperty("role").GetString());
+
+            HttpClient BambooClient() => new(new CookieContainerHandler
             {
                 InnerHandler = bamboo.GetTestServer().CreateHandler(),
             }) { BaseAddress = new Uri(bambooOrigin) };
-            using var authBrowser = AuthClient(true);
 
-            var token = (await browser.GetFromJsonAsync<JsonElement>("/account/registration-form")).GetProperty("token").GetString();
-            using var signup = new HttpRequestMessage(HttpMethod.Post, "/account/register");
-            signup.Headers.Add("X-CSRF-TOKEN", token);
-            using var challenge = await browser.SendAsync(signup);
-            Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
-            using var authorization = await authBrowser.GetAsync(challenge.Headers.Location);
-            Assert.Equal(HttpStatusCode.Redirect, authorization.StatusCode);
-            using var registrationPage = await authBrowser.GetAsync(authorization.Headers.Location);
-            registrationPage.EnsureSuccessStatusCode();
-            var html = await registrationPage.Content.ReadAsStringAsync();
-            using var sent = await authBrowser.PostAsync("/account/public/register/send", PublicRegistrationProtocolTests.Form(
-                ("Intent", Field(html, "Intent")), ("Email", address),
-                ("__RequestVerificationToken", Field(html, "__RequestVerificationToken"))));
-            sent.EnsureSuccessStatusCode();
-            var verification = await sent.Content.ReadAsStringAsync();
-            Assert.Equal(address, mail.Address);
-            using var verified = await authBrowser.PostAsync("/account/public/register/complete", PublicRegistrationProtocolTests.Form(
-                ("Intent", Field(verification, "Intent")), ("Challenge", Field(verification, "Challenge")),
-                ("Proof", mail.Proof!), ("Password", "Synthetic!Password7890"),
-                ("__RequestVerificationToken", Field(verification, "__RequestVerificationToken"))));
-            Assert.Equal(HttpStatusCode.Redirect, verified.StatusCode);
-            using var grant = await authBrowser.GetAsync(verified.Headers.Location);
-            Assert.Equal(HttpStatusCode.Redirect, grant.StatusCode);
-            using var callback = await browser.GetAsync(grant.Headers.Location);
-            Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
-            Assert.Equal("/documents", callback.Headers.Location?.OriginalString);
-            var session = await browser.GetFromJsonAsync<JsonElement>("/api/internet/session");
-            Assert.False(session.GetProperty("needsOpening").GetBoolean());
-            Assert.Single(session.GetProperty("workspaces").EnumerateArray());
+            static async Task<HttpResponseMessage> MutateAsync(HttpClient browser, HttpMethod method, string path, object body)
+            {
+                var token = (await browser.GetFromJsonAsync<JsonElement>("/api/internet/antiforgery")).GetProperty("token").GetString();
+                using var request = new HttpRequestMessage(method, path) { Content = JsonContent.Create(body) };
+                request.Headers.Add("X-CSRF-TOKEN", token);
+                return await browser.SendAsync(request);
+            }
+
+            async Task<Guid> RegisterAsync(HttpClient browser, HttpClient authBrowser, string address)
+            {
+                var token = (await browser.GetFromJsonAsync<JsonElement>("/account/registration-form")).GetProperty("token").GetString();
+                using var signup = new HttpRequestMessage(HttpMethod.Post, "/account/register");
+                signup.Headers.Add("X-CSRF-TOKEN", token);
+                using var challenge = await browser.SendAsync(signup);
+                Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
+                using var authorization = await authBrowser.GetAsync(challenge.Headers.Location);
+                Assert.Equal(HttpStatusCode.Redirect, authorization.StatusCode);
+                using var registrationPage = await authBrowser.GetAsync(authorization.Headers.Location);
+                registrationPage.EnsureSuccessStatusCode();
+                var html = await registrationPage.Content.ReadAsStringAsync();
+                Assert.Contains("<title>Bamboo</title>", html, StringComparison.Ordinal);
+                Assert.DoesNotContain("PandaAuth by PandaLabs", html, StringComparison.Ordinal);
+                using var sent = await authBrowser.PostAsync("/account/public/register/send", PublicRegistrationProtocolTests.Form(
+                    ("Intent", Field(html, "Intent")), ("Email", address),
+                    ("__RequestVerificationToken", Field(html, "__RequestVerificationToken"))));
+                sent.EnsureSuccessStatusCode();
+                var verification = await sent.Content.ReadAsStringAsync();
+                Assert.Equal(address, mail.Address);
+                using var verified = await authBrowser.PostAsync("/account/public/register/complete", PublicRegistrationProtocolTests.Form(
+                    ("Intent", Field(verification, "Intent")), ("Challenge", Field(verification, "Challenge")),
+                    ("Proof", mail.Proof!), ("Password", "Synthetic!Password7890"),
+                    ("__RequestVerificationToken", Field(verification, "__RequestVerificationToken"))));
+                Assert.Equal(HttpStatusCode.Redirect, verified.StatusCode);
+                using var grant = await authBrowser.GetAsync(verified.Headers.Location);
+                Assert.Equal(HttpStatusCode.Redirect, grant.StatusCode);
+                using var callback = await browser.GetAsync(grant.Headers.Location);
+                Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
+                Assert.Equal("/documents", callback.Headers.Location?.OriginalString);
+                var session = await browser.GetFromJsonAsync<JsonElement>("/api/internet/session");
+                Assert.False(session.GetProperty("needsOpening").GetBoolean());
+                return Assert.Single(session.GetProperty("workspaces").EnumerateArray()).GetProperty("id").GetGuid();
+            }
         }
         finally
         {

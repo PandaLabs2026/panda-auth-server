@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -23,8 +24,29 @@ namespace PandaAuth.Tests;
 public sealed class PublicRegistrationProtocolTests
 {
     [PostgresFact]
+    public async Task RegistrationMailBudgetAppliesAcrossDifferentAddresses()
+    {
+        var mail = new RegistrationMail();
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
+        {
+            services.RemoveAll<IEmailSender>();
+            services.AddSingleton<IEmailSender>(mail);
+        }, new Dictionary<string, string> { ["Auth:PublicRegistration:IssuanceBudget"] = "1" });
+        async Task Issue(string address)
+        {
+            await using var scope = fixture.Host.Services.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<PublicRegistrationService>().BeginAsync(Guid.NewGuid(), address, default);
+        }
+        await Issue("first-registration@example.test");
+        Assert.Equal("first-registration@example.test", mail.Address);
+        await Issue("second-registration@example.test");
+        Assert.Equal("first-registration@example.test", mail.Address);
+    }
+
+    [PostgresFact]
     public async Task NewAccountReceiptAppearsOnlyOnFirstIdentityToken()
     {
+        const string publicMe = "fixture-public-me";
         var mail = new RegistrationMail();
         await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
         {
@@ -32,7 +54,11 @@ public sealed class PublicRegistrationProtocolTests
             services.AddSingleton<IEmailSender>(mail);
             services.RemoveAll<IPwnedPasswordChecker>();
             services.AddSingleton<IPwnedPasswordChecker>(new StubPwnedChecker());
-        }, new Dictionary<string, string> { [PublicRegistrationController.EnabledConfiguration] = "true" });
+        }, new Dictionary<string, string>
+        {
+            [PublicRegistrationController.EnabledConfiguration] = "true",
+            ["Profile:Enabled"] = "true", ["Profile:AllowedClients:0"] = publicMe,
+        });
 
         const string clientId = "registration-protocol-test";
         const string redirectUri = "http://localhost/callback";
@@ -143,6 +169,91 @@ public sealed class PublicRegistrationProtocolTests
         Assert.Equal(identity.GetProperty("sub").GetString(), active.GetProperty("sub").GetString());
         Assert.Equal(new[] { "panda-drive", "panda-drive-introspection" },
             active.GetProperty("aud").EnumerateArray().Select(audience => audience.GetString()).Order(StringComparer.Ordinal));
+
+        using (var scope = fixture.Host.Services.CreateScope())
+        {
+            var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
+            foreach (var name in new[] { ProfileScopes.Read, ProfileScopes.Write })
+                await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = name, Resources = { ProfileScopes.Resource } });
+            await scopes.CreateAsync(new OpenIddictScopeDescriptor
+            {
+                Name = PandaAuthSessionApi.Scope, Resources = { PandaAuthSessionApi.Audience },
+            });
+        }
+        const string section = "Auth:PublicWebClientRegistration:";
+        const string meReturn = "https://auth.pandacloud.cc/public/me/callback/login/pandaauth";
+        config[section + "Enabled"] = "true";
+        config[section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database;
+        config[section + "Kind"] = "account-center";
+        config[section + "ClientId"] = publicMe;
+        config[section + "ClientSecret"] = SecurityProtocolFixture.Secret;
+        const string sessionSecret = "synthetic-public-me-machine-credentials";
+        config[section + "SessionStateClientSecret"] = sessionSecret;
+        config[section + "RedirectUri"] = meReturn;
+        config[section + "PostLogoutRedirectUri"] = "https://auth.pandacloud.cc/public/me/callback/logout/pandaauth";
+        Assert.Equal(0, await PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.Argument], config, environment, TextWriter.Null));
+
+        var meUrl = QueryHelpers.AddQueryString("/connect/authorize", new Dictionary<string, string?>
+        {
+            ["client_id"] = publicMe, ["redirect_uri"] = meReturn, ["response_type"] = "code",
+            ["scope"] = $"openid {ProfileScopes.Read} {ProfileScopes.Write}", ["state"] = "me-state", ["prompt"] = "none",
+            ["code_challenge_method"] = "S256",
+            ["code_challenge"] = WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))),
+        });
+        using var meAuthorization = await browser.GetAsync(meUrl);
+        Assert.Equal(HttpStatusCode.Redirect, meAuthorization.StatusCode);
+        var meCallback = QueryHelpers.ParseQuery(meAuthorization.Headers.Location!.Query);
+        Assert.True(meCallback.TryGetValue("code", out var meCode));
+        using var meTokens = await browser.PostAsync("/connect/token", Form(
+            ("client_id", publicMe), ("client_secret", SecurityProtocolFixture.Secret),
+            ("grant_type", "authorization_code"), ("code", meCode.ToString()), ("redirect_uri", meReturn), ("code_verifier", verifier)));
+        meTokens.EnsureSuccessStatusCode();
+        var mePayload = await meTokens.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(identity.GetProperty("sub").GetString(), ReadIdentity(mePayload).GetProperty("sub").GetString());
+        using var update = new HttpRequestMessage(HttpMethod.Patch, PandaAuthProfileApi.Self)
+        {
+            Content = JsonContent.Create(new { displayName = "Bamboo fixture" }),
+        };
+        update.Headers.Authorization = new AuthenticationHeaderValue("Bearer", mePayload.GetProperty("access_token").GetString());
+        update.Headers.TryAddWithoutValidation("If-Match", "\"0\"");
+        using var updated = await browser.SendAsync(update);
+        updated.EnsureSuccessStatusCode();
+        Assert.Equal("Bamboo fixture", (await updated.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("displayName").GetString());
+
+        using var machine = await browser.PostAsync("/connect/token", Form(
+            ("client_id", PandaAuthSessionApi.PublicMeClientId), ("client_secret", sessionSecret),
+            ("grant_type", "client_credentials"), ("scope", PandaAuthSessionApi.Scope)));
+        machine.EnsureSuccessStatusCode();
+        var machineToken = (await machine.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("access_token").GetString();
+        var publicSid = Guid.NewGuid().ToString("N");
+        using var ownRevocation = new HttpRequestMessage(HttpMethod.Post, PandaAuthSessionApi.Revoke)
+        {
+            Content = JsonContent.Create(new SessionStateRevokeRequest(publicSid)),
+        };
+        ownRevocation.Headers.Authorization = new AuthenticationHeaderValue("Bearer", machineToken);
+        using var revoked = await browser.SendAsync(ownRevocation);
+        Assert.Equal(HttpStatusCode.NoContent, revoked.StatusCode);
+        using var sharedRevocation = new HttpRequestMessage(HttpMethod.Post, PandaAuthSessionApi.SsoRevoke)
+        {
+            Content = JsonContent.Create(new SessionStateRevokeRequest(publicSid)),
+        };
+        sharedRevocation.Headers.Authorization = new AuthenticationHeaderValue("Bearer", machineToken);
+        using var forbidden = await browser.SendAsync(sharedRevocation);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+
+        using var passwordPanel = new HttpRequestMessage(HttpMethod.Get, "/account/public/change-password");
+        passwordPanel.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        using var passwordToken = await browser.SendAsync(passwordPanel);
+        passwordToken.EnsureSuccessStatusCode();
+        Assert.False(string.IsNullOrWhiteSpace((await passwordToken.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()));
+
+        using var freshLogin = await browser.GetAsync(driveUrl.Replace("prompt=none", "prompt=login", StringComparison.Ordinal));
+        Assert.Equal(HttpStatusCode.Redirect, freshLogin.StatusCode);
+        Assert.StartsWith("/account/public/login?", new Uri(browser.BaseAddress!, freshLogin.Headers.Location!).PathAndQuery);
+        using var loginPage = await browser.GetAsync(freshLogin.Headers.Location);
+        loginPage.EnsureSuccessStatusCode();
+        Assert.Contains("/account/public/forgot-password?", await loginPage.Content.ReadAsStringAsync(), StringComparison.Ordinal);
     }
 
     private static JsonElement ReadIdentity(JsonElement response) => JsonSerializer.Deserialize<JsonElement>(

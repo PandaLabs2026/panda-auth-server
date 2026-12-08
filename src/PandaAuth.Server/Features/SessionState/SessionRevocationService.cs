@@ -82,7 +82,7 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
     {
         PandaAuthSessionApi.SsoPartition => PandaAuthSessionApi.SsoRevocationLifetime,
         PandaAuthSessionApi.AdminClientId => PandaAuthSessionApi.AdminAbsoluteLifetime,
-        PandaAuthSessionApi.MeClientId => PandaAuthSessionApi.MeAbsoluteLifetime,
+        PandaAuthSessionApi.MeClientId or PandaAuthSessionApi.PublicMeClientId => PandaAuthSessionApi.MeAbsoluteLifetime,
         _ => throw new ArgumentException("The client is not authorized for session revocation.", nameof(clientId)),
     };
 }

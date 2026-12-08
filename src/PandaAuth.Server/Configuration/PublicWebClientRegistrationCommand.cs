@@ -42,9 +42,10 @@ internal static class PublicWebClientRegistrationCommand
         var clientId = section["ClientId"];
         var secret = section["ClientSecret"];
         var accountCenter = section["Kind"] == "account-center";
+        var sessionSecret = section["SessionStateClientSecret"];
         if (section["Kind"] is not ("account-center" or "product") ||
-            clientId is null || !Regex.IsMatch(clientId, @"\A[a-z][a-z0-9-]{2,95}\z") || FirstPartyClients.All.Contains(clientId) ||
-            secret is not { Length: >= 32 and <= 256 } || secret.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)) ||
+            clientId is null || !Regex.IsMatch(clientId, @"\A[a-z][a-z0-9-]{2,95}\z") || FirstPartyClients.All.Contains(clientId) || clientId == PandaAuthSessionApi.PublicMeClientId ||
+            !ValidSecret(secret) || (accountCenter && (!ValidSecret(sessionSecret) || sessionSecret == secret)) ||
             !ExactHttps(section["RedirectUri"], out var callback) || !ExactHttps(section["PostLogoutRedirectUri"], out var logout) ||
             logout.Origin() != callback.Origin() || logout == callback ||
             (accountCenter && (callback.AbsolutePath != "/public/me/callback/login/pandaauth" ||
@@ -80,6 +81,7 @@ internal static class PublicWebClientRegistrationCommand
             if ((await db.Database.GetPendingMigrationsAsync()).Any())
                 return Reject(output, "public_client_registration_schema_not_ready");
 
+            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
             var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
             var descriptor = new OpenIddictApplicationDescriptor
             {
@@ -105,11 +107,25 @@ internal static class PublicWebClientRegistrationCommand
                 }
                 descriptor.Permissions.UnionWith([Permissions.Endpoints.Revocation, Permissions.GrantTypes.RefreshToken,
                     Permissions.Scopes.Profile, Permissions.Scopes.Roles]);
+                var sessionScope = await scopes.FindByNameAsync(PandaAuthSessionApi.Scope);
+                if (sessionScope is null || !(await scopes.GetResourcesAsync(sessionScope)).SequenceEqual([PandaAuthSessionApi.Audience]))
+                    return Reject(output, "public_account_center_session_scope_mismatch");
+
+                var sessionClient = new OpenIddictApplicationDescriptor
+                {
+                    ClientId = PandaAuthSessionApi.PublicMeClientId, ClientSecret = sessionSecret,
+                    ClientType = ClientTypes.Confidential, ConsentType = ConsentTypes.Implicit,
+                    Permissions = { Permissions.Endpoints.Token, Permissions.GrantTypes.ClientCredentials,
+                        Permissions.Prefixes.Scope + PandaAuthSessionApi.Scope },
+                };
+                if (!await CreateOrMatchAsync(applications, sessionClient))
+                    return Reject(output, "public_account_center_session_client_conflict");
             }
 
             if (!await CreateOrMatchAsync(applications, descriptor))
                 return Reject(output, "public_client_registration_conflict");
 
+            await transaction.CommitAsync();
             OperationalCommand.Write(output, new { Schema = 1, Valid = true, Operation = "public-web-client-registration-v1" });
             return 0;
         }
@@ -219,6 +235,9 @@ internal static class PublicWebClientRegistrationCommand
             (expected.ClientSecret is null ? string.IsNullOrEmpty(current.ClientSecret) :
                 await applications.ValidateClientSecretAsync(existing, expected.ClientSecret));
     }
+
+    private static bool ValidSecret(string? secret) => secret is { Length: >= 32 and <= 256 } &&
+        !secret.Any(c => char.IsControl(c) || char.IsWhiteSpace(c));
 
     private static bool ExactHttps(string? value, [NotNullWhen(true)] out Uri? uri) =>
         Uri.TryCreate(value, UriKind.Absolute, out uri) && uri.Scheme == Uri.UriSchemeHttps &&

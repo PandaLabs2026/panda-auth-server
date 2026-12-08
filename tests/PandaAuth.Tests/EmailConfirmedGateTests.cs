@@ -114,6 +114,9 @@ public class EmailConfirmedGateTests
     /// </summary>
     private static async Task<IActionResult> AuthorizeAsync(ServiceProvider provider, PandaUser user)
     {
+        const string client = "gate-client";
+        await provider.GetRequiredService<IOpenIddictApplicationManager>().CreateAsync(
+            new OpenIddictApplicationDescriptor { ClientId = client, ClientType = ClientTypes.Public });
         var controller = TestUserStoreHost.CreateAuthorizationController(provider);
         var context = (DefaultHttpContext)controller.HttpContext!;
         context.Request.Scheme = "https";
@@ -125,7 +128,7 @@ public class EmailConfirmedGateTests
             {
                 Request = new OpenIddictRequest
                 {
-                    ClientId = "gate-client",
+                    ClientId = client,
                     RedirectUri = "https://app.example.com/callback",
                     ResponseType = ResponseTypes.Code,
                     Scope = "openid email",

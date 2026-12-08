@@ -1,9 +1,14 @@
 @model PandaAuth.Server.Features.Account.LoginViewModel
 @{
     ViewData["Title"] = "登录";
+    var isPublic = Context.Request.Path == "/account/public/login";
+    var loginPath = isPublic ? "/account/public/login" : "/account/login";
+    var recoveryPath = isPublic ? "/account/public/forgot-password" : "/account/forgot-password";
+    if (isPublic)
+        ViewData["PublicIdentityName"] = "Panda Labs";
 }
 
-<form action="@Context.Request.Path" asp-antiforgery="true" method="post">
+<form action="@loginPath" asp-antiforgery="true" method="post">
     <input type="hidden" asp-for="ReturnUrl" />
     <div asp-validation-summary="All" class="error" role="alert" tabindex="-1" autofocus="@(ViewData.ModelState.IsValid ? null : "autofocus")"></div>
     <label asp-for="UserName">用户名 / 邮箱</label>
@@ -15,5 +20,5 @@
         <div class="notice" role="status">@notice</div>
     }
     <button type="submit">登录</button>
-    <p class="footnote"><a href="/account/forgot-password@(Model.ReturnUrl is { Length: > 0 } ? $"?returnUrl={Uri.EscapeDataString(Model.ReturnUrl)}" : "")">忘记密码？</a></p>
+    <p class="footnote"><a href="@recoveryPath@(Model.ReturnUrl is { Length: > 0 } ? $"?returnUrl={Uri.EscapeDataString(Model.ReturnUrl)}" : "")">忘记密码？</a></p>
 </form>

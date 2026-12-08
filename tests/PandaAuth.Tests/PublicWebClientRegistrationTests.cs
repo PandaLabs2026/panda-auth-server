@@ -82,6 +82,7 @@ public sealed class PublicWebClientRegistrationTests
             [section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
             [section + "ClientId"] = id,
             [section + "ClientSecret"] = secret,
+            [section + "SessionStateClientSecret"] = secret + "-session",
             [section + "RedirectUri"] = login,
             [section + "PostLogoutRedirectUri"] = logout,
         }).Build();
@@ -91,6 +92,10 @@ public sealed class PublicWebClientRegistrationTests
             var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
             foreach (var name in new[] { ProfileScopes.Read, ProfileScopes.Write })
                 await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = name, Resources = { ProfileScopes.Resource } });
+            await scopes.CreateAsync(new OpenIddictScopeDescriptor
+            {
+                Name = PandaAuthSessionApi.Scope, Resources = { PandaAuthSessionApi.Audience },
+            });
         }
 
         var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings

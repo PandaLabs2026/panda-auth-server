@@ -213,33 +213,34 @@ public sealed class AccountVerificationService(
     }
 
     public async Task<AccountVerificationResult> BeginPasswordResetAsync(
-        string email, CancellationToken cancellationToken = default)
+        string email, CancellationToken cancellationToken = default, AccountAudience audience = AccountAudience.Platform)
     {
+        var purpose = audience == AccountAudience.Public ? PasswordResetPurpose.PublicPasswordReset : PasswordResetPurpose.PasswordReset;
         email = email.Trim();
         var normalizedTarget = users.NormalizeEmail(email) ?? string.Empty;
         var now = clock.GetUtcNow();
         // Same per-target issuance gate for known and unknown addresses; no enumeration via result.
         if (await db.PasswordResetRequests.AnyAsync(request =>
-                request.NormalizedTarget == normalizedTarget && request.CreatedAt > now.AddMinutes(-1),
+                request.Purpose == purpose && request.NormalizedTarget == normalizedTarget && request.CreatedAt > now.AddMinutes(-1),
                 cancellationToken))
             return AccountVerificationResult.Success();
         if (await db.PasswordResetRequests.CountAsync(request =>
-                request.NormalizedTarget == normalizedTarget && request.CreatedAt > now.AddHours(-1),
+                request.Purpose == purpose && request.NormalizedTarget == normalizedTarget && request.CreatedAt > now.AddHours(-1),
                 cancellationToken) >= 5)
             return AccountVerificationResult.Success();
         var user = await users.FindByEmailAsync(email);
-        var eligible = user is { Status: UserStatus.Active, EmailConfirmed: true };
+        var eligible = user is { Status: UserStatus.Active, EmailConfirmed: true } && user.Audience == audience;
         var token = NewToken();
         // Supersede every previous proof for this target in the issuance transaction.
         var previous = await db.PasswordResetRequests
-            .Where(request => request.Purpose == PasswordResetPurpose.PasswordReset &&
+            .Where(request => request.Purpose == purpose &&
                               request.NormalizedTarget == normalizedTarget && request.ConsumedAt == null)
             .ToListAsync(cancellationToken);
         foreach (var request in previous)
             request.ConsumedAt = now;
         db.PasswordResetRequests.Add(new PasswordResetRequest
         {
-            Purpose = PasswordResetPurpose.PasswordReset,
+            Purpose = purpose,
             SubjectId = eligible ? user!.Id : null,
             NormalizedTarget = normalizedTarget,
             TokenHash = VerificationHasher.TokenHash(token),
@@ -259,11 +260,12 @@ public sealed class AccountVerificationService(
 
     public async Task<AccountVerificationResult> ConsumePasswordResetAsync(
         string email, string token, string newPassword, CancellationToken cancellationToken = default,
-        Func<string, CancellationToken, Task>? beforeCommit = null)
+        Func<string, CancellationToken, Task>? beforeCommit = null, AccountAudience audience = AccountAudience.Platform)
     {
+        var purpose = audience == AccountAudience.Public ? PasswordResetPurpose.PublicPasswordReset : PasswordResetPurpose.PasswordReset;
         var normalizedTarget = users.NormalizeEmail(email.Trim()) ?? string.Empty;
         var candidate = await db.PasswordResetRequests
-            .Where(request => request.Purpose == PasswordResetPurpose.PasswordReset &&
+            .Where(request => request.Purpose == purpose &&
                               request.NormalizedTarget == normalizedTarget && request.ConsumedAt == null)
             .OrderByDescending(request => request.CreatedAt)
             .FirstOrDefaultAsync(cancellationToken);
@@ -286,13 +288,13 @@ public sealed class AccountVerificationService(
 
             var user = await users.FindByIdAsync(candidate.SubjectId);
             if (user is null || user.Status != UserStatus.Active || !user.EmailConfirmed ||
-                user.NormalizedEmail != normalizedTarget)
+                user.Audience != audience || user.NormalizedEmail != normalizedTarget)
                 return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
             // Two independently issued proofs can race. A successful reset consumes all outstanding
             // proofs for the address before the account mutation commits.
             await db.PasswordResetRequests
-                .Where(request => request.Purpose == PasswordResetPurpose.PasswordReset &&
+                .Where(request => request.Purpose == purpose &&
                                   request.NormalizedTarget == normalizedTarget && request.ConsumedAt == null &&
                                   request.Id != candidate.Id)
                 .ExecuteUpdateAsync(setters => setters
@@ -310,11 +312,11 @@ public sealed class AccountVerificationService(
 
             var user = await users.FindByIdAsync(candidate.SubjectId);
             if (user is null || user.Status != UserStatus.Active || !user.EmailConfirmed ||
-                user.NormalizedEmail != normalizedTarget)
+                user.Audience != audience || user.NormalizedEmail != normalizedTarget)
                 return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
             var outstanding = await db.PasswordResetRequests
-                .Where(request => request.Purpose == PasswordResetPurpose.PasswordReset &&
+                .Where(request => request.Purpose == purpose &&
                                   request.NormalizedTarget == normalizedTarget && request.ConsumedAt == null &&
                                   request.Id != candidate.Id)
                 .ToListAsync(cancellationToken);

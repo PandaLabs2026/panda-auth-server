@@ -91,7 +91,8 @@ public sealed class AuthorizationController(
             if (isRegistration)
             {
                 var transaction = new PublicRegistrationIntent(Guid.NewGuid(), request.ClientId!, request.Nonce!,
-                    request.State!, BuildAuthenticationRedirectUri(request, removeRegistrationIntent: true));
+                    request.State!, BuildAuthenticationRedirectUri(request, removeRegistrationIntent: true),
+                    request.RedirectUri == "https://bamboo.pandacloud.cc/callback/pandaauth");
                 var protector = HttpContext.RequestServices.GetRequiredService<IDataProtectionProvider>()
                     .CreateProtector(PublicRegistrationController.IntentPurpose).ToTimeLimitedDataProtector();
                 var intent = protector.Protect(JsonSerializer.Serialize(transaction), TimeSpan.FromMinutes(20));
@@ -151,7 +152,7 @@ public sealed class AuthorizationController(
             if (request.HasPromptValue(PromptValues.None)) return LoginRequired("当前会话不满足认证新鲜度要求，且请求要求不进行交互（prompt=none）。");
             return Challenge(
                 new AuthenticationProperties { RedirectUri = BuildAuthenticationRedirectUri(request) },
-                LoginSessionService.Scheme);
+                loginScheme);
         }
 
         var principal = await CreatePrincipalAsync(user, request.GetScopes(), authResult.Principal);

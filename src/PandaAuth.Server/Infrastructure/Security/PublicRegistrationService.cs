@@ -10,13 +10,18 @@ using PandaAuth.Server.Infrastructure.Persistence;
 namespace PandaAuth.Server.Infrastructure.Security;
 
 internal sealed class PublicRegistrationService(
-    PandaAuthDbContext db, UserService users, IEmailSender email, IPwnedPasswordChecker passwords, TimeProvider clock)
+    PandaAuthDbContext db, UserService users, IEmailSender email, IPwnedPasswordChecker passwords, TimeProvider clock,
+    IConfiguration configuration, ILogger<PublicRegistrationService> logger)
 {
     internal async Task<Guid> BeginAsync(Guid transactionId, string address, CancellationToken ct)
     {
         var id = Guid.NewGuid();
         address = address.Trim();
         if (transactionId == Guid.Empty || address.Length > 254 || !new EmailAddressAttribute().IsValid(address))
+            return id;
+
+        var issuanceBudget = configuration.GetValue("Auth:PublicRegistration:IssuanceBudget", 120);
+        if (issuanceBudget is < 1 or > 1000)
             return id;
 
         var normalized = users.NormalizeEmail(address)!;
@@ -26,13 +31,22 @@ internal sealed class PublicRegistrationService(
 
         await using (var transaction = await db.Database.BeginTransactionAsync(ct))
         {
-            await db.Database.ExecuteSqlInterpolatedAsync(
-                $"SELECT pg_advisory_xact_lock(hashtextextended({normalized}, 20261209))", ct);
+            // Reserve the shared mail budget across instances before issuing a challenge.
+            await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(20261209, 1)", ct);
+            if (await db.PublicRegistrationChallenges.CountAsync(x => x.IssuedAt >= threshold, ct) >= issuanceBudget)
+                return id;
             if (await db.Users.AnyAsync(user => user.NormalizedEmail == normalized ||
                     user.NormalizedUserName == normalized, ct) ||
                 await db.PublicRegistrationChallenges.CountAsync(x =>
                     x.NormalizedEmail == normalized && x.IssuedAt >= threshold, ct) >= 3)
                 return id;
+
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                DELETE FROM panda_public_registration_challenges WHERE "Id" IN (
+                    SELECT "Id" FROM panda_public_registration_challenges
+                    WHERE "ExpiresAt" < {now.AddDays(-1)} ORDER BY "ExpiresAt" LIMIT 100
+                )
+                """, ct);
 
             db.PublicRegistrationChallenges.Add(new PublicRegistrationChallenge
             {
@@ -43,8 +57,15 @@ internal sealed class PublicRegistrationService(
             await transaction.CommitAsync(ct);
         }
 
-        await email.SendAsync(address, "Verify your Panda Labs email",
-            $"<p>Your Panda Labs registration code is <strong>{proof}</strong>.</p>", ct);
+        try
+        {
+            await email.SendAsync(address, "验证你的邮箱",
+                $"<p>你的注册验证码为 <strong>{proof}</strong>，20 分钟内有效。</p>", ct);
+        }
+        catch (Exception error) when (error is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            logger.LogWarning("Public registration email delivery failed ({ErrorType})", error.GetType().Name);
+        }
         return id;
     }
 

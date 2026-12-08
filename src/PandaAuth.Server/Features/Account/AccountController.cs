@@ -29,20 +29,20 @@ public sealed class AccountController(
 
     [HttpGet("login")]
     public IActionResult Login(string? returnUrl = null) =>
-        LoginPage(returnUrl, User.Identity?.IsAuthenticated == true);
+        LoginPage(returnUrl, User.Identity?.IsAuthenticated == true, "/me/");
 
     [HttpGet("public/login")]
     public async Task<IActionResult> PublicLogin(string? returnUrl = null) =>
-        LoginPage(returnUrl, (await HttpContext.AuthenticateAsync(LoginSessionService.PublicScheme)).Succeeded);
+        LoginPage(returnUrl, (await HttpContext.AuthenticateAsync(LoginSessionService.PublicScheme)).Succeeded, "/public/me/");
 
-    private IActionResult LoginPage(string? returnUrl, bool authenticated)
+    private IActionResult LoginPage(string? returnUrl, bool authenticated, string home)
     {
         // 已认证用户访问登录页：继续本地 returnUrl（SSO 授权续走）或落到账户中心 /me/。
         // auth 源根路径被 Caddy 指回 /account/login——无此重定向会让「登录成功」的用户
         // 落到 / 后又被弹回登录表单，形成死循环。
         if (authenticated)
         {
-            return LocalRedirect(Url.IsLocalUrl(returnUrl) ? returnUrl! : "/me/");
+            return LocalRedirect(Url.IsLocalUrl(returnUrl) ? returnUrl! : home);
         }
 
         // 自助重置/改密（CredentialController）完成后跳转回来时带一次性提示。
@@ -189,7 +189,7 @@ public sealed class AccountController(
         // returnUrl 无效/缺失时，MFA 挑战完成后的落点须与直登成功一致（/me/）：
         // 挑战页与断言端各自兜底，旧值 / 是公网形态下的死胡同（根路径被网关指回登录页）。
         string SafeReturnUrl(string? returnUrl)
-            => Url.IsLocalUrl(returnUrl) ? returnUrl! : "/me/";
+            => Url.IsLocalUrl(returnUrl) ? returnUrl! : audience == AccountAudience.Public ? "/public/me/" : "/me/";
 
         IActionResult ViewWithError(string message, int? statusCode = null)
         {

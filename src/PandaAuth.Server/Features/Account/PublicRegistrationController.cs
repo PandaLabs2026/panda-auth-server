@@ -85,6 +85,8 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
     private IActionResult Page(PublicRegistrationIntent transaction, PublicRegistrationForm form)
     {
         ViewData["LoginReturnUrl"] = transaction.ReturnUrl;
+        ViewData["PublicIdentityName"] = transaction.Bamboo ? "Bamboo" : "Panda Labs";
+        ViewData["Title"] = transaction.Bamboo ? "注册并开通工作区" : "注册账号";
         return View("PublicRegistration", form);
     }
 
@@ -124,5 +126,5 @@ public sealed class PublicRegistrationForm
     public string? Password { get; init; }
 }
 
-internal sealed record PublicRegistrationIntent(Guid Id, string ClientId, string Nonce, string State, string ReturnUrl);
+internal sealed record PublicRegistrationIntent(Guid Id, string ClientId, string Nonce, string State, string ReturnUrl, bool Bamboo);
 internal sealed record PublicRegistrationResult(Guid Challenge, string Subject, string ClientId, string Nonce, string State);
