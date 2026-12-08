@@ -1,3 +1,4 @@
+@inject PandaAuth.Server.Features.Account.PublicRegistrationPolicy RegistrationPolicy
 @model PandaAuth.Server.Features.Account.RegistrationConfirmation
 @{
     ViewData["Title"] = "验证邮箱";
@@ -7,7 +8,7 @@
     @Html.AntiForgeryToken()
     <input type="hidden" name="ReturnUrl" value="@Model.ReturnUrl" />
     @Html.ValidationSummary()
-    <label for="registration-email">测试邮箱</label>
+    <label for="registration-email">@(RegistrationPolicy.IsCanary ? "邮箱" : "测试邮箱")</label>
     <input id="registration-email" name="Email" value="@Model.Email" type="email" autocomplete="email" required />
     <label for="registration-token">邮箱验证码</label>
     <input id="registration-token" name="Token" autocomplete="one-time-code" maxlength="128" required />

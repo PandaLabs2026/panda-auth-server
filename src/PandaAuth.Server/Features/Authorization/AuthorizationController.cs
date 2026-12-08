@@ -103,8 +103,8 @@ public sealed class AuthorizationController(
             }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         }
 
-        if (!PublicRegistrationAdmission.Allows(user, request.ClientId, request.GetScopes(),
-                HttpContext.RequestServices.GetRequiredService<IConfiguration>()))
+        if (!PublicRegistrationPolicy.Allows(HttpContext.RequestServices.GetService<PublicRegistrationPolicy>(),
+                user, request.ClientId, request.GetScopes()))
             return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
             {
                 [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.AccessDenied,
@@ -192,8 +192,8 @@ public sealed class AuthorizationController(
             return InvalidGrant("账号不存在或已被冻结。");
         }
 
-        if (!PublicRegistrationAdmission.Allows(user, request.ClientId,
-                authResult.Principal!.GetScopes(), configuration))
+        if (!PublicRegistrationPolicy.Allows(HttpContext.RequestServices.GetService<PublicRegistrationPolicy>(),
+                user, request.ClientId, authResult.Principal!.GetScopes()))
             return InvalidGrant("此账号无权访问该应用。");
 
         var passwordPolicy = authResult.Principal!.FindAll(NativeLoginRoute.PasswordOnlyPolicyRevisionClaim).ToArray();

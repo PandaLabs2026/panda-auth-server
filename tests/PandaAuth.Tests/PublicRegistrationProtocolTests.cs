@@ -275,9 +275,9 @@ public sealed class PublicRegistrationProtocolTests(ITestOutputHelper receipt)
         }
     }
 
-    private const string RolloutVerifier = "existing-registration-rollout-verifier-fixture-0123456789";
+    internal const string RolloutVerifier = "existing-registration-rollout-verifier-fixture-0123456789";
 
-    private static string Authorization(string client, string scopes, string callback) =>
+    internal static string Authorization(string client, string scopes, string callback) =>
         QueryHelpers.AddQueryString("/connect/authorize", new Dictionary<string, string?>
         {
             ["client_id"] = client, ["redirect_uri"] = callback, ["response_type"] = "code", ["scope"] = scopes,
@@ -285,7 +285,7 @@ public sealed class PublicRegistrationProtocolTests(ITestOutputHelper receipt)
             ["code_challenge"] = Base64UrlEncoder.Encode(SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(RolloutVerifier))),
         });
 
-    private static async Task Denied(HttpClient browser, string authorization)
+    internal static async Task Denied(HttpClient browser, string authorization)
     {
         using var response = await browser.GetAsync(authorization);
         Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
@@ -294,10 +294,10 @@ public sealed class PublicRegistrationProtocolTests(ITestOutputHelper receipt)
         Assert.False(query.ContainsKey("code"));
     }
 
-    private static Task<HttpResponseMessage> Form(HttpClient browser, string path, params (string Key, string Value)[] fields)
+    internal static Task<HttpResponseMessage> Form(HttpClient browser, string path, params (string Key, string Value)[] fields)
         => Form(browser, path, path, fields);
 
-    private static async Task<HttpResponseMessage> Form(HttpClient browser, string path, string tokenPage,
+    internal static async Task<HttpResponseMessage> Form(HttpClient browser, string path, string tokenPage,
         params (string Key, string Value)[] fields)
     {
         using var page = await browser.GetAsync(tokenPage);
