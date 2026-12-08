@@ -68,6 +68,11 @@ public sealed class TenantApplicationAdminMigrationTests
             (await applications.GetPermissionsAsync(caller)).Order());
         var registration = (await scopes.FindByNameAsync("fixture.read"))!;
         Assert.Equal("fixture-resource", Assert.Single(await scopes.GetResourcesAsync(registration)));
+        await db.Database.MigrateAsync();
+        var laterHistory = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+        Assert.True(laterHistory.Length > before.Length + 1);
+        Assert.False(await TenantApplicationAdminMigrationCommand.ApplyAsync(db));
+        Assert.Equal(laterHistory, await db.Database.GetAppliedMigrationsAsync());
     }
 
     [PostgresFact]

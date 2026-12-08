@@ -174,8 +174,9 @@ public sealed class StartupConfigurationProcessTests
             RedirectUris = { new Uri("https://fixture.invalid/original-callback") },
         });
         var original = await db.Set<OpenIddictEntityFrameworkCoreApplication>().AsNoTracking().SingleAsync();
-        db.Users.Add(new PandaUser { Id = Guid.NewGuid().ToString(), UserName = "fixture-existing", PasswordHash = "unchanged", SecurityStamp = "unchanged" });
-        await db.SaveChangesAsync();
+        await using var historical = HistoricalAccountSchema.Open(db);
+        historical.Users.Add(new PandaUser { Id = Guid.NewGuid().ToString(), UserName = "fixture-existing", PasswordHash = "unchanged", SecurityStamp = "unchanged" });
+        await historical.SaveChangesAsync();
         await using var process = new ProcessFixture();
         process.Environment["ConnectionStrings__Migration"] = db.Database.GetConnectionString()!;
         process.Environment["Auth__Seed__Admin__Email"] = "must-not-create@example.invalid";
@@ -260,7 +261,9 @@ public sealed class StartupConfigurationProcessTests
             ClientSecret = "synthetic-original-secret",
         });
         var user = new PandaUser { Id = Guid.NewGuid().ToString(), UserName = "synthetic-legacy-owner" };
-        db.Users.Add(user); await db.SaveChangesAsync();
+        await using var historical = HistoricalAccountSchema.Open(db);
+        historical.Users.Add(user);
+        await historical.SaveChangesAsync();
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO panda_webauthn_credentials
               ("Id","UserId","CredentialId","PublicKeyCose","SignatureCounter","Aaguid","BackupEligible","BackupState","CreatedAt","UpdatedAt")
@@ -295,7 +298,9 @@ public sealed class StartupConfigurationProcessTests
             ClientSecret = "synthetic-restored-secret",
         });
         var user = new PandaUser { Id = Guid.NewGuid().ToString(), UserName = "synthetic-restored-owner", SecurityStamp = "synthetic-preserved-stamp" };
-        db.Users.Add(user); await db.SaveChangesAsync();
+        await using var historical = HistoricalAccountSchema.Open(db);
+        historical.Users.Add(user);
+        await historical.SaveChangesAsync();
         if (populated)
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO panda_webauthn_credentials
@@ -326,7 +331,8 @@ public sealed class StartupConfigurationProcessTests
                 .TakeWhile(id => string.CompareOrdinal(id, "20261031111911_AllowTotpRotation") <= 0);
             Assert.Equal(expectedMigrations, await target.Database.GetAppliedMigrationsAsync());
             Assert.False(await target.Database.SqlQueryRaw<bool>("SELECT to_regclass('public.panda_user_profiles') IS NOT NULL AS \"Value\"").SingleAsync());
-            Assert.Equal("synthetic-preserved-stamp", (await target.Users.AsNoTracking().SingleAsync()).SecurityStamp);
+            await using var historicalTarget = HistoricalAccountSchema.Open(target);
+            Assert.Equal("synthetic-preserved-stamp", (await historicalTarget.Users.AsNoTracking().SingleAsync()).SecurityStamp);
             Assert.Equal(0, (await process.RunAsync(["--migrate-admin-resource-only"])).Code);
         }
     }

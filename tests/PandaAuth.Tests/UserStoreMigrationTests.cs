@@ -155,7 +155,8 @@ public class UserStoreMigrationTests
         await SeedLegacyAsync(db, hash);
         await db.GetService<IMigrator>().MigrateAsync(UserStoreCutoverMigration);
 
-        var user = await db.Users.SingleAsync();
+        await using var historical = HistoricalAccountSchema.Open(db);
+        var user = await historical.Users.SingleAsync();
         Assert.Equal("legacy-user", user.Id);
         Assert.Equal("LEGACY", user.NormalizedUserName);
         Assert.Equal("LEGACY@EXAMPLE.COM", user.NormalizedEmail);
