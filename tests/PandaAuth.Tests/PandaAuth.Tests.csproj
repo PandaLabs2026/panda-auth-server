@@ -39,4 +39,10 @@
   <ItemGroup Condition="'$(OasisIdentityJoint)' != 'true'">
     <Compile Remove="OasisIdentityJointTests.cs" />
   </ItemGroup>
+  <ItemGroup Condition="'$(BambooInternetJoint)' == 'true'">
+    <ProjectReference Include="../../../panda-bamboo-server/src/Knowledge.Pilot/Knowledge.Pilot.csproj" Aliases="BambooHost" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(BambooInternetJoint)' != 'true'">
+    <Compile Remove="BambooInternetJointTests.cs" />
+  </ItemGroup>
 </Project>

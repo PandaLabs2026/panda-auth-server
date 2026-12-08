@@ -28,14 +28,21 @@ public sealed class AccountController(
     private static readonly PandaUser DummyUser = new();
 
     [HttpGet("login")]
-    public IActionResult Login(string? returnUrl = null)
+    public IActionResult Login(string? returnUrl = null) =>
+        LoginPage(returnUrl, User.Identity?.IsAuthenticated == true, "/me/");
+
+    [HttpGet("public/login")]
+    public async Task<IActionResult> PublicLogin(string? returnUrl = null) =>
+        LoginPage(returnUrl, (await HttpContext.AuthenticateAsync(LoginSessionService.PublicScheme)).Succeeded, "/public/me/");
+
+    private IActionResult LoginPage(string? returnUrl, bool authenticated, string home)
     {
         // 已认证用户访问登录页：继续本地 returnUrl（SSO 授权续走）或落到账户中心 /me/。
         // auth 源根路径被 Caddy 指回 /account/login——无此重定向会让「登录成功」的用户
         // 落到 / 后又被弹回登录表单，形成死循环。
-        if (User.Identity?.IsAuthenticated == true)
+        if (authenticated)
         {
-            return LocalRedirect(Url.IsLocalUrl(returnUrl) ? returnUrl! : "/me/");
+            return LocalRedirect(Url.IsLocalUrl(returnUrl) ? returnUrl! : home);
         }
 
         // 自助重置/改密（CredentialController）完成后跳转回来时带一次性提示。
@@ -44,35 +51,49 @@ public sealed class AccountController(
             ViewData["Notice"] = notice;
         }
 
-        return View(new LoginViewModel { ReturnUrl = returnUrl });
+        return View(nameof(Login), new LoginViewModel { ReturnUrl = returnUrl });
     }
 
     [HttpPost("login")]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> Login(LoginViewModel model, CancellationToken cancellationToken)
+    public Task<IActionResult> Login(LoginViewModel model, CancellationToken cancellationToken) =>
+        SignInAccountAsync(model, AccountAudience.Platform, cancellationToken);
+
+    [HttpPost("public/login")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> PublicLogin(LoginViewModel model, CancellationToken cancellationToken) =>
+        SignInAccountAsync(model, AccountAudience.Public, cancellationToken);
+
+    private async Task<IActionResult> SignInAccountAsync(
+        LoginViewModel model, AccountAudience audience, CancellationToken cancellationToken)
     {
         if (!ModelState.IsValid)
         {
-            return View(model);
+            return View(nameof(Login), model);
         }
 
         var ipAddress = HttpContext.Connection.RemoteIpAddress?.ToString();
         var userAgent = Request.Headers.UserAgent.ToString();
         var normalizedUserName = model.UserName.Trim();
 
-        using var ipLease = loginRateLimiter.AttemptByIp(ipAddress);
+        using var ipLease = audience == AccountAudience.Public
+            ? loginRateLimiter.AttemptPublicLoginByIp(ipAddress)
+            : loginRateLimiter.AttemptByIp(ipAddress);
         if (!ipLease.IsAcquired)
         {
             return ViewWithError("尝试过于频繁，请稍后再试。", StatusCodes.Status429TooManyRequests);
         }
 
-        using var accountLease = loginRateLimiter.AttemptByAccount(normalizedUserName);
+        using var accountLease = audience == AccountAudience.Public
+            ? loginRateLimiter.AttemptPublicLoginByAccount(normalizedUserName)
+            : loginRateLimiter.AttemptByAccount(normalizedUserName);
         if (!accountLease.IsAcquired)
         {
             return ViewWithError("尝试过于频繁，请稍后再试。", StatusCodes.Status429TooManyRequests);
         }
 
         var user = await userManager.FindByNameAsync(normalizedUserName);
+        if (user?.Audience != audience) user = null;
         var succeeded = false;
         PandaUser? signedInUser = null;
         string? failureReason = "user_not_found";
@@ -168,13 +189,13 @@ public sealed class AccountController(
         // returnUrl 无效/缺失时，MFA 挑战完成后的落点须与直登成功一致（/me/）：
         // 挑战页与断言端各自兜底，旧值 / 是公网形态下的死胡同（根路径被网关指回登录页）。
         string SafeReturnUrl(string? returnUrl)
-            => Url.IsLocalUrl(returnUrl) ? returnUrl! : "/me/";
+            => Url.IsLocalUrl(returnUrl) ? returnUrl! : audience == AccountAudience.Public ? "/public/me/" : "/me/";
 
         IActionResult ViewWithError(string message, int? statusCode = null)
         {
             ModelState.AddModelError(string.Empty, message);
             if (statusCode == StatusCodes.Status429TooManyRequests) Response.Headers["Retry-After"] = "60";
-            var result = View(model);
+            var result = View(nameof(Login), model);
             result.StatusCode = statusCode;
             return result;
         }

@@ -102,11 +102,14 @@ public sealed class SelfProfilePersistenceTests
             ["email"] = "login@example.invalid",
             ["long"] = new string('界', 81),
         };
-        db.Users.AddRange(legacy.Keys.Select(id => new PandaUser { Id = id }));
-        db.UserProfiles.AddRange(
-            new UserProfile { UserId = "existing", DisplayName = "Administrator", Revision = new string('a', 32) },
-            new UserProfile { UserId = "empty", Biography = "keep", Revision = new string('b', 32) });
-        await db.SaveChangesAsync();
+        await using (var historical = HistoricalAccountSchema.Open(db))
+        {
+            historical.Users.AddRange(legacy.Keys.Select(id => new PandaUser { Id = id }));
+            historical.UserProfiles.AddRange(
+                new UserProfile { UserId = "existing", DisplayName = "Administrator", Revision = new string('a', 32) },
+                new UserProfile { UserId = "empty", Biography = "keep", Revision = new string('b', 32) });
+            await historical.SaveChangesAsync();
+        }
 
         foreach (var (id, nickname) in legacy)
             await db.Database.ExecuteSqlInterpolatedAsync($"""UPDATE panda_users SET "Nickname" = {nickname} WHERE "Id" = {id}""");
@@ -142,8 +145,11 @@ public sealed class SelfProfilePersistenceTests
         var migrator = db.GetService<Microsoft.EntityFrameworkCore.Migrations.IMigrator>();
         await migrator.MigrateAsync("20261031111911_AllowTotpRotation");
         var user = new PandaUser { Email = "old@example.invalid", PasswordHash = "synthetic-credential" };
-        db.Users.Add(user);
-        await db.SaveChangesAsync();
+        await using (var historical = HistoricalAccountSchema.Open(db))
+        {
+            historical.Users.Add(user);
+            await historical.SaveChangesAsync();
+        }
         await migrator.MigrateAsync();
         db.ChangeTracker.Clear();
         var unchanged = await db.Users.SingleAsync();

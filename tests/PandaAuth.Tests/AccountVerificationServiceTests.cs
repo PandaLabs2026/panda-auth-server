@@ -63,7 +63,7 @@ public class AccountVerificationServiceTests
     private static async Task<PandaUser> SeedUserAsync(
         IServiceProvider provider,
         string email = "user@example.com",
-        bool emailConfirmed = true)
+        bool emailConfirmed = true, AccountAudience audience = AccountAudience.Platform)
     {
         using var scope = provider.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserService>();
@@ -72,9 +72,29 @@ public class AccountVerificationServiceTests
             UserName = email,
             Email = email,
             EmailConfirmed = emailConfirmed,
+            Audience = audience,
         };
         Assert.True((await users.CreateAsync(user, "Strong!Pass123")).Succeeded);
         return user;
+    }
+
+    [Theory]
+    [InlineData(AccountAudience.Platform, AccountAudience.Public)]
+    [InlineData(AccountAudience.Public, AccountAudience.Platform)]
+    public async Task PasswordRecoveryProofAndIssuanceStayInTheAccountAudience(
+        AccountAudience audience, AccountAudience otherAudience)
+    {
+        await using var host = CreateHost();
+        var user = await SeedUserAsync(host.Provider, audience: audience);
+        using var scope = host.Provider.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
+        await service.BeginPasswordResetAsync(user.Email!, audience: otherAudience);
+        Assert.Empty(host.Email.Messages);
+        await service.BeginPasswordResetAsync(user.Email!, audience: audience);
+        var proof = host.Email.TakeToken();
+        var wrong = await service.ConsumePasswordResetAsync(user.Email!, proof, "Strong!NewPass123", audience: otherAudience);
+        Assert.Equal(AccountVerificationError.InvalidOrExpiredToken, wrong.Error);
+        Assert.True((await service.ConsumePasswordResetAsync(user.Email!, proof, "Strong!NewPass123", audience: audience)).Succeeded);
     }
 
     [Fact]

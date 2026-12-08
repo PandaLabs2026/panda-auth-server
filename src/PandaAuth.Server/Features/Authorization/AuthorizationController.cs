@@ -1,6 +1,10 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.AspNetCore.DataProtection;
+using PandaAuth.Server.Features.Account;
 using Microsoft.AspNetCore;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
@@ -57,38 +61,73 @@ public sealed class AuthorizationController(
             }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         }
 
-        var authResult = await HttpContext.AuthenticateAsync(LoginSessionService.Scheme);
+        var admission = HttpContext.RequestServices.GetRequiredService<AccountAdmission>();
+        var audience = await admission.ResolveAsync(request.ClientId, HttpContext.RequestAborted);
+        if (audience is null)
+            return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        var isRegistration = Request.Query.TryGetValue(PandaAuthPublicRegistration.IntentParameter, out var registration);
+        if (isRegistration &&
+            (registration.Count != 1 || registration[0] != PandaAuthPublicRegistration.IntentValue ||
+             audience != AccountAudience.Public ||
+             !HttpContext.RequestServices.GetRequiredService<IConfiguration>().GetValue<bool>(PublicRegistrationController.EnabledConfiguration) ||
+             string.IsNullOrWhiteSpace(request.ClientId) ||
+             string.IsNullOrWhiteSpace(request.Nonce) || string.IsNullOrWhiteSpace(request.State) ||
+             request.ResponseType != ResponseTypes.Code || request.CodeChallengeMethod != CodeChallengeMethods.Sha256 ||
+             !await admission.AllowsRegistrationAsync(request.ClientId, HttpContext.RequestAborted)))
+        {
+            return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
+            {
+                [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.InvalidRequest,
+            }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        }
+
+        var loginScheme = LoginSessionService.SchemeFor(audience.Value);
+        var authResult = await HttpContext.AuthenticateAsync(loginScheme);
         if (authResult is not { Succeeded: true })
         {
             // prompt=none：客户端声明不得出现交互界面——未认证时按 OIDC 必须把
             // error=login_required 302 回 redirect_uri，而不是把用户送去登录页。
             if (request.HasPromptValue(PromptValues.None)) return LoginRequired("用户未认证，而请求要求不进行交互（prompt=none）。");
+            if (isRegistration)
+            {
+                var transaction = new PublicRegistrationIntent(Guid.NewGuid(), request.ClientId!, request.Nonce!,
+                    request.State!, BuildAuthenticationRedirectUri(request, removeRegistrationIntent: true),
+                    request.RedirectUri == "https://bamboo.pandacloud.cc/callback/pandaauth");
+                var protector = HttpContext.RequestServices.GetRequiredService<IDataProtectionProvider>()
+                    .CreateProtector(PublicRegistrationController.IntentPurpose).ToTimeLimitedDataProtector();
+                var intent = protector.Protect(JsonSerializer.Serialize(transaction), TimeSpan.FromMinutes(20));
+                return RedirectToAction(nameof(PublicRegistrationController.Index), "PublicRegistration", new { intent });
+            }
+
 
             return Challenge(
                 new AuthenticationProperties { RedirectUri = BuildAuthenticationRedirectUri(request) },
-                LoginSessionService.Scheme);
+                loginScheme);
         }
 
         // Legacy or malformed cookies must establish a new real login, never synthesize "now".
         if (!FleetHumanPrincipalClaims.TryReadAuthenticationTime(authResult.Principal, LoginSessionService.AuthenticatedAtClaim, out var authenticatedAt))
         {
-            await signInManager.SignOutAsync(HttpContext);
+            await signInManager.SignOutAsync(HttpContext, loginScheme);
             if (request.HasPromptValue(PromptValues.None)) return LoginRequired("当前会话不包含有效的认证时间，且请求要求不进行交互（prompt=none）。");
             return Challenge(
                 new AuthenticationProperties { RedirectUri = BuildAuthenticationRedirectUri(request) },
-                LoginSessionService.Scheme);
+                loginScheme);
         }
 
         var user = await userManager.GetUserAsync(authResult.Principal!);
         if (user is null || user.Status != UserStatus.Active)
         {
-            await signInManager.SignOutAsync(HttpContext);
+            await signInManager.SignOutAsync(HttpContext, loginScheme);
             return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
             {
                 [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.InvalidGrant,
                 [OpenIddictServerAspNetCoreConstants.Properties.ErrorDescription] = "账号不存在或已被冻结。",
             }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         }
+
+        if (!AccountAdmission.Allows(user.Audience, audience))
+            return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 
         // 邮箱确认门（与 Admin 面的 RequireConfirmedEmailAttribute 对齐）：未确认邮箱不发授权码，
         // 否则 admin 建号后用户无需验邮箱即可拿到带 email claim 的令牌。刻意保留登录能力——
@@ -109,14 +148,35 @@ public sealed class AuthorizationController(
             ExceedsMaxAge(request.MaxAge, authenticatedAt, clock.GetUtcNow().ToUnixTimeSeconds());
         if (requiresReauthentication)
         {
-            await signInManager.SignOutAsync(HttpContext);
+            await signInManager.SignOutAsync(HttpContext, loginScheme);
             if (request.HasPromptValue(PromptValues.None)) return LoginRequired("当前会话不满足认证新鲜度要求，且请求要求不进行交互（prompt=none）。");
             return Challenge(
                 new AuthenticationProperties { RedirectUri = BuildAuthenticationRedirectUri(request) },
-                LoginSessionService.Scheme);
+                loginScheme);
         }
 
         var principal = await CreatePrincipalAsync(user, request.GetScopes(), authResult.Principal);
+
+        if (user.Audience == AccountAudience.Public &&
+            HttpContext.RequestServices.GetRequiredService<IConfiguration>().GetValue<bool>(PublicRegistrationController.EnabledConfiguration) &&
+            Request.Cookies.TryGetValue(PublicRegistrationController.ResultCookie, out var receipt))
+        {
+            var result = ReadRegistrationResult(receipt);
+            if (result is not null && result.Subject == user.Id && result.ClientId == request.ClientId &&
+                result.Nonce == request.Nonce && result.State == request.State &&
+                await admission.AllowsRegistrationAsync(result.ClientId, HttpContext.RequestAborted) &&
+                await HttpContext.RequestServices.GetRequiredService<PublicRegistrationService>()
+                    .TryIssueResultAsync(result.Challenge, HttpContext.RequestAborted))
+            {
+                ((ClaimsIdentity)principal.Identity!).AddClaim(
+                    new Claim(PandaAuthPublicRegistration.ResultClaim, result.Challenge.ToString("N")));
+                Response.Cookies.Delete(PublicRegistrationController.ResultCookie, new CookieOptions
+                {
+                    Path = Request.PathBase.Add("/connect/authorize").Value,
+                    Secure = Request.IsHttps, HttpOnly = true, SameSite = SameSiteMode.Lax,
+                });
+            }
+        }
 
         // P0：内部生态客户端 ConsentType=Implicit，自动同意；交互式授权确认页属 Phase 1。
         return SignIn(principal, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
@@ -183,6 +243,9 @@ public sealed class AuthorizationController(
             return InvalidGrant("账号不存在或已被冻结。");
         }
 
+        if (!await AllowsAccountAsync(user, request.ClientId))
+            return InvalidGrant("账号不适用于此客户端。");
+
         var passwordPolicy = authResult.Principal!.FindAll(NativeLoginRoute.PasswordOnlyPolicyRevisionClaim).ToArray();
         if (passwordPolicy.Length != 0)
         {
@@ -201,6 +264,11 @@ public sealed class AuthorizationController(
 
         var principal = await CreatePrincipalAsync(user, authResult.Principal!.GetScopes(), authResult.Principal,
             Claims.AuthenticationTime);
+        if (request.IsAuthorizationCodeGrantType() && user.Audience == AccountAudience.Public &&
+            authResult.Principal.GetClaim(PandaAuthPublicRegistration.ResultClaim) is { } registrationResult &&
+            Guid.TryParseExact(registrationResult, "N", out _))
+            HttpContext.Items[typeof(PublicRegistrationIdentityTokenHandler)] = registrationResult;
+
         var resource = ConfiguredNativeResource;
         if (NativeLoginRoute.HasInvalidPandeskResources(principal)
             || (principal.GetScopes().Any(IsNativeOnlyScope) && !request.IsAuthorizationCodeGrantType())
@@ -214,6 +282,24 @@ public sealed class AuthorizationController(
         dedicated?.Mark(principal);
         return SignIn(principal, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
+
+    private PublicRegistrationResult? ReadRegistrationResult(string receipt)
+    {
+        try
+        {
+            var protector = HttpContext.RequestServices.GetRequiredService<IDataProtectionProvider>()
+                .CreateProtector(PublicRegistrationController.ResultPurpose).ToTimeLimitedDataProtector();
+            return JsonSerializer.Deserialize<PublicRegistrationResult>(protector.Unprotect(receipt));
+        }
+        catch (Exception exception) when (exception is CryptographicException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    private Task<bool> AllowsAccountAsync(PandaUser user, string? clientId) =>
+        HttpContext.RequestServices.GetRequiredService<AccountAdmission>()
+            .AllowsAsync(user, clientId, HttpContext.RequestAborted);
 
     private NativeLoginRoute.ApiResource? ConfiguredNativeResource =>
         HttpContext.RequestServices.GetService<NativeLoginRoute.ApiResource>();
@@ -327,22 +413,37 @@ public sealed class AuthorizationController(
     [HttpPost("logout")]
     public async Task<IActionResult> Logout()
     {
-        // A validated id_token_hint identifies the login group even if the IDP Cookie is absent.
-        if (HttpContext.GetOpenIddictServerRequest() is not null &&
-            HttpContext.RequestServices.GetRequiredService<IConfiguration>()
-                .GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled))
+        var scheme = LoginSessionService.Scheme;
+        string? hintedSid = null;
+        if (HttpContext.GetOpenIddictServerRequest() is not null)
         {
             var protocol = await HttpContext.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
-            var hintedSid = protocol.Principal?.FindFirstValue(PandaAuthClaims.SsoSessionId);
-            if (Guid.TryParseExact(hintedSid, "N", out _))
+            if (protocol.Succeeded && protocol.Principal?.GetClaim(Claims.Subject) is { Length: > 0 } subject)
+            {
+                var account = await userManager.FindByIdAsync(subject);
+                if (account is { Audience: AccountAudience.Public })
+                    scheme = LoginSessionService.PublicScheme;
+                hintedSid = protocol.Principal.FindFirstValue(PandaAuthClaims.SsoSessionId);
+            }
+
+            if (Guid.TryParseExact(hintedSid, "N", out _) &&
+                HttpContext.RequestServices.GetRequiredService<IConfiguration>()
+                    .GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled))
+            {
                 await HttpContext.RequestServices.GetRequiredService<PandaAuth.Server.Features.SessionState.SessionRevocationService>()
-                    .RevokeAsync(PandaAuthSessionApi.SsoPartition, hintedSid, HttpContext.RequestAborted);
+                    .RevokeAsync(PandaAuthSessionApi.SsoPartition, hintedSid!, HttpContext.RequestAborted);
+            }
         }
-        // 尽力注销本地登录 Cookie；OpenIddict 负责校验 post_logout_redirect_uri 并完成协议层登出。
-        if (User.Identity?.IsAuthenticated == true)
+
+        var session = await HttpContext.AuthenticateAsync(scheme);
+        if (session.Succeeded && (hintedSid is null ||
+            session.Principal?.FindFirstValue(PandaAuthClaims.SsoSessionId) == hintedSid))
         {
-            await signInManager.SignOutAsync(HttpContext);
+            await signInManager.SignOutAsync(HttpContext, scheme);
         }
+
+        if (scheme == LoginSessionService.PublicScheme)
+            return SignOut(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 
         // 登出兜底清理 MFA 会话残留：pending 挑战 cookie（5 分钟 TTL 内可凭验证码重入完成登录）
         // 与遗留重配置 cookie 若不清除，登出后的共享设备仍能继续第二因子/重配置流程；
@@ -400,6 +501,8 @@ public sealed class AuthorizationController(
         if (scopes.Contains(Scopes.Email) && user.EmailConfirmed && !string.IsNullOrEmpty(user.Email))
         {
             identity.AddClaim(new Claim(Claims.Email, user.Email));
+            if (user.Audience == AccountAudience.Public)
+                identity.AddClaim(new Claim(Claims.EmailVerified, "true", ClaimValueTypes.Boolean));
         }
 
         // 角色写入 Access Token 受 roles scope 约束（最小披露）：AT 只交给自身受众，但无条件携带角色
@@ -409,13 +512,16 @@ public sealed class AuthorizationController(
         //
         // 另注：本服务签发的 AT 是**加密的 JWE**（OpenIddict 注册了加密密钥），载荷不可直接解码；
         // 资源服务器应经 `/connect/introspect` 读取声明（需授予该客户端内省权限），而不是解 JWT。
-        if (scopes.Contains(Scopes.Roles))
+        if (user.Audience == AccountAudience.Platform)
         {
-            var roles = await userManager.GetRolesAsync(user);
-            identity.AddClaims(roles.Select(role => new Claim(Claims.Role, role)));
-        }
+            if (scopes.Contains(Scopes.Roles))
+            {
+                var roles = await userManager.GetRolesAsync(user);
+                identity.AddClaims(roles.Select(role => new Claim(Claims.Role, role)));
+            }
 
-        identity.AddClaims(await claimsPolicy.GetClaimsAsync(user, scopes.ToHashSet(StringComparer.Ordinal)));
+            identity.AddClaims(await claimsPolicy.GetClaimsAsync(user, scopes.ToHashSet(StringComparer.Ordinal)));
+        }
 
         identity.SetScopes(scopes);
         // audience 与机器主体同规:scope 实体的 Resources(fleet.* → fleet-api、mgmt.* → panda-mgmt-api)
@@ -431,6 +537,8 @@ public sealed class AuthorizationController(
             // OIDC clients validate the tenant host from their ID-token identity.
             PandaAuthClaims.TenantId or PandaAuthClaims.TenantHost => [Destinations.AccessToken, Destinations.IdentityToken],
             Claims.Name when principal.HasScope(Scopes.Profile) => [Destinations.AccessToken, Destinations.IdentityToken],
+            Claims.Email when user.Audience == AccountAudience.Public => [Destinations.AccessToken, Destinations.IdentityToken],
+            Claims.EmailVerified when user.Audience == AccountAudience.Public => [Destinations.IdentityToken],
             _ => [Destinations.AccessToken],
         });
         return principal;
@@ -477,12 +585,15 @@ public sealed class AuthorizationController(
     // A real interactive login satisfies prompt=login and max_age=0 for this authorization transaction.
     // Remove only those satisfied requirements from the protected local return URL; preserve the rest
     // of the authorization request (state, nonce, PKCE, scopes, redirect URI, and other prompt values).
-    private string BuildAuthenticationRedirectUri(OpenIddictRequest request)
+    private string BuildAuthenticationRedirectUri(OpenIddictRequest request, bool removeRegistrationIntent = false)
     {
         var query = QueryHelpers.ParseQuery(Request.QueryString.Value ?? string.Empty);
         var builder = new QueryBuilder();
         foreach (var (key, values) in query)
         {
+            if (removeRegistrationIntent && string.Equals(key, PandaAuthPublicRegistration.IntentParameter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
             if (string.Equals(key, "prompt", StringComparison.OrdinalIgnoreCase) && request.HasPromptValue(PromptValues.Login))
             {
                 var prompts = values.SelectMany(value => (value ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries))

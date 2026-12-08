@@ -79,10 +79,11 @@ public sealed class LegacyUserColumnsDropTests
     private static async Task SeedAsync(PandaAuthDbContext db)
     {
         var user = new PandaUser { Email = "login@example.test" };
-        db.Users.Add(user);
-        db.UserProfiles.Add(new UserProfile { UserId = user.Id, DisplayName = "Administrator", Revision = new string('a', 32) });
-        db.ProfileAvatars.Add(new ProfileAvatar { UserId = user.Id, Bytes = [137, 80, 78, 71], Width = 1, Height = 1 });
-        await db.SaveChangesAsync();
+        await using var historical = HistoricalAccountSchema.Open(db);
+        historical.Users.Add(user);
+        historical.UserProfiles.Add(new UserProfile { UserId = user.Id, DisplayName = "Administrator", Revision = new string('a', 32) });
+        historical.ProfileAvatars.Add(new ProfileAvatar { UserId = user.Id, Bytes = [137, 80, 78, 71], Width = 1, Height = 1 });
+        await historical.SaveChangesAsync();
     }
 
     private static Task<int> CountLegacyColumnsAsync(PandaAuthDbContext db)

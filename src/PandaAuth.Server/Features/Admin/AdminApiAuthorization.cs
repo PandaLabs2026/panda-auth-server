@@ -55,7 +55,7 @@ internal sealed class AdminResourceHandler(
         var subject = context.User.GetClaim(OpenIddictConstants.Claims.Subject);
         if (string.IsNullOrEmpty(subject)) return;
         var user = await users.FindByIdAsync(subject);
-        if (user?.Status != UserStatus.Active) return;
+        if (user is not { Status: UserStatus.Active, Audience: AccountAudience.Platform }) return;
         var totpBound = await db.TotpFactors.AnyAsync(factor =>
             factor.UserId == subject && factor.RevokedAt == null && factor.ConfirmedAt != null,
             CancellationToken.None);

@@ -194,6 +194,10 @@ internal static class NativeLoginRoute
 
         if (result is { Status: NativeLoginStatus.Verified, User: { } user })
         {
+            var admission = http.RequestServices.GetRequiredService<AccountAdmission>();
+            if (!await admission.AllowsAsync(user, protocol.ClientId, ct))
+                return Json(http, 400, new { error = Errors.AccessDenied });
+
             var now = clock.GetUtcNow().ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
             var authenticated = new ClaimsPrincipal(new ClaimsIdentity([
                 new Claim(PandaAuthClaims.SecurityVersion, AccountSecurityVersion.From(user)),

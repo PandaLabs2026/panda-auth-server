@@ -35,12 +35,17 @@ public sealed class TotpRotationPostgresTests
         var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
         if (upgrade)
             await db.GetService<IMigrator>().MigrateAsync("20261026120000_DropWebAuthnCredentials");
-        var (user, service) = await CreateUserAsync(db);
+        await using var historical = upgrade ? HistoricalAccountSchema.Open(db) : null;
+        var (user, service) = await CreateUserAsync(historical ?? db);
         var principal = Principal(user.Id);
         var first = await service.BeginEnrollmentAsync(user.Id, principal, default);
         Assert.True(await service.ConfirmEnrollmentAsync(user.Id, principal, first.FactorId, Code(first.Secret), default));
         var codes = await service.GenerateRecoveryCodesAsync(user.Id, principal, default);
-        if (upgrade) await db.Database.MigrateAsync();
+        if (upgrade)
+        {
+            await db.Database.MigrateAsync();
+            service = Service(db);
+        }
 
         var replacement = await service.BeginEnrollmentAsync(user.Id, principal, default);
 
@@ -371,7 +376,8 @@ public sealed class TotpRotationPostgresTests
         await using var scope = fixture.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
         await db.GetService<IMigrator>().MigrateAsync("20261031111911_AllowTotpRotation");
-        var (user, service) = await CreateUserAsync(db);
+        await using var historical = HistoricalAccountSchema.Open(db);
+        var (user, service) = await CreateUserAsync(historical);
         var principal = Principal(user.Id);
         var first = await service.BeginEnrollmentAsync(user.Id, principal, default);
         Assert.True(await service.ConfirmEnrollmentAsync(user.Id, principal, first.FactorId, Code(first.Secret), default));

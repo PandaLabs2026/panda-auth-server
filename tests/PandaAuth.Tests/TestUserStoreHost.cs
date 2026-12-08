@@ -51,6 +51,7 @@ internal static class TestUserStoreHost
         services.AddSingleton<LoginRateLimiter>();
         services.AddScoped<LoginAuditWriter>();
         services.AddScoped<ClaimsPolicyService>();
+        services.AddScoped<AccountAdmission>();
         services.AddScoped<ExternalIdentityService>();
         services.AddScoped<SecurityEventWriter>();
         services.AddScoped<TenantTotpPolicyService>();

@@ -25,7 +25,8 @@ public sealed class TenantTotpActivationTests
         var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
         var otherDb = otherScope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
         await db.GetService<IMigrator>().MigrateAsync("20261122091003_DropLegacyUserColumns");
-        await SeedAsync(db);
+        await using (var historical = HistoricalAccountSchema.Open(db))
+            await SeedAsync(historical);
         await SeedAsync(otherDb);
         await db.Database.MigrateAsync();
         Assert.Equal(TenantTotpMode.Legacy, (await db.TenantTotpPolicies.SingleAsync()).Mode);

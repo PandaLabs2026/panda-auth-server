@@ -675,6 +675,11 @@ namespace PandaAuth.Server.Migrations
                     b.Property<int>("AccessFailedCount")
                         .HasColumnType("integer");
 
+                    b.Property<int>("Audience")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
                     b.Property<string>("ConcurrencyStamp")
                         .IsConcurrencyToken()
                         .HasColumnType("text");
@@ -733,7 +738,10 @@ namespace PandaAuth.Server.Migrations
                     b.HasIndex("NormalizedUserName")
                         .IsUnique();
 
-                    b.ToTable("panda_users", (string)null);
+                    b.ToTable("panda_users", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_panda_users_audience", "\"Audience\" IN (0, 1)");
+                        });
                 });
 
             modelBuilder.Entity("PandaAuth.Server.Domain.PandaUserClaim", b =>
@@ -1000,6 +1008,49 @@ namespace PandaAuth.Server.Migrations
 
                             t.HasCheckConstraint("CK_profile_creation_count", "\"CreationCount\" BETWEEN 0 AND 5");
                         });
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.PublicRegistrationChallenge", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("ConsumedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Email")
+                        .IsRequired()
+                        .HasMaxLength(254)
+                        .HasColumnType("character varying(254)");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("IssuedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("NormalizedEmail")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("ProofHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset?>("ResultIssuedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("TransactionId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("NormalizedEmail", "IssuedAt");
+
+                    b.ToTable("panda_public_registration_challenges", (string)null);
                 });
 
             modelBuilder.Entity("PandaAuth.Server.Domain.SecurityEvent", b =>

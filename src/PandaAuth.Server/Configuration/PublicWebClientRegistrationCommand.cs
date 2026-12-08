@@ -1,0 +1,253 @@
+using System.Data;
+using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using OpenIddict.Abstractions;
+using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Shared;
+using static OpenIddict.Abstractions.OpenIddictConstants;
+
+namespace PandaAuth.Server.Configuration;
+
+internal static class PublicWebClientRegistrationCommand
+{
+    internal const string Argument = "--register-public-web-client-only";
+    private const string Section = "Auth:PublicWebClientRegistration";
+    private const string Issuer = "https://auth.pandacloud.cc/";
+
+    internal const string DriveArgument = "--register-public-drive-client-only";
+    private const string DriveSection = "Auth:PublicDriveClientRegistration";
+    private const string DriveClient = "panda-drive-desktop";
+    private const string DriveScope = "drive.team.sync";
+    private const string DriveResource = "panda-drive";
+    private const string DriveIntrospection = "panda-drive-introspection";
+
+    internal static bool IsRequested(string[] args) =>
+        args.Any(arg => arg.StartsWith("--register-public-web-client", StringComparison.Ordinal) ||
+            arg.StartsWith("--register-public-drive-client", StringComparison.Ordinal));
+
+    internal static async Task<int> RunAsync(string[] args, IConfiguration configuration,
+        IHostEnvironment environment, TextWriter output)
+    {
+        if (args.Any(arg => arg.StartsWith("--register-public-drive-client", StringComparison.Ordinal)))
+            return await RegisterDriveAsync(args, configuration, environment, output);
+
+        var section = configuration.GetSection(Section);
+        if (args is not [Argument] || !section.GetValue<bool>("Enabled") || configuration["Auth:Issuer"] != Issuer)
+            return Reject(output, "public_client_registration_closed");
+
+        var clientId = section["ClientId"];
+        var secret = section["ClientSecret"];
+        var accountCenter = section["Kind"] == "account-center";
+        var sessionSecret = section["SessionStateClientSecret"];
+        if (section["Kind"] is not ("account-center" or "product") ||
+            clientId is null || !Regex.IsMatch(clientId, @"\A[a-z][a-z0-9-]{2,95}\z") || FirstPartyClients.All.Contains(clientId) || clientId == PandaAuthSessionApi.PublicMeClientId ||
+            !ValidSecret(secret) || (accountCenter && (!ValidSecret(sessionSecret) || sessionSecret == secret)) ||
+            !ExactHttps(section["RedirectUri"], out var callback) || !ExactHttps(section["PostLogoutRedirectUri"], out var logout) ||
+            logout.Origin() != callback.Origin() || logout == callback ||
+            (accountCenter && (callback.AbsolutePath != "/public/me/callback/login/pandaauth" ||
+                logout.AbsolutePath != "/public/me/callback/logout/pandaauth" || callback.Origin() != new Uri(Issuer).Origin())))
+            return Reject(output, "public_client_registration_input_invalid");
+
+        var report = StartupConfiguration.Validate(configuration, environment, migrate: true);
+        if (!report.Valid)
+        {
+            OperationalCommand.Write(output, report);
+            return 2;
+        }
+
+        try
+        {
+            var connection = configuration.GetConnectionString("Migration")!;
+            if (string.IsNullOrWhiteSpace(section["Database"]) ||
+                new NpgsqlConnectionStringBuilder(connection).Database != section["Database"])
+                return Reject(output, "public_client_registration_database_mismatch");
+
+            var services = new ServiceCollection();
+            services.AddLogging(logging => logging.ClearProviders());
+            services.AddDbContext<PandaAuthDbContext>(db => db.UseNpgsql(connection).UseOpenIddict());
+            services.AddOpenIddict().AddCore(core =>
+            {
+                core.DisableEntityCaching();
+                core.UseEntityFrameworkCore().UseDbContext<PandaAuthDbContext>();
+            });
+            await using var provider = services.BuildServiceProvider();
+            await using var lease = await DatabaseLease.AcquireAsync(connection);
+            await using var scope = provider.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+            if ((await db.Database.GetPendingMigrationsAsync()).Any())
+                return Reject(output, "public_client_registration_schema_not_ready");
+
+            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+            var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+            var descriptor = new OpenIddictApplicationDescriptor
+            {
+                ClientId = clientId, ClientSecret = secret, ClientType = ClientTypes.Confidential,
+                ConsentType = ConsentTypes.Implicit,
+                RedirectUris = { callback }, PostLogoutRedirectUris = { logout },
+                Permissions = { Permissions.Endpoints.Authorization, Permissions.Endpoints.Token,
+                    Permissions.Endpoints.EndSession, Permissions.GrantTypes.AuthorizationCode, Permissions.ResponseTypes.Code,
+                    Permissions.Scopes.Email },
+                Requirements = { Requirements.Features.ProofKeyForCodeExchange },
+                Properties = { [AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement("public"),
+                    [AccountAdmission.RegistrationProperty] = JsonSerializer.SerializeToElement(!accountCenter) },
+            };
+            if (accountCenter)
+            {
+                var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
+                foreach (var name in new[] { ProfileScopes.Read, ProfileScopes.Write })
+                {
+                    var resource = await scopes.FindByNameAsync(name);
+                    if (resource is null || !(await scopes.GetResourcesAsync(resource)).SequenceEqual([ProfileScopes.Resource]))
+                        return Reject(output, "public_account_center_profile_scope_mismatch");
+                    descriptor.Permissions.Add(Permissions.Prefixes.Scope + name);
+                }
+                descriptor.Permissions.UnionWith([Permissions.Endpoints.Revocation, Permissions.GrantTypes.RefreshToken,
+                    Permissions.Scopes.Profile, Permissions.Scopes.Roles]);
+                var sessionScope = await scopes.FindByNameAsync(PandaAuthSessionApi.Scope);
+                if (sessionScope is null || !(await scopes.GetResourcesAsync(sessionScope)).SequenceEqual([PandaAuthSessionApi.Audience]))
+                    return Reject(output, "public_account_center_session_scope_mismatch");
+
+                var sessionClient = new OpenIddictApplicationDescriptor
+                {
+                    ClientId = PandaAuthSessionApi.PublicMeClientId, ClientSecret = sessionSecret,
+                    ClientType = ClientTypes.Confidential, ConsentType = ConsentTypes.Implicit,
+                    Permissions = { Permissions.Endpoints.Token, Permissions.GrantTypes.ClientCredentials,
+                        Permissions.Prefixes.Scope + PandaAuthSessionApi.Scope },
+                };
+                if (!await CreateOrMatchAsync(applications, sessionClient))
+                    return Reject(output, "public_account_center_session_client_conflict");
+            }
+
+            if (!await CreateOrMatchAsync(applications, descriptor))
+                return Reject(output, "public_client_registration_conflict");
+
+            await transaction.CommitAsync();
+            OperationalCommand.Write(output, new { Schema = 1, Valid = true, Operation = "public-web-client-registration-v1" });
+            return 0;
+        }
+        catch (Exception)
+        {
+            return Reject(output, "public_client_registration_failed");
+        }
+    }
+
+    private static async Task<int> RegisterDriveAsync(string[] args, IConfiguration configuration,
+        IHostEnvironment environment, TextWriter output)
+    {
+        var section = configuration.GetSection(DriveSection);
+        int Fail(string code) => Reject(output, code, DriveSection);
+        if (args is not [DriveArgument] || !section.GetValue<bool>("Enabled") || configuration["Auth:Issuer"] != Issuer)
+            return Fail("public_drive_registration_closed");
+
+        var secret = section["IntrospectionSecret"];
+        if (secret is not { Length: >= 32 and <= 256 } || secret.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)))
+            return Fail("public_drive_registration_secret_invalid");
+        var report = StartupConfiguration.Validate(configuration, environment, migrate: true);
+        if (!report.Valid)
+        {
+            OperationalCommand.Write(output, report);
+            return 2;
+        }
+
+        try
+        {
+            var connection = configuration.GetConnectionString("Migration")!;
+            if (string.IsNullOrWhiteSpace(section["Database"]) ||
+                new NpgsqlConnectionStringBuilder(connection).Database != section["Database"])
+                return Fail("public_drive_registration_database_mismatch");
+
+            var services = new ServiceCollection();
+            services.AddLogging(logging => logging.ClearProviders());
+            services.AddDbContext<PandaAuthDbContext>(db => db.UseNpgsql(connection).UseOpenIddict());
+            services.AddOpenIddict().AddCore(core =>
+            {
+                core.DisableEntityCaching();
+                core.UseEntityFrameworkCore().UseDbContext<PandaAuthDbContext>();
+            });
+            await using var provider = services.BuildServiceProvider();
+            await using var lease = await DatabaseLease.AcquireAsync(connection);
+            await using var scope = provider.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+            if ((await db.Database.GetPendingMigrationsAsync()).Any())
+                return Fail("public_drive_registration_schema_not_ready");
+
+            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+            var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
+            var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+            var permission = new OpenIddictScopeDescriptor { Name = DriveScope, Resources = { DriveResource, DriveIntrospection } };
+            var existingScope = await scopes.FindByNameAsync(DriveScope);
+            if (existingScope is null)
+                await scopes.CreateAsync(permission);
+            else if (!permission.Resources.SetEquals(await scopes.GetResourcesAsync(existingScope)))
+                return Fail("public_drive_registration_scope_conflict");
+
+            var desktop = new OpenIddictApplicationDescriptor
+            {
+                ApplicationType = ApplicationTypes.Native,
+                ClientId = DriveClient, ClientType = ClientTypes.Public, ConsentType = ConsentTypes.Implicit,
+                RedirectUris = { new Uri("http://127.0.0.1/drive/callback") },
+                Permissions = { Permissions.Endpoints.Authorization, Permissions.Endpoints.Token,
+                    Permissions.GrantTypes.AuthorizationCode, Permissions.ResponseTypes.Code, Permissions.Prefixes.Scope + DriveScope },
+                Requirements = { Requirements.Features.ProofKeyForCodeExchange },
+                Properties = { [AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement("public"),
+                    [AccountAdmission.RegistrationProperty] = JsonSerializer.SerializeToElement(false) },
+            };
+            var introspection = new OpenIddictApplicationDescriptor
+            {
+                ClientId = DriveIntrospection, ClientSecret = secret, ClientType = ClientTypes.Confidential,
+                ConsentType = ConsentTypes.Implicit, Permissions = { Permissions.Endpoints.Introspection },
+            };
+            if (!await CreateOrMatchAsync(applications, desktop) || !await CreateOrMatchAsync(applications, introspection))
+                return Fail("public_drive_registration_conflict");
+
+            await transaction.CommitAsync();
+            OperationalCommand.Write(output, new { Schema = 1, Valid = true, Operation = "public-drive-client-registration-v1" });
+            return 0;
+        }
+        catch (Exception)
+        {
+            return Fail("public_drive_registration_failed");
+        }
+    }
+
+    private static async Task<bool> CreateOrMatchAsync(IOpenIddictApplicationManager applications,
+        OpenIddictApplicationDescriptor expected)
+    {
+        var existing = await applications.FindByClientIdAsync(expected.ClientId!);
+        if (existing is null)
+        {
+            await applications.CreateAsync(expected);
+            return true;
+        }
+
+        var current = new OpenIddictApplicationDescriptor();
+        await applications.PopulateAsync(current, existing);
+        return current.ApplicationType == expected.ApplicationType && current.ClientType == expected.ClientType &&
+            current.ConsentType == expected.ConsentType && current.Permissions.SetEquals(expected.Permissions) &&
+            current.Requirements.SetEquals(expected.Requirements) && current.RedirectUris.SetEquals(expected.RedirectUris) &&
+            current.PostLogoutRedirectUris.SetEquals(expected.PostLogoutRedirectUris) && current.Settings.Count == 0 &&
+            current.JsonWebKeySet is null && current.Properties.Count == expected.Properties.Count &&
+            expected.Properties.All(pair => current.Properties.TryGetValue(pair.Key, out var value) && JsonElement.DeepEquals(pair.Value, value)) &&
+            (expected.ClientSecret is null ? string.IsNullOrEmpty(current.ClientSecret) :
+                await applications.ValidateClientSecretAsync(existing, expected.ClientSecret));
+    }
+
+    private static bool ValidSecret(string? secret) => secret is { Length: >= 32 and <= 256 } &&
+        !secret.Any(c => char.IsControl(c) || char.IsWhiteSpace(c));
+
+    private static bool ExactHttps(string? value, [NotNullWhen(true)] out Uri? uri) =>
+        Uri.TryCreate(value, UriKind.Absolute, out uri) && uri.Scheme == Uri.UriSchemeHttps &&
+        uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 && uri.AbsolutePath != "/";
+
+    private static string Origin(this Uri uri) => uri.GetLeftPart(UriPartial.Authority);
+
+    private static int Reject(TextWriter output, string code, string section = Section)
+    {
+        OperationalCommand.Write(output, new ConfigurationReport(1, false, [new(section, code)]));
+        return 2;
+    }
+}

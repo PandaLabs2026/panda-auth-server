@@ -64,12 +64,15 @@ internal static class TenantApplicationAdminMigrationCommand
         await using var lease = await DatabaseLease.AcquireAsync(db.Database.GetConnectionString()!);
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
         var reviewed = db.Database.GetMigrations().ToArray();
-        if (reviewed is not [.., Predecessor, Target])
+        var targetIndex = Array.IndexOf(reviewed, Target);
+        if (targetIndex < 1 || reviewed[targetIndex - 1] != Predecessor)
             throw new InvalidOperationException("unreviewed_migration_model");
+        var targetHistory = reviewed[..(targetIndex + 1)];
 
         var applied = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
-        var replay = applied.SequenceEqual(reviewed, StringComparer.Ordinal);
-        if (!replay && !applied.SequenceEqual(reviewed[..^1], StringComparer.Ordinal))
+        var replay = applied.Length >= targetHistory.Length && applied.Length <= reviewed.Length &&
+            applied.SequenceEqual(reviewed[..applied.Length], StringComparer.Ordinal);
+        if (!replay && !applied.SequenceEqual(targetHistory[..^1], StringComparer.Ordinal))
             throw new InvalidOperationException("unexpected_migration_history");
 
         if (!await db.Database.SqlQueryRaw<bool>("""
@@ -100,7 +103,7 @@ internal static class TenantApplicationAdminMigrationCommand
         await db.Database.ExecuteSqlRawAsync(script);
 #pragma warning restore EF1002
         await VerifyOperationTableAsync(db);
-        if (!(await db.Database.GetAppliedMigrationsAsync()).SequenceEqual(reviewed, StringComparer.Ordinal)
+        if (!(await db.Database.GetAppliedMigrationsAsync()).SequenceEqual(targetHistory, StringComparer.Ordinal)
             || originalRegistrations != await ReadRegistrationFingerprintAsync(db))
             throw new InvalidOperationException("migration_postcheck_failed");
 

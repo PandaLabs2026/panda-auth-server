@@ -42,7 +42,7 @@ public sealed class SessionStateController(SessionRevocationService revocations,
     private bool TryGetClientId(out string clientId)
     {
         clientId = User.FindFirst(OpenIddict.Abstractions.OpenIddictConstants.Claims.ClientId)?.Value ?? string.Empty;
-        return clientId is PandaAuthSessionApi.AdminClientId or PandaAuthSessionApi.MeClientId;
+        return clientId is PandaAuthSessionApi.AdminClientId or PandaAuthSessionApi.MeClientId or PandaAuthSessionApi.PublicMeClientId;
     }
 
     [HttpPost("sso/check")]
@@ -61,7 +61,7 @@ public sealed class SessionStateController(SessionRevocationService revocations,
         [FromBody] SessionStateRevokeRequest? request, CancellationToken cancellationToken)
     {
         Response.Headers.CacheControl = "no-store";
-        if (!TryGetClientId(out _)) return Forbid();
+        if (!TryGetClientId(out var clientId) || clientId == PandaAuthSessionApi.PublicMeClientId) return Forbid();
         if (!TryGetSsoId(request?.SessionId, out var sid)) return BadRequest();
         if (configuration?.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled) != true)
             return StatusCode(StatusCodes.Status503ServiceUnavailable);

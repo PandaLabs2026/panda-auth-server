@@ -88,9 +88,16 @@ public sealed class OasisUserinfoRevocationTests
         {
             ["Profile:AccountPresentationClients"] = FirstPartyClients.OasisWeb,
             ["Profile:LegacyNicknameClients"] = FirstPartyClients.OasisWeb,
-        }, targetMigration: columnsDropped ? "DropLegacyUserColumns" : "RetireLegacyUserColumnMappings");
+        });
         await using (var db = fixture.Context())
         {
+            if (!columnsDropped)
+                await db.Database.ExecuteSqlRawAsync("""
+                    ALTER TABLE public.panda_users
+                        ADD COLUMN "Nickname" text,
+                        ADD COLUMN "AvatarUrl" text,
+                        ADD COLUMN "Region" text;
+                    """);
             var legacyColumns = await db.Database.SqlQueryRaw<int>("""
                 SELECT count(*)::int AS "Value"
                 FROM information_schema.columns

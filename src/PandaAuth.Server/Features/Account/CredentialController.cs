@@ -1,3 +1,4 @@
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -28,15 +29,19 @@ public sealed class CredentialController(
 {
     /// <summary>忘记密码：存在与否都走同一签发路径、回同一句话。</summary>
     [HttpGet("forgot-password")]
+    [HttpGet("public/forgot-password")]
     public IActionResult ForgotPassword(string? returnUrl = null)
     {
+        var prefix = RecoveryPrefix();
         return View(new ForgotPasswordViewModel { ReturnUrl = NormalizeLocalReturnUrl(returnUrl) });
     }
 
     [HttpPost("forgot-password")]
+    [HttpPost("public/forgot-password")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ForgotPassword(ForgotPasswordViewModel model, CancellationToken cancellationToken)
     {
+        var prefix = RecoveryPrefix();
         if (!ModelState.IsValid)
         {
             return View(model);
@@ -44,49 +49,53 @@ public sealed class CredentialController(
 
         var email = model.Email.Trim();
         var returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl);
-        using var ipLease = loginRateLimiter.AttemptByIp(HttpContext.Connection.RemoteIpAddress?.ToString());
+        using var ipLease = AttemptRecoveryByIp(prefix);
         if (!ipLease.IsAcquired)
         {
             // 限流命中与成功发出同形（同一跳转、同一提示），不暴露差异。
-            TempData["ResetEmail"] = email;
-            TempData["ReturnUrl"] = returnUrl;
-            TempData["Info"] = RecoveryMessage;
-            return RedirectToAction(nameof(ResetPassword));
+            TempData[RecoveryKey(prefix, "ResetEmail")] = email;
+            TempData[RecoveryKey(prefix, "ReturnUrl")] = returnUrl;
+            TempData[RecoveryKey(prefix, "Info")] = RecoveryMessage;
+            return LocalRedirect(prefix + "/reset-password");
         }
 
-        await verification.BeginPasswordResetAsync(email, cancellationToken);
+        await verification.BeginPasswordResetAsync(email, cancellationToken, RecoveryAudience(prefix));
 
         // 中性完成后直接带邮箱进重置页（PRG：刷新/回退不重复发信）。
         // ReturnUrl（发起方授权上下文）随 TempData 与表单隐藏字段双层携带，重置完成后回原发起方。
-        TempData["ResetEmail"] = email;
-        TempData["ReturnUrl"] = returnUrl;
-        TempData["Info"] = RecoveryMessage;
-        return RedirectToAction(nameof(ResetPassword));
+        TempData[RecoveryKey(prefix, "ResetEmail")] = email;
+        TempData[RecoveryKey(prefix, "ReturnUrl")] = returnUrl;
+        TempData[RecoveryKey(prefix, "Info")] = RecoveryMessage;
+        return LocalRedirect(prefix + "/reset-password");
     }
 
     [HttpGet("reset-password")]
+    [HttpGet("public/reset-password")]
     public IActionResult ResetPassword()
     {
-        var email = TempData["ResetEmail"] as string ?? string.Empty;
-        if (TempData["Info"] is string info)
+        var prefix = RecoveryPrefix();
+        var email = TempData[RecoveryKey(prefix, "ResetEmail")] as string ?? string.Empty;
+        if (TempData[RecoveryKey(prefix, "Info")] is string info)
         {
             ViewData["Info"] = info;
         }
 
-        return View(new ResetPasswordViewModel { Email = email, ReturnUrl = NormalizeLocalReturnUrl(TempData["ReturnUrl"] as string) });
+        return View(new ResetPasswordViewModel { Email = email, ReturnUrl = NormalizeLocalReturnUrl(TempData[RecoveryKey(prefix, "ReturnUrl")] as string) });
     }
 
     [HttpPost("reset-password")]
+    [HttpPost("public/reset-password")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ResetPassword(ResetPasswordViewModel model, CancellationToken cancellationToken)
     {
+        var prefix = RecoveryPrefix();
         if (!ModelState.IsValid)
         {
             return View(model);
         }
 
         var email = model.Email.Trim();
-        using var ipLease = loginRateLimiter.AttemptByIp(HttpContext.Connection.RemoteIpAddress?.ToString());
+        using var ipLease = AttemptRecoveryByIp(prefix);
         if (!ipLease.IsAcquired)
         {
             return ViewWithError(model, "尝试过于频繁，请稍后再试。");
@@ -109,7 +118,7 @@ public sealed class CredentialController(
                     "user.password_reset", userId, null, "user", userId, "email_token",
                     new { source = "forgot_password" }, HttpContext.Connection.RemoteIpAddress?.ToString(),
                     Request.Headers.UserAgent.ToString(), HttpContext.TraceIdentifier), token);
-            });
+            }, audience: RecoveryAudience(prefix));
         if (!outcome.Succeeded)
         {
             return ViewWithError(model, outcome.Error == AccountVerificationError.PasswordPolicy
@@ -131,7 +140,31 @@ public sealed class CredentialController(
         }
 
         TempData["Notice"] = "密码已重置，请使用新密码登录。";
-        return RedirectToAction("Login", "Account", new { returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl) });
+        return RedirectToAction(RecoveryAudience(prefix) == AccountAudience.Public ? "PublicLogin" : "Login", "Account",
+            new { returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl) });
+    }
+
+    private string RecoveryPrefix()
+    {
+        var prefix = Request.Path.StartsWithSegments("/account/public") ? "/account/public" : "/account";
+        ViewData["RecoveryPrefix"] = prefix;
+        if (RecoveryAudience(prefix) == AccountAudience.Public)
+            ViewData["PublicIdentityName"] = "Panda Labs";
+        return prefix;
+    }
+
+    private static AccountAudience RecoveryAudience(string prefix) =>
+        prefix == "/account/public" ? AccountAudience.Public : AccountAudience.Platform;
+
+    private static string RecoveryKey(string prefix, string key) =>
+        RecoveryAudience(prefix) == AccountAudience.Public ? "Public" + key : key;
+
+    private RateLimitLease AttemptRecoveryByIp(string prefix)
+    {
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString();
+        if (RecoveryAudience(prefix) == AccountAudience.Public)
+            return loginRateLimiter.AttemptPublicLoginByIp(ip);
+        return loginRateLimiter.AttemptByIp(ip);
     }
 
     private const string RecoveryMessage = "如果该邮箱存在可恢复的账号，恢复令牌已发送，请查收（20 分钟内有效）。";
@@ -245,6 +278,17 @@ public sealed class CredentialController(
     private IActionResult CredentialPanelError(object model, string code, string? message = null)
         => CredentialPanelRequest ? BadRequest(new { error = code }) : message is null ? View(model) : ViewWithError(model, message);
 
+    [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
+    [HttpGet("public/change-password")]
+    public IActionResult PublicChangePassword([FromServices] IAntiforgery antiforgery) =>
+        CredentialPanelRequest ? ChangePassword(antiforgery) : NotFound();
+
+    [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
+    [HttpPost("public/change-password")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> PublicChangePassword(ChangePasswordViewModel model, CancellationToken cancellationToken) =>
+        CredentialPanelRequest ? ChangePassword(model, cancellationToken) : Task.FromResult<IActionResult>(NotFound());
+
     /// <summary>自助改密（已登录，IDP Cookie）：旧密码验证 + 新密码；成功后吊销全部令牌并登出。</summary>
     [Authorize]
     [HttpGet("change-password")]
@@ -317,7 +361,7 @@ public sealed class CredentialController(
             null, HttpContext.Connection.RemoteIpAddress?.ToString(), Request.Headers.UserAgent.ToString(),
             HttpContext.TraceIdentifier), cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        await signInManager.SignOutAsync(HttpContext);
+        await signInManager.SignOutAsync(HttpContext, LoginSessionService.SchemeFor(user.Audience));
         logger.LogInformation("用户自助修改密码 userId={UserId}（已吊销全部令牌并登出）", user.Id);
 
         if (CredentialPanelRequest) return NoContent();
