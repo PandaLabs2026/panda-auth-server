@@ -1,3 +1,4 @@
+@inject PandaAuth.Server.Features.Account.PublicRegistrationPolicy RegistrationPolicy
 @model PandaAuth.Server.Features.Account.LoginViewModel
 @{
     ViewData["Title"] = "登录";
@@ -17,3 +18,8 @@
     <button type="submit">登录</button>
     <p class="footnote"><a href="/account/forgot-password@(Model.ReturnUrl is { Length: > 0 } ? $"?returnUrl={Uri.EscapeDataString(Model.ReturnUrl)}" : "")">忘记密码？</a></p>
 </form>
+
+@if (RegistrationPolicy.ShowsRegistrationLink(Model.ReturnUrl))
+{
+    <p class="footnote"><a href="/account/register@(Model.ReturnUrl is { Length: > 0 } ? $"?returnUrl={Uri.EscapeDataString(Model.ReturnUrl)}" : "")">注册 PandaAccount</a></p>
+}

@@ -166,6 +166,9 @@ static async Task RunServerAsync(string[] args)
         return;
     }
     var builder = WebApplication.CreateBuilder(commandMode > 0 ? [] : args);
+    var publicRegistration = PublicRegistrationPolicy.Load(builder.Configuration, builder.Environment);
+    builder.Services.AddSingleton(publicRegistration);
+
     if (commandMode > 0)
     {
         Environment.ExitCode = await PortalClientCommand.RunAsync(commandMode == 2, builder.Configuration, Console.Out, Console.Error, verify: commandMode == 3);
@@ -440,6 +443,7 @@ static async Task RunServerAsync(string[] args)
     // 登录路径 MFA 挑战的 pending cookie（自包含受保护载荷，Auth:LoginMfa 默认关闭）。
     builder.Services.AddScoped<LoginMfaChallengeService>();
     builder.Services.AddSingleton<LoginRateLimiter>();
+    builder.Services.AddSingleton<PublicRegistrationRateLimiter>();
     // Management API 限流与登录限流共用 FixedWindowLimiterCache 机械；桶配置见 Auth:Mgmt:RateLimit。
     builder.Services.AddSingleton<ManagementRateLimiter>();
     // 泄露密码检测（HIBP k-anonymity，Auth:Hibp 默认关闭）：只外呼 SHA1 前缀；超时/故障按失败策略处理。

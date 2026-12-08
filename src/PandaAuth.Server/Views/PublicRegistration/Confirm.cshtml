@@ -1,0 +1,19 @@
+@inject PandaAuth.Server.Features.Account.PublicRegistrationPolicy RegistrationPolicy
+@model PandaAuth.Server.Features.Account.RegistrationConfirmation
+@{
+    ViewData["Title"] = "验证邮箱";
+}
+<h1>验证邮箱并设置密码</h1>
+<form method="post" action="/account/register/confirm">
+    @Html.AntiForgeryToken()
+    <input type="hidden" name="ReturnUrl" value="@Model.ReturnUrl" />
+    @Html.ValidationSummary()
+    <label for="registration-email">@(RegistrationPolicy.IsCanary ? "邮箱" : "测试邮箱")</label>
+    <input id="registration-email" name="Email" value="@Model.Email" type="email" autocomplete="email" required />
+    <label for="registration-token">邮箱验证码</label>
+    <input id="registration-token" name="Token" autocomplete="one-time-code" maxlength="128" required />
+    <label for="registration-password">密码</label>
+    <input id="registration-password" type="password" name="Password" autocomplete="new-password" minlength="10" maxlength="128" required />
+    <p>至少 10 个字符，包含大小写字母、数字和符号。</p>
+    <button type="submit">验证并创建账号</button>
+</form>
