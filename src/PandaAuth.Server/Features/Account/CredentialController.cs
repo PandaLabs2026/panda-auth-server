@@ -245,6 +245,17 @@ public sealed class CredentialController(
     private IActionResult CredentialPanelError(object model, string code, string? message = null)
         => CredentialPanelRequest ? BadRequest(new { error = code }) : message is null ? View(model) : ViewWithError(model, message);
 
+    [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
+    [HttpGet("public/change-password")]
+    public IActionResult PublicChangePassword([FromServices] IAntiforgery antiforgery) =>
+        CredentialPanelRequest ? ChangePassword(antiforgery) : NotFound();
+
+    [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
+    [HttpPost("public/change-password")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> PublicChangePassword(ChangePasswordViewModel model, CancellationToken cancellationToken) =>
+        CredentialPanelRequest ? ChangePassword(model, cancellationToken) : Task.FromResult<IActionResult>(NotFound());
+
     /// <summary>自助改密（已登录，IDP Cookie）：旧密码验证 + 新密码；成功后吊销全部令牌并登出。</summary>
     [Authorize]
     [HttpGet("change-password")]
@@ -317,7 +328,7 @@ public sealed class CredentialController(
             null, HttpContext.Connection.RemoteIpAddress?.ToString(), Request.Headers.UserAgent.ToString(),
             HttpContext.TraceIdentifier), cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        await signInManager.SignOutAsync(HttpContext);
+        await signInManager.SignOutAsync(HttpContext, LoginSessionService.SchemeFor(user.Audience));
         logger.LogInformation("用户自助修改密码 userId={UserId}（已吊销全部令牌并登出）", user.Id);
 
         if (CredentialPanelRequest) return NoContent();

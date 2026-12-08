@@ -500,6 +500,8 @@ public sealed class AuthorizationController(
         if (scopes.Contains(Scopes.Email) && user.EmailConfirmed && !string.IsNullOrEmpty(user.Email))
         {
             identity.AddClaim(new Claim(Claims.Email, user.Email));
+            if (user.Audience == AccountAudience.Public)
+                identity.AddClaim(new Claim(Claims.EmailVerified, "true", ClaimValueTypes.Boolean));
         }
 
         // 角色写入 Access Token 受 roles scope 约束（最小披露）：AT 只交给自身受众，但无条件携带角色
@@ -534,6 +536,8 @@ public sealed class AuthorizationController(
             // OIDC clients validate the tenant host from their ID-token identity.
             PandaAuthClaims.TenantId or PandaAuthClaims.TenantHost => [Destinations.AccessToken, Destinations.IdentityToken],
             Claims.Name when principal.HasScope(Scopes.Profile) => [Destinations.AccessToken, Destinations.IdentityToken],
+            Claims.Email when user.Audience == AccountAudience.Public => [Destinations.AccessToken, Destinations.IdentityToken],
+            Claims.EmailVerified when user.Audience == AccountAudience.Public => [Destinations.IdentityToken],
             _ => [Destinations.AccessToken],
         });
         return principal;

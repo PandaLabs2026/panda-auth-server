@@ -50,7 +50,7 @@ public sealed class PublicRegistrationProtocolTests
         var authorizeUrl = QueryHelpers.AddQueryString("/connect/authorize", new Dictionary<string, string?>
         {
             ["client_id"] = clientId, ["redirect_uri"] = redirectUri, ["response_type"] = "code",
-            ["scope"] = "openid offline_access", ["state"] = "signup-state", ["nonce"] = "signup-nonce",
+            ["scope"] = "openid email offline_access", ["state"] = "signup-state", ["nonce"] = "signup-nonce",
             ["code_challenge_method"] = "S256",
             ["code_challenge"] = WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))),
             [PandaAuthPublicRegistration.IntentParameter] = PandaAuthPublicRegistration.IntentValue,
@@ -84,6 +84,8 @@ public sealed class PublicRegistrationProtocolTests
         tokens.EnsureSuccessStatusCode();
         var payload = await tokens.Content.ReadFromJsonAsync<JsonElement>();
         var identity = ReadIdentity(payload);
+        Assert.Equal(address, identity.GetProperty("email").GetString());
+        Assert.True(identity.GetProperty("email_verified").GetBoolean());
         Assert.True(Guid.TryParseExact(identity.GetProperty(PandaAuthPublicRegistration.ResultClaim).GetString(), "N", out _));
 
         using var refresh = await browser.PostAsync("/connect/token", Form(
