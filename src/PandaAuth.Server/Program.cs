@@ -98,6 +98,14 @@ static async Task RunServerAsync(string[] args)
         return;
     }
 
+    if (PublicWebClientRegistrationCommand.IsRequested(args))
+    {
+        var commandBuilder = WebApplication.CreateBuilder([]);
+        Environment.ExitCode = await PublicWebClientRegistrationCommand.RunAsync(
+            args, commandBuilder.Configuration, commandBuilder.Environment, Console.Out);
+        return;
+    }
+
     if (ProfileMeRegistrationCommand.IsRequested(args))
     {
         var commandBuilder = WebApplication.CreateBuilder([]);
