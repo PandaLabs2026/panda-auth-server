@@ -5,9 +5,13 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Npgsql;
 using OpenIddict.Abstractions;
+using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Infrastructure.Messaging;
 using PandaAuth.Server.Infrastructure.Security;
@@ -94,22 +98,67 @@ public sealed class PublicRegistrationProtocolTests
         refresh.EnsureSuccessStatusCode();
         var refreshedIdentity = ReadIdentity(await refresh.Content.ReadFromJsonAsync<JsonElement>());
         Assert.False(refreshedIdentity.TryGetProperty(PandaAuthPublicRegistration.ResultClaim, out _));
+
+        // A native Drive authorization reuses the public browser session established by registration.
+        const string driveSecret = "synthetic-drive-introspection-protocol-secret";
+        const string driveReturn = "http://127.0.0.1:47652/drive/callback";
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
+            ["ConnectionStrings:Migration"] = fixture.ConnectionString,
+            ["Auth:PublicDriveClientRegistration:Enabled"] = "true",
+            ["Auth:PublicDriveClientRegistration:Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
+            ["Auth:PublicDriveClientRegistration:IntrospectionSecret"] = driveSecret,
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Development, DisableDefaults = true,
+        }).Environment;
+        Assert.Equal(0, await PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.DriveArgument], config, environment, TextWriter.Null));
+        var driveUrl = QueryHelpers.AddQueryString("/connect/authorize", new Dictionary<string, string?>
+        {
+            ["client_id"] = "panda-drive-desktop", ["redirect_uri"] = driveReturn, ["response_type"] = "code",
+            ["scope"] = "openid drive.team.sync", ["state"] = "drive-state", ["prompt"] = "none",
+            ["code_challenge_method"] = "S256",
+            ["code_challenge"] = WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))),
+        });
+        using var driveAuthorization = await browser.GetAsync(driveUrl);
+        Assert.True(driveAuthorization.StatusCode == HttpStatusCode.Redirect, await driveAuthorization.Content.ReadAsStringAsync());
+        var driveCallback = QueryHelpers.ParseQuery(driveAuthorization.Headers.Location!.Query);
+        Assert.True(driveCallback.TryGetValue("code", out var driveCode), driveAuthorization.Headers.Location.ToString());
+        using var driveTokens = await browser.PostAsync("/connect/token", Form(
+            ("client_id", "panda-drive-desktop"), ("grant_type", "authorization_code"), ("code", driveCode.ToString()),
+            ("redirect_uri", driveReturn), ("code_verifier", verifier)));
+        driveTokens.EnsureSuccessStatusCode();
+        var driveTokensPayload = await driveTokens.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(identity.GetProperty("sub").GetString(), ReadIdentity(driveTokensPayload).GetProperty("sub").GetString());
+        using var introspection = await browser.PostAsync("/connect/introspect", Form(
+            ("client_id", "panda-drive-introspection"), ("client_secret", driveSecret),
+            ("token", driveTokensPayload.GetProperty("access_token").GetString()!)));
+        introspection.EnsureSuccessStatusCode();
+        var active = await introspection.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(active.GetProperty("active").GetBoolean());
+        Assert.Equal("human", active.GetProperty("subject_type").GetString());
+        Assert.Equal(identity.GetProperty("sub").GetString(), active.GetProperty("sub").GetString());
+        Assert.Equal(new[] { "panda-drive", "panda-drive-introspection" },
+            active.GetProperty("aud").EnumerateArray().Select(audience => audience.GetString()).Order(StringComparer.Ordinal));
     }
 
     private static JsonElement ReadIdentity(JsonElement response) => JsonSerializer.Deserialize<JsonElement>(
         WebEncoders.Base64UrlDecode(response.GetProperty("id_token").GetString()!.Split('.')[1]));
 
-    private static string Field(string html, string name)
+    internal static string Field(string html, string name)
     {
         var match = Regex.Match(html, "name=\"" + Regex.Escape(name) + "\"[^>]*value=\"([^\"]+)\"");
         Assert.True(match.Success, $"Missing field {name}.");
         return WebUtility.HtmlDecode(match.Groups[1].Value);
     }
 
-    private static FormUrlEncodedContent Form(params (string Name, string Value)[] fields) =>
+    internal static FormUrlEncodedContent Form(params (string Name, string Value)[] fields) =>
         new(fields.Select(field => new KeyValuePair<string, string>(field.Name, field.Value)));
 
-    private sealed class RegistrationMail : IEmailSender
+    internal sealed class RegistrationMail : IEmailSender
     {
         internal string? Address { get; private set; }
         internal string? Proof { get; private set; }
