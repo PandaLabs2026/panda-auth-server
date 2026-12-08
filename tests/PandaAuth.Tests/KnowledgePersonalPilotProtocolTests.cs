@@ -9,6 +9,10 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Tokens;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Infrastructure.Security;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.AspNetCore.WebUtilities;
@@ -43,6 +47,12 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
             factory => factory.UseKestrel(server => server.Listen(IPAddress.Loopback, authPort)));
         await fixture.RegisterClientAsync("knowledge-personal-pilot", callbackUri: new Uri(knowledge, "callback/pandaauth"));
         var platformPilot = Environment.GetEnvironmentVariable("PANDA_PILOT_PLATFORM_ADMISSION") == "1";
+        const string historicalEmail = "historical@example.test";
+        var historicalPassword = "Aa9!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(20));
+        var historicalUser = new PandaUser
+        {
+            UserName = historicalEmail, Email = historicalEmail, EmailConfirmed = true, RegisterChannel = RegisterChannel.Email,
+        };
         if (platformPilot)
         {
             using var scope = fixture.Host.Services.CreateScope();
@@ -51,7 +61,16 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
                 Issuer = PandaMadeScopes.CloudIssuer, CloudControl = new() { Enabled = true },
             });
             await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience);
+            // Keep the fixture administrator's existing subject, roles and credentials.
+            // Historical accounts using Email must still be admitted to their existing clients.
+            await using (var db = fixture.Context())
+            {
+                db.Users.Single(user => user.Id == fixture.UserId).RegisterChannel = RegisterChannel.Email;
+                await db.SaveChangesAsync();
+            }
             await fixture.EnableTotpAsync();
+            var users = scope.ServiceProvider.GetRequiredService<UserService>();
+            Assert.True((await users.CreateAsync(historicalUser, historicalPassword)).Succeeded);
         }
 
         var root = Directory.CreateTempSubdirectory("knowledge-personal-");
@@ -124,12 +143,18 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
                 }
                 finally { if (!browserProcess.HasExited) browserProcess.Kill(entireProcessTree: true); }
                 Assert.Equal(2, await SpaceCount());
-                if (platformPilot) await VerifyPlatformAdministrator();
+                await VerifyRegistrationSources();
+                if (platformPilot)
+                {
+                    await VerifyHistoricalEmailLogin();
+                    await VerifyPlatformAdministrator();
+                }
                 return;
             }
             var a = await RegisterAndSave(alice, "alice@example.test", "Alice isolated draft");
             var b = await RegisterAndSave(bob, "bob@example.test", "Bob isolated draft");
             Assert.NotEqual(a.Id, b.Id);
+            await VerifyRegistrationSources();
             Assert.Equal(2, await SpaceCount());
             await VerifyForeignDenied(alice, b.Id);
             await VerifyForeignDenied(bob, a.Id);
@@ -160,6 +185,66 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
             return Convert.ToInt32(await command.ExecuteScalarAsync());
         }
 
+        async Task VerifyRegistrationSources()
+        {
+            await using var db = fixture.Context();
+            var registered = db.Users.Where(user => user.Email == "alice@example.test" || user.Email == "bob@example.test").ToArray();
+            Assert.Equal(2, registered.Length);
+            Assert.All(registered, user =>
+            {
+                Assert.True(user.IsPublicSelfRegistered);
+                Assert.Equal(RegisterChannel.Email, user.RegisterChannel);
+                Assert.True(user.EmailConfirmed);
+            });
+            if (platformPilot)
+            {
+                foreach (var id in new[] { historicalUser.Id, fixture.UserId })
+                {
+                    var historical = db.Users.Single(user => user.Id == id);
+                    Assert.Equal(RegisterChannel.Email, historical.RegisterChannel);
+                    Assert.False(historical.IsPublicSelfRegistered);
+                }
+            }
+            receipt.WriteLine("PASS: persisted source distinguishes the two public registrations from historical Email accounts");
+        }
+
+        async Task VerifyHistoricalEmailLogin()
+        {
+            using var browser = Browser();
+            var callback = new Uri("https://fixture.invalid/" + FirstPartyClients.MeWeb + "/callback");
+            const string verifier = "historical-email-oidc-code-verifier-fixture-0123456789";
+            var challenge = Base64UrlEncoder.Encode(SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(verifier)));
+            var authorize = new Uri(auth, QueryHelpers.AddQueryString("/connect/authorize", new Dictionary<string, string?>
+            {
+                ["client_id"] = FirstPartyClients.MeWeb, ["redirect_uri"] = callback.AbsoluteUri,
+                ["response_type"] = "code", ["scope"] = "openid profile",
+                ["code_challenge_method"] = "S256", ["code_challenge"] = challenge,
+            }));
+            using var initial = await browser.GetAsync(authorize);
+            var login = Redirect(authorize, initial);
+            Assert.Equal("/account/login", login.AbsolutePath);
+            using var posted = await Form(browser, login, ("UserName", historicalEmail), ("Password", historicalPassword),
+                ("ReturnUrl", Query(login, "returnUrl")));
+            using var authorized = await browser.GetAsync(Redirect(login, posted));
+            var returned = Redirect(authorize, authorized);
+            Assert.Equal(callback.GetLeftPart(UriPartial.Path), returned.GetLeftPart(UriPartial.Path));
+            var code = Query(returned, "code");
+            Assert.False(string.IsNullOrEmpty(code), "Historical Email user must retain existing client authorization.");
+            using var form = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["client_id"] = FirstPartyClients.MeWeb, ["client_secret"] = "existing-fixture-secret",
+                ["grant_type"] = "authorization_code", ["code"] = code,
+                ["redirect_uri"] = callback.AbsoluteUri, ["code_verifier"] = verifier,
+            });
+            using var exchanged = await browser.PostAsync(new Uri(auth, "connect/token"), form);
+            Assert.Equal(HttpStatusCode.OK, exchanged.StatusCode);
+            using var tokens = JsonDocument.Parse(await exchanged.Content.ReadAsStringAsync());
+            var idToken = new JsonWebToken(tokens.RootElement.GetProperty("id_token").GetString()!);
+            Assert.Equal(auth.AbsoluteUri, idToken.Issuer);
+            Assert.Equal(historicalUser.Id, idToken.Subject);
+            receipt.WriteLine("PASS: historical Email account retained authorization and token exchange for the existing Me Web client");
+        }
+
         async Task VerifyPlatformAdministrator()
         {
             using var admin = new HttpClient(new HttpClientHandler {
@@ -180,7 +265,7 @@ public sealed class KnowledgePersonalPilotProtocolTests(ITestOutputHelper receip
             }
             await using (var context = fixture.Context())
                 Assert.True(context.Users.Any(user => user.Email == "platform-receipt@example.test"));
-            receipt.WriteLine("PASS: existing Auth administrator signed in with TOTP and read and created a synthetic user");
+            receipt.WriteLine("PASS: historical Email administrator signed in with TOTP and read and created a synthetic user");
 
             const string verifier = "cloud-control-pkce-verifier-012345678901234567890123456789";
             foreach (var (client, scope) in new[] {

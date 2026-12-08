@@ -4,7 +4,10 @@ using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Messaging;
+using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Shared;
 using Xunit;
 
 namespace PandaAuth.Tests;
@@ -54,6 +57,39 @@ public sealed class PublicRegistrationProtocolTests
         Assert.Equal(2, accounts.Length);
         Assert.All(accounts, u => Assert.True(u.EmailConfirmed));
         Assert.NotEqual(accounts[0].Id, accounts[1].Id);
+    }
+
+    [PostgresFact]
+    public async Task Public_registration_cannot_attach_a_password_to_a_historical_email_account()
+    {
+        var mailbox = new Mailbox();
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(
+            services => services.RemoveAll<IEmailSender>().AddSingleton<IEmailSender>(mailbox),
+            new Dictionary<string, string> { ["Auth:PublicRegistrationPilot"] = "true",
+                ["Auth:PublicRegistrationPilotClientId"] = "knowledge-personal-pilot" });
+        using var scope = fixture.Host.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserService>();
+        var verification = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
+        const string email = "unconfirmed-historical@example.test";
+        var historical = new PandaUser { UserName = email, Email = email, RegisterChannel = RegisterChannel.Email };
+        Assert.True((await users.CreateAsync(historical)).Succeeded);
+        using var browser = fixture.Browser();
+        using var started = await Form(browser, "/account/register", ("Email", email));
+        Assert.Equal(HttpStatusCode.OK, started.StatusCode);
+        Assert.False(mailbox.Tokens.ContainsKey(email));
+
+        Assert.True((await verification.BeginEmailConfirmationAsync(historical.Id)).Succeeded);
+        var token = mailbox.Tokens[email];
+        var password = "Aa9!" + Convert.ToHexString(RandomNumberGenerator.GetBytes(20));
+        using var confirmation = await Form(browser, "/account/register/confirm",
+            ("Email", email), ("Token", token), ("Password", password));
+        Assert.Equal(HttpStatusCode.BadRequest, confirmation.StatusCode);
+        Assert.True((await verification.ConsumeEmailConfirmationAsync(historical.Id, token)).Succeeded);
+        await using var db = fixture.Context();
+        var persisted = db.Users.Single(user => user.Id == historical.Id);
+        Assert.True(persisted.EmailConfirmed);
+        Assert.False(persisted.IsPublicSelfRegistered);
+        Assert.Null(persisted.PasswordHash);
     }
 
     private static async Task<HttpResponseMessage> Form(HttpClient browser, string path, params (string Key, string Value)[] fields)

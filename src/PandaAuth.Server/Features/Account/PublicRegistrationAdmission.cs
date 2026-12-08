@@ -1,5 +1,4 @@
 using PandaAuth.Server.Domain;
-using PandaAuth.Shared;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 
 namespace PandaAuth.Server.Features.Account;
@@ -19,13 +18,12 @@ internal static class PublicRegistrationAdmission
     }
 
     internal static bool Allows(PandaUser user, string? requestedClient, IEnumerable<string> scopes,
-        IConfiguration configuration)
+        IConfiguration? configuration)
     {
-        var designatedClient = configuration[ClientIdKey];
-        // This classification is for the isolated fixture only. Historical Email registrations
-        // must be distinguished before this policy is considered for an established issuer.
-        if (designatedClient is null || user.RegisterChannel != RegisterChannel.Email)
+        if (!user.IsPublicSelfRegistered)
             return true;
-        return requestedClient == designatedClient && scopes.SequenceEqual([Scopes.OpenId]);
+        var designatedClient = configuration?[ClientIdKey];
+        return !string.IsNullOrWhiteSpace(designatedClient) && requestedClient == designatedClient &&
+            scopes.SequenceEqual([Scopes.OpenId]);
     }
 }

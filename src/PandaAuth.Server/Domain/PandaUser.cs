@@ -24,6 +24,10 @@ public sealed class PandaUser
     public int AccessFailedCount { get; set; }
     public UserStatus Status { get; set; } = UserStatus.Active;
     public RegisterChannel RegisterChannel { get; set; } = RegisterChannel.Password;
+    // Set only when the public registration flow creates the account.
+    public bool IsPublicSelfRegistered { get; internal init; }
+
+    internal bool CanCompletePublicRegistration => IsPublicSelfRegistered && !EmailConfirmed && PasswordHash is null;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 }

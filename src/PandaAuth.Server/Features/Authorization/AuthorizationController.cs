@@ -192,7 +192,7 @@ public sealed class AuthorizationController(
             return InvalidGrant("账号不存在或已被冻结。");
         }
 
-        if (configuration is not null && !PublicRegistrationAdmission.Allows(user, request.ClientId,
+        if (!PublicRegistrationAdmission.Allows(user, request.ClientId,
                 authResult.Principal!.GetScopes(), configuration))
             return InvalidGrant("此账号无权访问该应用。");
 

@@ -94,7 +94,7 @@ public sealed class AccountVerificationService(
         string userId, string token, string? registrationPassword, CancellationToken cancellationToken)
     {
         bool CanConfirm(PandaUser user) => registrationPassword is null ||
-            (user.RegisterChannel == RegisterChannel.Email && !user.EmailConfirmed && user.PasswordHash is null);
+            user.CanCompletePublicRegistration;
         Task<AccountResult> UpdateConfirmedAsync(PandaUser user) => registrationPassword is null
             ? users.UpdateAsync(user)
             : users.ReplacePasswordAsync(user, registrationPassword);

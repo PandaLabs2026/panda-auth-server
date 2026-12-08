@@ -38,11 +38,14 @@ public sealed class PublicRegistrationController(
             var user = await users.FindByEmailAsync(email);
             if (user is null)
             {
-                var candidate = new PandaUser { Email = email, UserName = email, RegisterChannel = RegisterChannel.Email };
+                var candidate = new PandaUser
+                {
+                    Email = email, UserName = email, RegisterChannel = RegisterChannel.Email, IsPublicSelfRegistered = true,
+                };
                 if ((await users.CreateAsync(candidate)).Succeeded) user = candidate;
             }
 
-            if (user is { EmailConfirmed: false, PasswordHash: null, RegisterChannel: RegisterChannel.Email })
+            if (user?.CanCompletePublicRegistration == true)
                 await verification.BeginEmailConfirmationAsync(user.Id, cancellationToken);
         }
 
