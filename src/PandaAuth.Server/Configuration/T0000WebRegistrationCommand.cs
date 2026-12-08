@@ -21,6 +21,7 @@ internal static class T0000WebRegistrationCommand
     private const string HostedArgument = HostedPrefix + "-only";
     internal const string RegistrationProperty = "panda.loopback-web-registration";
     internal const string HostedRegistrationProperty = "panda.tenant-web-registration";
+    internal const string HostedCallbackTransitionProperty = "panda.tenant-web-callback-transition";
     private static readonly Regex HostedCallbackPattern = new(
         @"\Ahttps://t0000-[a-z](?:[a-z0-9-]{0,55}[a-z0-9])?\.pandacloud\.cc/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*\z",
         RegexOptions.NonBacktracking);
@@ -39,6 +40,11 @@ internal static class T0000WebRegistrationCommand
 
     internal static bool IsRequested(string[] args) =>
         args.Any(value => value.StartsWith(Prefix, StringComparison.Ordinal) || value.StartsWith(HostedPrefix, StringComparison.Ordinal));
+
+    internal static bool IsHostedCallbackPair(Uri first, Uri second) =>
+        CallbackRegistrationProperty(first) == HostedRegistrationProperty &&
+        CallbackRegistrationProperty(second) == HostedRegistrationProperty &&
+        first.Host != second.Host && first.AbsolutePath == second.AbsolutePath;
 
     internal static async Task<int> RunAsync(string[] args, IConfiguration configuration,
         IHostEnvironment environment, TextWriter output)
@@ -65,6 +71,16 @@ internal static class T0000WebRegistrationCommand
             || displayName.Any(char.IsControl)
             || !Uri.TryCreate(callback, UriKind.Absolute, out var redirectUri) || CallbackRegistrationProperty(redirectUri) != marker)
             return Refuse(output, section, "profile_invalid");
+
+        var transition = configuration[section + ":CallbackTransition"];
+        var alternate = configuration[section + ":AlternateRedirectUri"];
+        Uri? alternateUri = null;
+        if (transition is not null || alternate is not null)
+        {
+            if (!hosted || transition is not ("overlap" or "finalize") ||
+                !Uri.TryCreate(alternate, UriKind.Absolute, out alternateUri) || !IsHostedCallbackPair(redirectUri, alternateUri))
+                return Refuse(output, section, "profile_invalid");
+        }
 
         try
         {
@@ -97,7 +113,44 @@ internal static class T0000WebRegistrationCommand
             };
 
             var existing = await applications.FindByClientIdAsync(clientId);
-            if (existing is null)
+            var outcome = "matched";
+            if (transition is not null)
+            {
+                if (existing is null)
+                    return Refuse(output, section, "registration_conflict");
+                var pair = new[] { redirectUri, alternateUri! };
+                var overlap = transition == "overlap";
+                if (!await MatchesAsync(applications, existing, expected, secret, overlap ? pair : [redirectUri], overlap))
+                {
+                    if (!await MatchesAsync(applications, existing, expected, secret, overlap ? [redirectUri] : pair, !overlap))
+                        return Refuse(output, section, "registration_conflict");
+
+                    var updated = new OpenIddictApplicationDescriptor();
+                    await applications.PopulateAsync(updated, existing);
+                    updated.RedirectUris.Clear();
+                    updated.RedirectUris.Add(redirectUri);
+                    if (overlap)
+                    {
+                        updated.RedirectUris.Add(alternateUri!);
+                        updated.Properties.Add(HostedCallbackTransitionProperty, JsonSerializer.SerializeToElement(true));
+                    }
+                    else
+                        updated.Properties.Remove(HostedCallbackTransitionProperty);
+                    await applications.PopulateAsync(existing, updated);
+                    await applications.UpdateAsync(existing);
+                    if (!await MatchesAsync(applications, existing, expected, secret, overlap ? pair : [redirectUri], overlap))
+                        return Refuse(output, section, "registration_conflict");
+                    await scope.ServiceProvider.GetRequiredService<AdminAuditWriter>().RecordAsync(new AdminAuditLog
+                    {
+                        ActorUserId = "t0000-tenant-web-registration",
+                        Action = "client.callbacks.update",
+                        TargetType = "client",
+                        TargetId = clientId,
+                    });
+                    outcome = "updated";
+                }
+            }
+            else if (existing is null)
             {
                 await applications.CreateAsync(expected);
                 await scope.ServiceProvider.GetRequiredService<AdminAuditWriter>().RecordAsync(new AdminAuditLog
@@ -107,13 +160,13 @@ internal static class T0000WebRegistrationCommand
                     TargetType = "client",
                     TargetId = clientId,
                 });
+                outcome = "created";
             }
             else if (!await MatchesAsync(applications, existing, expected, secret))
                 return Refuse(output, section, "registration_conflict");
 
             await transaction.CommitAsync();
-            OperationalCommand.Write(output, new { Schema = 1, Valid = true,
-                Outcome = existing is null ? "created" : "matched" });
+            OperationalCommand.Write(output, new { Schema = 1, Valid = true, Outcome = outcome });
             return 0;
         }
         catch (Exception)
@@ -138,17 +191,23 @@ internal static class T0000WebRegistrationCommand
     }
 
     private static async Task<bool> MatchesAsync(IOpenIddictApplicationManager applications, object existing,
-        OpenIddictApplicationDescriptor expected, string secret)
+        OpenIddictApplicationDescriptor expected, string secret, IReadOnlyCollection<Uri>? redirects = null,
+        bool overlap = false)
     {
         var actual = new OpenIddictApplicationDescriptor();
         await applications.PopulateAsync(actual, existing);
+        var registered = await applications.GetRedirectUrisAsync(existing);
+        var expectedRedirects = redirects ?? expected.RedirectUris;
         return actual.ClientId == expected.ClientId && actual.ApplicationType == expected.ApplicationType
             && actual.ClientType == expected.ClientType && actual.ConsentType == expected.ConsentType
             && actual.DisplayName == expected.DisplayName && actual.DisplayNames.Count == 0
-            && actual.JsonWebKeySet is null && actual.Properties.Count == 1 && actual.Settings.Count == 0
+            && actual.JsonWebKeySet is null && actual.Properties.Count == (overlap ? 2 : 1) && actual.Settings.Count == 0
             && actual.Properties.TryGetValue(expected.Properties.Keys.Single(), out var marker) && marker.ValueKind == JsonValueKind.True
+            && (!overlap || actual.Properties.TryGetValue(HostedCallbackTransitionProperty, out var transition)
+                && transition.ValueKind == JsonValueKind.True)
             && actual.Permissions.SetEquals(expected.Permissions) && actual.Requirements.SetEquals(expected.Requirements)
-            && (await applications.GetRedirectUrisAsync(existing)).SequenceEqual(expected.RedirectUris.Select(uri => uri.AbsoluteUri), StringComparer.Ordinal)
+            && registered.Length == expectedRedirects.Count
+            && registered.ToHashSet(StringComparer.Ordinal).SetEquals(expectedRedirects.Select(uri => uri.AbsoluteUri))
             && (await applications.GetPostLogoutRedirectUrisAsync(existing)).IsEmpty
             && await applications.ValidateClientSecretAsync(existing, secret);
     }

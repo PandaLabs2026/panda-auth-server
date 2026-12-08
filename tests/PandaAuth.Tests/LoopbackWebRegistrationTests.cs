@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Configuration;
+using PandaAuth.Server.Features.PortalClients;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
@@ -122,6 +123,55 @@ public sealed class LoopbackWebRegistrationTests
         Assert.True(await policy.AllowsRegisteredWebCallbackAsync(own, "fixture-hosted-web", new Uri(HostedCallback), apps));
         Assert.False(await policy.AllowsRegisteredWebCallbackAsync(own, "fixture-hosted-web", new Uri(HostedCallback + "/bad"), apps));
         Assert.False(await policy.AllowsRegisteredWebCallbackAsync(other, "fixture-hosted-web", new Uri(HostedCallback), apps));
+    }
+
+    [PostgresFact]
+    public async Task Hosted_callback_transition_is_exact_idempotent_and_reversible()
+    {
+        const string next = "https://t0000-next.pandacloud.cc/oidc/callback";
+        const string section = "Auth:TenantWebRegistration:";
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var config = HostedSettings(db.Database.GetConnectionString()!, HostedCallback);
+        config[section + "CallbackTransition"] = "overlap";
+        config[section + "AlternateRedirectUri"] = next;
+        Assert.Contains("registration_conflict", (await Run(config, Environments.Development, HostedCommand)).Result);
+        var created = await Run(HostedSettings(db.Database.GetConnectionString()!, HostedCallback), Environments.Development, HostedCommand);
+        Assert.Contains("\"created\"", created.Result);
+        Assert.Contains("\"updated\"", (await Run(config, Environments.Development, HostedCommand)).Result);
+        Assert.Contains("\"matched\"", (await Run(config, Environments.Development, HostedCommand)).Result);
+        var policy = new TenantRedirectPolicy();
+        var own = new TenantContext(TenantId.Parse("t0000"), TenantProduct.PandaAuth, null,
+            "t0000-auth.pandacloud.cc", 1, TenantRouteState.Ready);
+        Assert.True(await Allows(HostedCallback));
+        Assert.True(await Allows(next));
+        Assert.False(await Allows(next + "/extra"));
+
+        config[section + "RedirectUri"] = next;
+        config[section + "AlternateRedirectUri"] = HostedCallback;
+        config[section + "CallbackTransition"] = "finalize";
+        Assert.Contains("\"updated\"", (await Run(config, Environments.Development, HostedCommand)).Result);
+        Assert.Contains("\"matched\"", (await Run(config, Environments.Development, HostedCommand)).Result);
+        Assert.True(await Allows(next));
+        Assert.False(await Allows(HostedCallback));
+
+        config[section + "CallbackTransition"] = "overlap";
+        Assert.Contains("\"updated\"", (await Run(config, Environments.Development, HostedCommand)).Result);
+        config[section + "RedirectUri"] = HostedCallback;
+        config[section + "AlternateRedirectUri"] = next;
+        config[section + "CallbackTransition"] = "finalize";
+        Assert.Contains("\"updated\"", (await Run(config, Environments.Development, HostedCommand)).Result);
+        Assert.True(await Allows(HostedCallback));
+        Assert.False(await Allows(next));
+
+        async Task<bool> Allows(string uri)
+        {
+            await using var provider = PortalClientCommand.Services(db.Database.GetConnectionString()!);
+            await using var lookup = provider.CreateAsyncScope();
+            var apps = lookup.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+            return await policy.AllowsRegisteredWebCallbackAsync(own, "fixture-hosted-web", new Uri(uri), apps);
+        }
     }
 
     [Fact]
