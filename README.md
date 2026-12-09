@@ -87,6 +87,8 @@ Run `--register-public-web-client-only` with private configuration under `Auth:P
 - Set `Kind=account-center` for the public Web client and register the exact login and logout callbacks under `https://auth.pandacloud.cc/public/me/`. Set `AllowAccountCenterRegistration=true` at initial provisioning if this client is eligible to offer registration after launch approval. Keep `Auth:PublicRegistration:Enabled` disabled until that approval.
 - Set `Kind=account-admin` and `ClientId=panda-account-admin-web` for platform login. The exact callbacks are `https://auth.pandacloud.cc/account-admin/callback/pandaauth` and `https://auth.pandacloud.cc/account-admin/callback/logout/pandaauth`. This client requires PKCE and cannot initiate public registration.
 
+The optional PandaAccount browser fixture (`-p:PandaAccountBrowserJoint=true`) can also verify two real product status providers. Configure the isolated Account Server to query both providers with their own credentials. Set `ACCOUNT_TEST_STATUS_TOKEN` for the Web BFF and `PANDA_ACCOUNT_TEST_STATUS_CONTROL` to a loopback fixture that accepts `POST /open-bamboo`, `POST /open-drive`, and `POST /stop-drive`. These fixture requests carry the new synthetic account's subject in JSON. Use them to change only the isolated product stores and to stop the isolated Drive service.
+
 ## Dedicated machine registration
 
 Run the server with `--register-machine-only` under the deployment's migration identity. Provide the following settings through the deployment's private configuration.

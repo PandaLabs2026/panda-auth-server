@@ -80,6 +80,8 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
             builder.UseSetting("AccountCenter:CatalogueUrl", billing.AbsoluteUri);
             builder.UseSetting("AccountCenter:CatalogueToken", Required("ACCOUNT_TEST_TOKEN"));
+            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PANDA_ACCOUNT_TEST_STATUS_CONTROL")))
+                builder.UseSetting("AccountCenter:CatalogueStatusToken", Required("ACCOUNT_TEST_STATUS_TOKEN"));
             builder.UseSetting("AccountCenter:BillingUrl", billing.AbsoluteUri);
             builder.UseSetting("AccountCenter:BillingToken", Required("ACCOUNT_TEST_BILLING_TOKEN"));
             builder.ConfigureLogging(logging => logging.ClearProviders());
@@ -257,7 +259,8 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         Assert.True(process.Start());
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(100));
+        var hasProductSteps = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PANDA_ACCOUNT_TEST_STATUS_CONTROL"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(hasProductSteps ? 180 : 100));
         try { await process.WaitForExitAsync(timeout.Token); }
         finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
         Assert.True(process.ExitCode == 0, await output + await errors);
