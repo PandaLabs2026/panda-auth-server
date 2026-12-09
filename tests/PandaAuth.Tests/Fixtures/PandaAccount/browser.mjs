@@ -20,8 +20,8 @@ let sequence = 0;
 const network = [];
 const origin = 'https://auth.pandacloud.cc';
 
-async function waitFor(probe, detail) {
-  for (let attempt = 0; attempt < 100; ++attempt) {
+async function waitFor(probe, detail, attempts = 100) {
+  for (let attempt = 0; attempt < attempts; ++attempt) {
     const result = await probe();
     if (result) return result;
     await sleep(150);
@@ -90,9 +90,12 @@ async function rendered(text) {
 
 try {
   const cdp = await waitFor(async () => {
+    if (browser.exitCode !== null || browser.signalCode !== null) {
+      throw new Error(`Chromium exited before DevTools was ready (${browser.exitCode ?? browser.signalCode})`);
+    }
     const ports = await readFile(join(fixture, 'DevToolsActivePort'), 'utf8').catch(() => '');
     return ports.split('\n')[0];
-  }, 'Chromium DevTools');
+  }, 'Chromium DevTools', process.env.PANDA_ACCOUNT_TEST_STATUS_CONTROL ? 240 : 100);
   const pages = await (await fetch(`http://127.0.0.1:${cdp}/json/list`)).json();
   socket = new WebSocket(pages[0].webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
@@ -131,6 +134,45 @@ try {
     'Saved profile');
   await navigate('/public/me/my-apps');
   await rendered('PandaDrive');
+  if (process.env.PANDA_ACCOUNT_TEST_STATUS_CONTROL) {
+    const control = new URL(process.env.PANDA_ACCOUNT_TEST_STATUS_CONTROL);
+    assert.equal(control.protocol, 'http:');
+    assert.equal(control.hostname, '127.0.0.1');
+    assert.equal(control.pathname, '/');
+    assert(Number(control.port) >= 1024 && !control.username && !control.password && !control.search && !control.hash,
+      'Use a loopback-only status fixture on its isolated listener');
+    async function changeProductState(action) {
+      const response = await fetch(new URL(action, control), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subject: publicSubject }),
+        signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(response.status, 204, `Product status fixture did not complete ${action}`);
+      await navigate('/public/me/my-apps');
+    }
+    async function assertAppStates(bamboo, drive) {
+      await waitFor(() => evaluate(`(() => {
+        const cards = Array.from(document.querySelectorAll("li"));
+        const status = name => cards.find(card => card.querySelector("h2")?.textContent === name)
+          ?.querySelector("p")?.textContent;
+        return status("Bamboo") === ${JSON.stringify(bamboo)} && status("PandaDrive") === ${JSON.stringify(drive)};
+      })()`), `Bamboo ${bamboo} and PandaDrive ${drive}`);
+    }
+    await assertAppStates('Not activated', 'Not activated');
+    await changeProductState('open-bamboo');
+    await assertAppStates('Activated', 'Not activated');
+    await changeProductState('open-drive');
+    await assertAppStates('Activated', 'Activated');
+    const suppliedHeader = await evaluate(`fetch("/public/me/api/my-apps", {
+      headers: {"X-Account-Subject": "unopened-other-subject"},
+    }).then(response => response.json())`);
+    assert.deepEqual(Object.fromEntries(suppliedHeader.apps.map(app => [app.id, app.status])),
+      { bamboo: 'opened', 'panda-drive': 'opened' }, 'The browser subject header must be ignored');
+    await changeProductState('stop-drive');
+    await assertAppStates('Activated', 'Access status unknown');
+    console.log('Both real product states followed the authenticated public subject, including a single-provider outage.');
+  }
   await navigate('/public/me/subscriptions');
   await rendered('Fixture · bamboo');
   await clickLabel('Confirm free subscription');
