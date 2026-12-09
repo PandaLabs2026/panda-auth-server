@@ -17,11 +17,13 @@
         <link rel="icon" type="image/x-icon" href="/account/brand/favicon.ico" />
         <link rel="apple-touch-icon" href="/account/brand/apple-touch-icon.png" />
     }
+    <link rel="stylesheet" href="/account/brand/fonts/noto-sans-sc-5.3.2/index.css" />
     <style>
         /* Light default mirrors the light tokens in panda-auth/design/tokens.css. */
         :root { --pa-primary: #2E6F96; --pa-primary-hover: #25597A; --pa-on-primary: #FFFFFF; --pa-text: #2B3438; --pa-bg: #FAFAF8; --pa-surface: #FFFFFF; --pa-border: #DDE3E5; --pa-focus-ring: #2F6F4F; --muted: #58666C; }
         * { box-sizing: border-box; }
-        body { margin: 0; min-height: 100vh; min-height: 100svh; padding: clamp(16px, 4vw, 32px); display: flex; align-items: center; justify-content: center; background: var(--pa-bg); font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif; color: var(--pa-text); }
+        body { margin: 0; min-height: 100vh; min-height: 100svh; padding: clamp(16px, 4vw, 32px); display: flex; align-items: center; justify-content: center; background: var(--pa-bg); font-family: "Noto Sans SC Variable", system-ui, sans-serif; color: var(--pa-text); }
+        input, button, select, textarea { font-family: inherit; }
         .card { width: 100%; max-width: 24rem; background: var(--pa-surface); border: 1px solid var(--pa-border); border-radius: 14px; padding: clamp(20px, 5vw, 32px); overflow-wrap: anywhere; }
         .brand { display: flex; align-items: center; margin-bottom: 24px; }
         .brand img { width: auto; height: 36px; max-width: 100%; display: block; object-fit: contain; object-position: left center; }

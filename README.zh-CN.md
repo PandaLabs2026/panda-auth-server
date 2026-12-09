@@ -57,3 +57,10 @@ dotnet test tests/PandaAuth.Tests/PandaAuth.Tests.csproj
 - [调试材料卫生](docs/debug-material-hygiene.md)：HAR/调试输出会携带会话 Cookie 与令牌，报告问题前先脱敏；含服务端日志默认行为说明。
 - [贡献指南](CONTRIBUTING.md)：本仓检查与统一贡献规则。
 - [MIT License](LICENSE)：适用于自有代码和文档，具体范围见[许可说明](LICENSING.md)；第三方许可仍适用，品牌图片除外。
+
+### 认证页面字体
+
+共享 Razor 布局从现有的 `/account/brand/fonts/` 静态路径加载 Noto Sans SC。
+`wwwroot/brand/fonts/noto-sans-sc-5.3.2/` 中的 CSS、CSS 引用的 WOFF2 分片和
+OFL 许可逐字节来自 `@fontsource-variable/noto-sans-sc@5.3.2`。
+包归档的 SHA-256 为 `e678bc56cf30395c0977ff45269f59d8d1552cdedce7606c5af1362bd38af8d1`。
