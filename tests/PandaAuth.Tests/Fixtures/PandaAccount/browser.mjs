@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const [gatewayPort, pin] = process.argv.slice(2);
+const chrome = process.env.PANDA_ACCOUNT_TEST_CHROMIUM;
+assert(chrome && /^\d+$/.test(gatewayPort) && pin, 'Supply isolated Chromium, gateway and certificate pin');
+const fixture = await mkdtemp(join(tmpdir(), 'account-browser-joint-'));
+const browser = spawn(chrome, [
+  '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run', '--disable-background-networking',
+  '--no-proxy-server', `--user-data-dir=${fixture}`, '--remote-debugging-port=0',
+  `--host-resolver-rules=MAP auth.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP * ~NOTFOUND`,
+  `--ignore-certificate-errors-spki-list=${pin}`, 'about:blank',
+], { stdio: 'ignore' });
+let socket;
+let sequence = 0;
+const network = [];
+const origin = 'https://auth.pandacloud.cc';
+
+async function waitFor(probe, detail) {
+  for (let attempt = 0; attempt < 100; ++attempt) {
+    const result = await probe();
+    if (result) return result;
+    await sleep(150);
+  }
+  let page;
+  try { page = await evaluate('[location.origin, location.pathname, document.title]'); } catch { page = undefined; }
+  throw new Error(`Timed out at ${detail}; browser page ${JSON.stringify(page)}`);
+}
+
+async function command(method, params = {}) {
+  const id = ++sequence;
+  return new Promise((resolve, reject) => {
+    function receive(event) {
+      const item = JSON.parse(event.data);
+      if (item.id !== id) return;
+      socket.removeEventListener('message', receive);
+      if (item.error) reject(new Error(item.error.message));
+      else resolve(item.result);
+    }
+    socket.addEventListener('message', receive);
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+}
+
+async function evaluate(expression) {
+  const evaluation = await command('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  return evaluation.exceptionDetails ? undefined : evaluation.result.value;
+}
+
+async function navigate(path) {
+  await command('Page.navigate', { url: origin + path });
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && document.readyState !== "loading"`), path);
+}
+
+async function visible(selector) {
+  await waitFor(() => evaluate(`!!document.querySelector(${JSON.stringify(selector)})`), selector);
+}
+
+async function fill(selector, value) {
+  await visible(selector);
+  await evaluate(`(() => {
+    const input = document.querySelector(${JSON.stringify(selector)});
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(value)});
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+}
+
+async function submit(selector) {
+  await visible(selector);
+  await evaluate(`document.querySelector(${JSON.stringify(selector)}).closest("form").requestSubmit()`);
+}
+
+async function clickLabel(label) {
+  await waitFor(() => evaluate(`(() => {
+    const button = [...document.querySelectorAll("button")].find(x => x.textContent.trim() === ${JSON.stringify(label)});
+    if (!button || button.disabled) return false;
+    window.confirm = () => true;
+    button.click();
+    return true;
+  })()`), label);
+}
+
+async function rendered(text) {
+  await waitFor(() => evaluate(`document.body?.innerText.includes(${JSON.stringify(text)})`), text);
+}
+
+try {
+  const cdp = await waitFor(async () => {
+    const ports = await readFile(join(fixture, 'DevToolsActivePort'), 'utf8').catch(() => '');
+    return ports.split('\n')[0];
+  }, 'Chromium DevTools');
+  const pages = await (await fetch(`http://127.0.0.1:${cdp}/json/list`)).json();
+  socket = new WebSocket(pages[0].webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve, { once: true });
+    socket.addEventListener('error', reject, { once: true });
+  });
+  socket.addEventListener('message', event => {
+    const item = JSON.parse(event.data);
+    if (item.method === 'Network.requestWillBeSent') {
+      const url = new URL(item.params.request.url);
+      if (item.params.type === 'Document') network.push(`${item.params.request.method} ${url.origin}${url.pathname} (${url.pathname.length + url.search.length} characters)`);
+    }
+    if (item.method === 'Network.loadingFailed' && item.params.type === 'Document')
+      network.push(item.params.errorText);
+  });
+  await command('Network.enable');
+  await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
+  await navigate('/public/me/login');
+  await submit('form[action="/public/me/register"]');
+  await fill('input[name=Email]', 'account-browser-joint@example.test');
+  await submit('input[name=Email]');
+  await visible('input[name=Proof]');
+  const proof = await evaluate('fetch("/__fixture/mail").then(response => response.json()).then(value => value.proof)');
+  assert(proof, 'Synthetic mail sink did not receive a registration confirmation');
+  await fill('input[name=Proof]', proof);
+  await fill('input[name=Password]', 'Fixture!BrowserAccount1234');
+  await submit('input[name=Password]');
+  await waitFor(() => evaluate('fetch("/public/me/api/session").then(r => r.status === 200)'), 'OIDC callback and authenticated session');
+
+  await navigate('/public/me/profile');
+  await fill('#profile-name', 'PandaAccount Browser Fixture');
+  await evaluate('document.querySelector("#profile-name").closest("form").requestSubmit()');
+  await waitFor(() => evaluate('fetch("/public/me/api/profile").then(r => r.ok && r.json()).then(p => p.displayName === "PandaAccount Browser Fixture")'),
+    'Saved profile');
+  await navigate('/public/me/my-apps');
+  await rendered('PandaDrive');
+  await navigate('/public/me/subscriptions');
+  await rendered('Fixture · bamboo');
+  await clickLabel('Confirm free subscription');
+  await rendered('Zero-value order');
+  await clickLabel('Cancel subscription');
+  await rendered('No active entitlements.');
+  assert.equal(await evaluate('fetch("/public/me/api/billing/entitlements").then(r => r.json()).then(data => data.length)'), 0);
+
+  await evaluate(`(async () => {
+    const { token } = await fetch("/public/me/api/antiforgery").then(r => r.json());
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = "/public/me/api/logout";
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = "__RequestVerificationToken";
+    input.value = token;
+    form.append(input);
+    document.body.append(form);
+    form.submit();
+  })()`);
+  await waitFor(() => evaluate('fetch("/public/me/api/session").then(r => r.status === 401)'), 'post-logout refusal');
+  console.log('Real browser registration, profile, catalogue, free subscription, cancellation and logout verified.');
+} catch (error) {
+  console.error(network.join("\n"));
+  throw error;
+} finally {
+  socket?.close();
+  await new Promise(resolve => {
+    if (browser.exitCode !== null || browser.signalCode !== null) resolve();
+    else { browser.once('exit', resolve); browser.kill(); }
+  });
+  await rm(fixture, { recursive: true, force: true, maxRetries: 4 });
+}
