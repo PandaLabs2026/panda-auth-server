@@ -142,7 +142,7 @@ public sealed class BambooInternetJointTests
                 registrationPage.EnsureSuccessStatusCode();
                 var html = await registrationPage.Content.ReadAsStringAsync();
                 Assert.Contains("<title>Bamboo</title>", html, StringComparison.Ordinal);
-                Assert.DoesNotContain("PandaAuth by PandaLabs", html, StringComparison.Ordinal);
+                Assert.DoesNotContain("/account/brand/pandaauth-logo-horizontal.png", html, StringComparison.Ordinal);
                 using var sent = await authBrowser.PostAsync("/account/public/register/send", PublicRegistrationProtocolTests.Form(
                     ("Intent", Field(html, "Intent")), ("Email", address),
                     ("__RequestVerificationToken", Field(html, "__RequestVerificationToken"))));
