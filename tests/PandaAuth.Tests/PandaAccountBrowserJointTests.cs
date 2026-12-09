@@ -1,4 +1,5 @@
 extern alias AccountWeb;
+extern alias AccountAdmin;
 
 using System.Diagnostics;
 using System.Collections.Concurrent;
@@ -6,6 +7,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
@@ -19,6 +21,8 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Http;
 using Microsoft.Extensions.Logging;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Npgsql;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Configuration;
@@ -35,6 +39,8 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
 {
     private const string Issuer = "https://auth.pandacloud.cc/";
     private const string Client = "fixture-public-account-browser";
+    private const string OperatorSubject = "ffe34276d82143239ca92c6a581e8007";
+    private const string OperatorClient = "panda-account-admin-web";
     private const string SessionSecret = "synthetic-public-account-browser-session-secret";
 
     [PostgresFact]
@@ -56,7 +62,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             ["Auth:Issuer"] = Issuer, ["Auth:HttpsRequired"] = "true",
             [PublicRegistrationController.EnabledConfiguration] = "true",
             ["Profile:Enabled"] = "true", ["Profile:AllowedClients:0"] = Client,
-        });
+        }, userId: OperatorSubject);
         await RegisterClientAsync(auth);
 
         using var authTransport = new HttpMessageInvoker(auth.Host.Server.CreateHandler());
@@ -85,6 +91,36 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             });
         });
         using var webTransport = new HttpMessageInvoker(web.Server.CreateHandler());
+        using var adminKeys = new FixtureDirectory();
+        using var adminBackchannel = new HttpClient(new RouteAuthBackchannel(authTransport, billing)
+        {
+            InnerHandler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false },
+        });
+        await using var admin = new WebApplicationFactory<AccountAdmin::Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment(Environments.Development).UseContentRoot(Required("PANDA_ACCOUNT_ADMIN_ROOT"));
+            builder.UseSetting("Admin:PublicOrigin", Issuer);
+            builder.UseSetting("Admin:OperationsOrigin", billing.AbsoluteUri);
+            builder.UseSetting("Admin:OperationsToken", Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
+            builder.UseSetting("Auth:ClientId", OperatorClient);
+            builder.UseSetting("Auth:ClientSecret", SecurityProtocolFixture.Secret);
+            builder.UseSetting("Auth:DataProtectionKeyPath", adminKeys.Path);
+            builder.ConfigureLogging(logging => logging.ClearProviders());
+            builder.ConfigureServices(services =>
+            {
+                services.ConfigureAll<HttpClientFactoryOptions>(options =>
+                    options.HttpMessageHandlerBuilderActions.Add(http =>
+                        http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing))));
+                services.PostConfigure<OpenIdConnectOptions>("PandaAuth", options =>
+                {
+                    options.Backchannel = adminBackchannel;
+                    options.ConfigurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
+                        Issuer + ".well-known/openid-configuration", new OpenIdConnectConfigurationRetriever(),
+                        new HttpDocumentRetriever(adminBackchannel));
+                });
+            });
+        });
+        using var adminTransport = new HttpMessageInvoker(admin.Server.CreateHandler());
         using var key = RSA.Create(2048);
         var certificateRequest = new CertificateRequest("CN=auth.pandacloud.cc", key, HashAlgorithmName.SHA256,
             RSASignaturePadding.Pkcs1);
@@ -104,7 +140,13 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
                 await context.Response.WriteAsJsonAsync(new { proof = mail.Proof });
                 return;
             }
-            var transport = context.Request.Path.StartsWithSegments("/public/me") ? webTransport : authTransport;
+            if (context.Request.Path == "/__fixture/operator")
+            {
+                await context.Response.WriteAsJsonAsync(new { password = auth.AdminPassword });
+                return;
+            }
+            var transport = context.Request.Path.StartsWithSegments("/public/me") ? webTransport :
+                context.Request.Path.StartsWithSegments("/account-admin") ? adminTransport : authTransport;
             try
             {
                 await RelayAsync(context, transport);
@@ -144,7 +186,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             ["Auth:Issuer"] = Issuer,
             ["ConnectionStrings:Migration"] = auth.ConnectionString,
             [prefix + "Enabled"] = "true",
-            [prefix + "AllowDevelopmentAccountCenterRegistration"] = "true",
+            [prefix + "AllowAccountCenterRegistration"] = "true",
             [prefix + "Database"] = new NpgsqlConnectionStringBuilder(auth.ConnectionString).Database,
             [prefix + "Kind"] = "account-center",
             [prefix + "ClientId"] = Client,
@@ -161,6 +203,15 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         var status = await PublicWebClientRegistrationCommand.RunAsync(
             [PublicWebClientRegistrationCommand.Argument], settings, environment, output);
         Assert.True(status == 0, output.ToString());
+
+        settings[prefix + "Kind"] = "account-admin";
+        settings[prefix + "AllowAccountCenterRegistration"] = "false";
+        settings[prefix + "ClientId"] = OperatorClient;
+        settings[prefix + "RedirectUri"] = Issuer + "account-admin/callback/pandaauth";
+        settings[prefix + "PostLogoutRedirectUri"] = Issuer + "account-admin/callback/logout/pandaauth";
+        var adminStatus = await PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.Argument], settings, environment, output);
+        Assert.True(adminStatus == 0, output.ToString());
     }
 
     private static async Task RelayAsync(HttpContext context, HttpMessageInvoker transport)
@@ -214,6 +265,13 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
 
     private static string Required(string name) => Environment.GetEnvironmentVariable(name) ??
         throw new InvalidOperationException("Set the isolated verification input " + name);
+
+    private sealed class FixtureDirectory : IDisposable
+    {
+        private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("account-admin-joint-");
+        internal string Path => directory.FullName;
+        public void Dispose() => directory.Delete(recursive: true);
+    }
 
     private sealed class RouteAuthBackchannel(HttpMessageInvoker auth, Uri billing) : DelegatingHandler
     {

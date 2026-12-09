@@ -90,7 +90,7 @@ public sealed class PublicRegistrationProtocolTests
         }
         const string section = "Auth:PublicWebClientRegistration:";
         config[section + "Enabled"] = "true";
-        config[section + "AllowDevelopmentAccountCenterRegistration"] = accountCenterRegistration.ToString();
+        config[section + "AllowAccountCenterRegistration"] = accountCenterRegistration.ToString();
         config[section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database;
         config[section + "Kind"] = "account-center";
         config[section + "ClientId"] = publicMe;
@@ -166,6 +166,12 @@ public sealed class PublicRegistrationProtocolTests
         var refreshedIdentity = ReadIdentity(await refresh.Content.ReadFromJsonAsync<JsonElement>());
         Assert.False(refreshedIdentity.TryGetProperty(PandaAuthPublicRegistration.ResultClaim, out _));
 
+        // Closing registration must refuse a new signup without invalidating existing accounts.
+        fixture.Host.Services.GetRequiredService<IConfiguration>()[PublicRegistrationController.EnabledConfiguration] = "false";
+        using var disabled = await browser.GetAsync(authorizeUrl);
+        Assert.Equal(HttpStatusCode.Redirect, disabled.StatusCode);
+        Assert.Equal("invalid_request", QueryHelpers.ParseQuery(disabled.Headers.Location!.Query)["error"].ToString());
+
         // A native Drive authorization reuses the public browser session established by registration.
         const string driveReturn = "http://127.0.0.1:47652/drive/callback";
         Assert.Equal(0, await PublicWebClientRegistrationCommand.RunAsync(
@@ -197,9 +203,6 @@ public sealed class PublicRegistrationProtocolTests
         Assert.Equal(identity.GetProperty("sub").GetString(), active.GetProperty("sub").GetString());
         Assert.Equal(new[] { "panda-drive", "panda-drive-introspection" },
             active.GetProperty("aud").EnumerateArray().Select(audience => audience.GetString()).Order(StringComparer.Ordinal));
-
-
-
         var meUrl = QueryHelpers.AddQueryString("/connect/authorize", new Dictionary<string, string?>
         {
             ["client_id"] = publicMe, ["redirect_uri"] = meReturn, ["response_type"] = "code",

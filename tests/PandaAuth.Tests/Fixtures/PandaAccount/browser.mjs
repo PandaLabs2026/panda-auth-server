@@ -122,6 +122,8 @@ try {
   await submit('input[name=Password]');
   await waitFor(() => evaluate('fetch("/public/me/api/session").then(r => r.status === 200)'), 'OIDC callback and authenticated session');
 
+  const publicSubject = await evaluate('fetch("/public/me/api/session").then(r => r.json()).then(s => s.subject)');
+  assert(publicSubject, "Authenticated subject is missing");
   await navigate('/public/me/profile');
   await fill('#profile-name', 'PandaAccount Browser Fixture');
   await evaluate('document.querySelector("#profile-name").closest("form").requestSubmit()');
@@ -151,7 +153,26 @@ try {
     form.submit();
   })()`);
   await waitFor(() => evaluate('fetch("/public/me/api/session").then(r => r.status === 401)'), 'post-logout refusal');
-  console.log('Real browser registration, profile, catalogue, free subscription, cancellation and logout verified.');
+  await navigate('/account-admin/challenge');
+  const operatorPassword = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
+  assert(operatorPassword, "Platform operator fixture is unavailable");
+  await fill('input[name=UserName]', 'security-admin');
+  await fill('input[name=Password]', operatorPassword);
+  await submit('input[name=UserName]');
+  await rendered('订单与权益');
+  await navigate('/account-admin/?subject=' + encodeURIComponent(publicSubject));
+  await rendered(publicSubject);
+  await rendered('已取消');
+
+  const draft = 'form:has(input[name=operation][value="app.draft"])';
+  await fill(draft + ' input[name=appId]', 'browser-admin-app');
+  await fill(draft + ' input[name=name]', 'Admin joint fixture');
+  await submit(draft);
+  const publish = 'form:has(input[name=operation][value="app.publish"]):has(input[name=appId][value="browser-admin-app"])';
+  await submit(publish);
+  await waitFor(() => evaluate(`Array.from(document.querySelectorAll("#apps tr")).some(
+    row => row.innerText.includes("browser-admin-app") && row.innerText.includes("已上架"))`), 'published application');
+  console.log('Real public registration and zero-value subscription plus platform operator order review and publication verified.');
 } catch (error) {
   console.error(network.join("\n"));
   throw error;

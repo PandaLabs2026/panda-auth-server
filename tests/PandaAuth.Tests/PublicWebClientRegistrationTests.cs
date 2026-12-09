@@ -77,10 +77,11 @@ public sealed class PublicWebClientRegistrationTests
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
+            ["Auth:Mfa:TotpEncryptionKey"] = Convert.ToBase64String(new byte[32]),
             ["ConnectionStrings:Migration"] = fixture.ConnectionString,
             [section + "Enabled"] = "true",
             [section + "Kind"] = accountCenter ? "account-center" : "product",
-            [section + "AllowDevelopmentAccountCenterRegistration"] = accountSignup.ToString(),
+            [section + "AllowAccountCenterRegistration"] = accountSignup.ToString(),
             [section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
             [section + "ClientId"] = id,
             [section + "ClientSecret"] = secret,
@@ -102,7 +103,7 @@ public sealed class PublicWebClientRegistrationTests
 
         var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
         {
-            EnvironmentName = Environments.Development, DisableDefaults = true,
+            EnvironmentName = accountSignup ? Environments.Production : Environments.Development, DisableDefaults = true,
         }).Environment;
         using var output = new StringWriter();
         Task<int> Run() => PublicWebClientRegistrationCommand.RunAsync(
@@ -123,5 +124,57 @@ public sealed class PublicWebClientRegistrationTests
         Assert.Equal(2, await Run());
         Assert.True(await applications.ValidateClientSecretAsync(app, secret));
         Assert.DoesNotContain(secret, output.ToString());
+    }
+
+    [PostgresFact]
+    public async Task RegistersDedicatedAccountAdminForPlatformLoginOnly()
+    {
+        await using var fixture = await SecurityProtocolFixture.CreateAsync();
+        await using var scope = fixture.Host.Services.CreateAsyncScope();
+        const string section = "Auth:PublicWebClientRegistration:";
+        const string clientId = "panda-account-admin-web";
+        const string issuer = "https://auth.pandacloud.cc/";
+        const string login = issuer + "account-admin/callback/pandaauth";
+        const string logout = issuer + "account-admin/callback/logout/pandaauth";
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = issuer,
+            ["Auth:Mfa:TotpEncryptionKey"] = Convert.ToBase64String(new byte[32]),
+            ["ConnectionStrings:Migration"] = fixture.ConnectionString,
+            [section + "Enabled"] = "true",
+            [section + "Kind"] = "account-admin",
+            [section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
+            [section + "ClientId"] = clientId,
+            [section + "ClientSecret"] = "synthetic-account-admin-client-secret",
+            [section + "RedirectUri"] = login,
+            [section + "PostLogoutRedirectUri"] = logout,
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Production, DisableDefaults = true,
+        }).Environment;
+        Task<int> Run() => PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.Argument], configuration, environment, TextWriter.Null);
+
+        configuration[section + "AllowAccountCenterRegistration"] = "true";
+        Assert.Equal(2, await Run());
+        configuration[section + "AllowAccountCenterRegistration"] = "false";
+        configuration[section + "Kind"] = "product";
+        Assert.Equal(2, await Run());
+        configuration[section + "Kind"] = "account-admin";
+        configuration[section + "RedirectUri"] = issuer + "account-admin/other";
+        Assert.Equal(2, await Run());
+        configuration[section + "RedirectUri"] = login;
+        Assert.Equal(0, await Run());
+
+        var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        var app = Assert.IsAssignableFrom<object>(await applications.FindByClientIdAsync(clientId));
+        Assert.Equal(login, Assert.Single(await applications.GetRedirectUrisAsync(app)));
+        Assert.Equal(logout, Assert.Single(await applications.GetPostLogoutRedirectUrisAsync(app)));
+        var properties = await applications.GetPropertiesAsync(app);
+        Assert.Equal("platform", properties[AccountAdmission.AudienceProperty].GetString());
+        Assert.False(properties[AccountAdmission.RegistrationProperty].GetBoolean());
+        Assert.Contains(Requirements.Features.ProofKeyForCodeExchange, await applications.GetRequirementsAsync(app));
+        Assert.DoesNotContain(Permissions.GrantTypes.ClientCredentials, await applications.GetPermissionsAsync(app));
     }
 }

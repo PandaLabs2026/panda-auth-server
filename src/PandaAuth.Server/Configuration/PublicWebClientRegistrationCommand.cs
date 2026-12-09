@@ -19,6 +19,7 @@ internal static class PublicWebClientRegistrationCommand
     private const string Issuer = "https://auth.pandacloud.cc/";
 
     internal const string DriveArgument = "--register-public-drive-client-only";
+    private const string AccountAdminClient = "panda-account-admin-web";
     private const string DriveSection = "Auth:PublicDriveClientRegistration";
     private const string DriveClient = "panda-drive-desktop";
     private const string DriveScope = "drive.team.sync";
@@ -42,18 +43,22 @@ internal static class PublicWebClientRegistrationCommand
         var clientId = section["ClientId"];
         var secret = section["ClientSecret"];
         var accountCenter = section["Kind"] == "account-center";
-        var allowDevelopmentAccountRegistration = section.GetValue<bool>("AllowDevelopmentAccountCenterRegistration");
-        if (allowDevelopmentAccountRegistration && (!accountCenter || !environment.IsDevelopment()))
+        var accountAdmin = section["Kind"] == "account-admin";
+        var allowAccountCenterRegistration = section.GetValue<bool>("AllowAccountCenterRegistration");
+        if ((allowAccountCenterRegistration && !accountCenter) ||
+            accountAdmin != string.Equals(clientId, AccountAdminClient, StringComparison.Ordinal))
             return Reject(output, "public_client_registration_input_invalid");
 
         var sessionSecret = section["SessionStateClientSecret"];
-        if (section["Kind"] is not ("account-center" or "product") ||
+        if (section["Kind"] is not ("account-center" or "account-admin" or "product") ||
             clientId is null || !Regex.IsMatch(clientId, @"\A[a-z][a-z0-9-]{2,95}\z") || FirstPartyClients.All.Contains(clientId) || clientId == PandaAuthSessionApi.PublicMeClientId ||
             !ValidSecret(secret) || (accountCenter && (!ValidSecret(sessionSecret) || sessionSecret == secret)) ||
             !ExactHttps(section["RedirectUri"], out var callback) || !ExactHttps(section["PostLogoutRedirectUri"], out var logout) ||
             logout.Origin() != callback.Origin() || logout == callback ||
             (accountCenter && (callback.AbsolutePath != "/public/me/callback/login/pandaauth" ||
-                logout.AbsolutePath != "/public/me/callback/logout/pandaauth" || callback.Origin() != new Uri(Issuer).Origin())))
+                logout.AbsolutePath != "/public/me/callback/logout/pandaauth" || callback.Origin() != new Uri(Issuer).Origin())) ||
+            (accountAdmin && (callback.AbsolutePath != "/account-admin/callback/pandaauth" ||
+                logout.AbsolutePath != "/account-admin/callback/logout/pandaauth" || callback.Origin() != new Uri(Issuer).Origin())))
             return Reject(output, "public_client_registration_input_invalid");
 
         var report = StartupConfiguration.Validate(configuration, environment, migrate: true);
@@ -96,9 +101,12 @@ internal static class PublicWebClientRegistrationCommand
                     Permissions.Endpoints.EndSession, Permissions.GrantTypes.AuthorizationCode, Permissions.ResponseTypes.Code,
                     Permissions.Scopes.Email },
                 Requirements = { Requirements.Features.ProofKeyForCodeExchange },
-                Properties = { [AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement("public"),
-                    [AccountAdmission.RegistrationProperty] = JsonSerializer.SerializeToElement(!accountCenter || allowDevelopmentAccountRegistration) },
+                Properties = { [AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement(accountAdmin ? "platform" : "public"),
+                    [AccountAdmission.RegistrationProperty] = JsonSerializer.SerializeToElement(!accountAdmin && (!accountCenter || allowAccountCenterRegistration)) },
             };
+            if (accountAdmin)
+                descriptor.Permissions.UnionWith([Permissions.GrantTypes.RefreshToken, Permissions.Scopes.Profile]);
+
             if (accountCenter)
             {
                 var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
