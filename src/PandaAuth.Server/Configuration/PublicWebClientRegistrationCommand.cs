@@ -42,6 +42,10 @@ internal static class PublicWebClientRegistrationCommand
         var clientId = section["ClientId"];
         var secret = section["ClientSecret"];
         var accountCenter = section["Kind"] == "account-center";
+        var allowDevelopmentAccountRegistration = section.GetValue<bool>("AllowDevelopmentAccountCenterRegistration");
+        if (allowDevelopmentAccountRegistration && (!accountCenter || !environment.IsDevelopment()))
+            return Reject(output, "public_client_registration_input_invalid");
+
         var sessionSecret = section["SessionStateClientSecret"];
         if (section["Kind"] is not ("account-center" or "product") ||
             clientId is null || !Regex.IsMatch(clientId, @"\A[a-z][a-z0-9-]{2,95}\z") || FirstPartyClients.All.Contains(clientId) || clientId == PandaAuthSessionApi.PublicMeClientId ||
@@ -93,7 +97,7 @@ internal static class PublicWebClientRegistrationCommand
                     Permissions.Scopes.Email },
                 Requirements = { Requirements.Features.ProofKeyForCodeExchange },
                 Properties = { [AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement("public"),
-                    [AccountAdmission.RegistrationProperty] = JsonSerializer.SerializeToElement(!accountCenter) },
+                    [AccountAdmission.RegistrationProperty] = JsonSerializer.SerializeToElement(!accountCenter || allowDevelopmentAccountRegistration) },
             };
             if (accountCenter)
             {

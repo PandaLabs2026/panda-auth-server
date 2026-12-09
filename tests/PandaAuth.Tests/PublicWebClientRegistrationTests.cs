@@ -60,9 +60,10 @@ public sealed class PublicWebClientRegistrationTests
     }
 
     [PostgresTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RegistersOnlyExactPublicClientAndRefusesConflictingRerun(bool accountCenter)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RegistersOnlyExactPublicClientAndRefusesConflictingRerun(bool accountCenter, bool accountSignup)
     {
         await using var fixture = await SecurityProtocolFixture.CreateAsync();
         await using var scope = fixture.Host.Services.CreateAsyncScope();
@@ -79,6 +80,7 @@ public sealed class PublicWebClientRegistrationTests
             ["ConnectionStrings:Migration"] = fixture.ConnectionString,
             [section + "Enabled"] = "true",
             [section + "Kind"] = accountCenter ? "account-center" : "product",
+            [section + "AllowDevelopmentAccountCenterRegistration"] = accountSignup.ToString(),
             [section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
             [section + "ClientId"] = id,
             [section + "ClientSecret"] = secret,
@@ -114,7 +116,7 @@ public sealed class PublicWebClientRegistrationTests
         Assert.Equal(logout, Assert.Single(await applications.GetPostLogoutRedirectUrisAsync(app)));
         var properties = await applications.GetPropertiesAsync(app);
         Assert.Equal("public", properties[AccountAdmission.AudienceProperty].GetString());
-        Assert.Equal(!accountCenter, properties[AccountAdmission.RegistrationProperty].GetBoolean());
+        Assert.Equal(!accountCenter || accountSignup, properties[AccountAdmission.RegistrationProperty].GetBoolean());
         Assert.DoesNotContain(Permissions.GrantTypes.ClientCredentials, await applications.GetPermissionsAsync(app));
 
         configuration[section + "ClientSecret"] = secret + "-conflict";
