@@ -45,4 +45,12 @@
   <ItemGroup Condition="'$(BambooInternetJoint)' != 'true'">
     <Compile Remove="BambooInternetJointTests.cs" />
   </ItemGroup>
+  <ItemGroup Condition="'$(PandaAccountBrowserJoint)' == 'true'">
+    <ProjectReference Include="../../../panda-account-web/src/PandaAuth.Me/PandaAuth.Me.csproj" Aliases="AccountWeb" />
+    <ProjectReference Include="../../../panda-account-admin/PandaAccount.Admin.csproj" Aliases="AccountAdmin" />
+    <None Update="Fixtures/PandaAccount/browser.mjs" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(PandaAccountBrowserJoint)' != 'true'">
+    <Compile Remove="PandaAccountBrowserJointTests.cs" />
+  </ItemGroup>
 </Project>

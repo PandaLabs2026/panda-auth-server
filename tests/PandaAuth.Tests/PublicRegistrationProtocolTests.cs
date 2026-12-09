@@ -43,8 +43,10 @@ public sealed class PublicRegistrationProtocolTests
         Assert.Equal("first-registration@example.test", mail.Address);
     }
 
-    [PostgresFact]
-    public async Task NewAccountReceiptAppearsOnlyOnFirstIdentityToken()
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NewAccountReceiptAppearsOnlyOnFirstIdentityToken(bool accountCenterRegistration)
     {
         const string publicMe = "fixture-public-me";
         var mail = new RegistrationMail();
@@ -60,13 +62,52 @@ public sealed class PublicRegistrationProtocolTests
             ["Profile:Enabled"] = "true", ["Profile:AllowedClients:0"] = publicMe,
         });
 
-        const string clientId = "registration-protocol-test";
-        const string redirectUri = "http://localhost/callback";
-        const string verifier = "public-registration-test-verifier-012345678901234567890";
-        const string address = "new-public-account@example.test";
-        await fixture.RegisterClientAsync(clientId);
+        const string meReturn = "https://auth.pandacloud.cc/public/me/callback/login/pandaauth";
+        const string driveSecret = "synthetic-drive-introspection-protocol-secret";
+        var clientId = accountCenterRegistration ? publicMe : "registration-protocol-test";
+        var redirectUri = accountCenterRegistration ? meReturn : "http://localhost/callback";
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
+            ["ConnectionStrings:Migration"] = fixture.ConnectionString,
+            ["Auth:PublicDriveClientRegistration:Enabled"] = "true",
+            ["Auth:PublicDriveClientRegistration:Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
+            ["Auth:PublicDriveClientRegistration:IntrospectionSecret"] = driveSecret,
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Development, DisableDefaults = true,
+        }).Environment;
         using (var scope = fixture.Host.Services.CreateScope())
         {
+            var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
+            foreach (var name in new[] { ProfileScopes.Read, ProfileScopes.Write })
+                await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = name, Resources = { ProfileScopes.Resource } });
+            await scopes.CreateAsync(new OpenIddictScopeDescriptor
+            {
+                Name = PandaAuthSessionApi.Scope, Resources = { PandaAuthSessionApi.Audience },
+            });
+        }
+        const string section = "Auth:PublicWebClientRegistration:";
+        config[section + "Enabled"] = "true";
+        config[section + "AllowAccountCenterRegistration"] = accountCenterRegistration.ToString();
+        config[section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database;
+        config[section + "Kind"] = "account-center";
+        config[section + "ClientId"] = publicMe;
+        config[section + "ClientSecret"] = SecurityProtocolFixture.Secret;
+        const string sessionSecret = "synthetic-public-me-machine-credentials";
+        config[section + "SessionStateClientSecret"] = sessionSecret;
+        config[section + "RedirectUri"] = meReturn;
+        config[section + "PostLogoutRedirectUri"] = "https://auth.pandacloud.cc/public/me/callback/logout/pandaauth";
+        Assert.Equal(0, await PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.Argument], config, environment, TextWriter.Null));
+
+        const string verifier = "public-registration-test-verifier-012345678901234567890";
+        const string address = "new-public-account@example.test";
+        if (!accountCenterRegistration)
+        {
+            await fixture.RegisterClientAsync(clientId);
+            using var scope = fixture.Host.Services.CreateScope();
             var apps = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
             var client = (await apps.FindByClientIdAsync(clientId))!;
             var descriptor = new OpenIddictApplicationDescriptor();
@@ -125,21 +166,14 @@ public sealed class PublicRegistrationProtocolTests
         var refreshedIdentity = ReadIdentity(await refresh.Content.ReadFromJsonAsync<JsonElement>());
         Assert.False(refreshedIdentity.TryGetProperty(PandaAuthPublicRegistration.ResultClaim, out _));
 
+        // Closing registration must refuse a new signup without invalidating existing accounts.
+        fixture.Host.Services.GetRequiredService<IConfiguration>()[PublicRegistrationController.EnabledConfiguration] = "false";
+        using var disabled = await browser.GetAsync(authorizeUrl);
+        Assert.Equal(HttpStatusCode.Redirect, disabled.StatusCode);
+        Assert.Equal("invalid_request", QueryHelpers.ParseQuery(disabled.Headers.Location!.Query)["error"].ToString());
+
         // A native Drive authorization reuses the public browser session established by registration.
-        const string driveSecret = "synthetic-drive-introspection-protocol-secret";
         const string driveReturn = "http://127.0.0.1:47652/drive/callback";
-        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
-            ["ConnectionStrings:Migration"] = fixture.ConnectionString,
-            ["Auth:PublicDriveClientRegistration:Enabled"] = "true",
-            ["Auth:PublicDriveClientRegistration:Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
-            ["Auth:PublicDriveClientRegistration:IntrospectionSecret"] = driveSecret,
-        }).Build();
-        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
-        {
-            EnvironmentName = Environments.Development, DisableDefaults = true,
-        }).Environment;
         Assert.Equal(0, await PublicWebClientRegistrationCommand.RunAsync(
             [PublicWebClientRegistrationCommand.DriveArgument], config, environment, TextWriter.Null));
         var driveUrl = QueryHelpers.AddQueryString("/connect/authorize", new Dictionary<string, string?>
@@ -169,31 +203,6 @@ public sealed class PublicRegistrationProtocolTests
         Assert.Equal(identity.GetProperty("sub").GetString(), active.GetProperty("sub").GetString());
         Assert.Equal(new[] { "panda-drive", "panda-drive-introspection" },
             active.GetProperty("aud").EnumerateArray().Select(audience => audience.GetString()).Order(StringComparer.Ordinal));
-
-        using (var scope = fixture.Host.Services.CreateScope())
-        {
-            var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
-            foreach (var name in new[] { ProfileScopes.Read, ProfileScopes.Write })
-                await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = name, Resources = { ProfileScopes.Resource } });
-            await scopes.CreateAsync(new OpenIddictScopeDescriptor
-            {
-                Name = PandaAuthSessionApi.Scope, Resources = { PandaAuthSessionApi.Audience },
-            });
-        }
-        const string section = "Auth:PublicWebClientRegistration:";
-        const string meReturn = "https://auth.pandacloud.cc/public/me/callback/login/pandaauth";
-        config[section + "Enabled"] = "true";
-        config[section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database;
-        config[section + "Kind"] = "account-center";
-        config[section + "ClientId"] = publicMe;
-        config[section + "ClientSecret"] = SecurityProtocolFixture.Secret;
-        const string sessionSecret = "synthetic-public-me-machine-credentials";
-        config[section + "SessionStateClientSecret"] = sessionSecret;
-        config[section + "RedirectUri"] = meReturn;
-        config[section + "PostLogoutRedirectUri"] = "https://auth.pandacloud.cc/public/me/callback/logout/pandaauth";
-        Assert.Equal(0, await PublicWebClientRegistrationCommand.RunAsync(
-            [PublicWebClientRegistrationCommand.Argument], config, environment, TextWriter.Null));
-
         var meUrl = QueryHelpers.AddQueryString("/connect/authorize", new Dictionary<string, string?>
         {
             ["client_id"] = publicMe, ["redirect_uri"] = meReturn, ["response_type"] = "code",

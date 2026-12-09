@@ -10,8 +10,8 @@ namespace PandaAuth.Server.Features.Account;
 [Route("~/account/public/register")]
 public sealed class PublicRegistrationController(IDataProtectionProvider protection, IConfiguration configuration) : Controller
 {
-    internal const string IntentPurpose = "PandaAuth.PublicRegistration.Intent.v1";
-    internal const string ResultPurpose = "PandaAuth.PublicRegistration.Result.v1";
+    internal const string IntentPurpose = "PandaAuth.PublicRegistration.Intent.v2";
+    internal const string ResultPurpose = "PandaAuth.PublicRegistration.Result.v2";
     internal const string ResultCookie = "PandaAuth.PublicRegistration.v1";
     internal const string EnabledConfiguration = "Auth:PublicRegistration:Enabled";
 
@@ -70,7 +70,7 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
             return Page(transaction, new PublicRegistrationForm { Intent = form.Intent, Challenge = challenge });
         }
 
-        var result = new PublicRegistrationResult(challenge, account.Id, transaction.ClientId, transaction.Nonce, transaction.State);
+        var result = new PublicRegistrationResult(challenge, account.Id, transaction.ClientId, transaction.Nonce, transaction.StateHash);
         var token = protection.CreateProtector(ResultPurpose).ToTimeLimitedDataProtector()
             .Protect(JsonSerializer.Serialize(result), TimeSpan.FromMinutes(5));
         Response.Cookies.Append(ResultCookie, token, new CookieOptions
@@ -106,6 +106,11 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
         }
     }
 
+    // The protected return path already carries the complete OIDC state.
+    // Bind the receipt to a digest so the registration URL and cookie stay bounded.
+    internal static string HashState(string state) =>
+        Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(state)));
+
     private void NoStore()
     {
         Response.Headers.CacheControl = "no-store";
@@ -126,5 +131,5 @@ public sealed class PublicRegistrationForm
     public string? Password { get; init; }
 }
 
-internal sealed record PublicRegistrationIntent(Guid Id, string ClientId, string Nonce, string State, string ReturnUrl, bool Bamboo);
-internal sealed record PublicRegistrationResult(Guid Challenge, string Subject, string ClientId, string Nonce, string State);
+internal sealed record PublicRegistrationIntent(Guid Id, string ClientId, string Nonce, string StateHash, string ReturnUrl, bool Bamboo);
+internal sealed record PublicRegistrationResult(Guid Challenge, string Subject, string ClientId, string Nonce, string StateHash);

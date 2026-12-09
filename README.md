@@ -80,6 +80,13 @@ are development defaults, not production port assignments.
 
 本入口不注册 API 目标授权、Worker/Helper、mTLS/签名身份，也不证明真实人类登录、配置消费或最终验收；这些仍在原 OrgConfig 首批部署/真实使用批次完成。
 
+## PandaAccount client provisioning
+
+Run `--register-public-web-client-only` with private configuration under `Auth:PublicWebClientRegistration` and the existing migration identity. The command checks the database name and requires the schema to be current. It creates or matches the client's exact configuration.
+
+- Set `Kind=account-center` for the public Web client and register the exact login and logout callbacks under `https://auth.pandacloud.cc/public/me/`. Set `AllowAccountCenterRegistration=true` at initial provisioning if this client is eligible to offer registration after launch approval. Keep `Auth:PublicRegistration:Enabled` disabled until that approval.
+- Set `Kind=account-admin` and `ClientId=panda-account-admin-web` for platform login. The exact callbacks are `https://auth.pandacloud.cc/account-admin/callback/pandaauth` and `https://auth.pandacloud.cc/account-admin/callback/logout/pandaauth`. This client requires PKCE and cannot initiate public registration.
+
 ## Dedicated machine registration
 
 Run the server with `--register-machine-only` under the deployment's migration identity. Provide the following settings through the deployment's private configuration.

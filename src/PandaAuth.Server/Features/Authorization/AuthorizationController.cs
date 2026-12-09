@@ -91,7 +91,7 @@ public sealed class AuthorizationController(
             if (isRegistration)
             {
                 var transaction = new PublicRegistrationIntent(Guid.NewGuid(), request.ClientId!, request.Nonce!,
-                    request.State!, BuildAuthenticationRedirectUri(request, removeRegistrationIntent: true),
+                    PublicRegistrationController.HashState(request.State!), BuildAuthenticationRedirectUri(request, removeRegistrationIntent: true),
                     request.RedirectUri == "https://bamboo.pandacloud.cc/callback/pandaauth");
                 var protector = HttpContext.RequestServices.GetRequiredService<IDataProtectionProvider>()
                     .CreateProtector(PublicRegistrationController.IntentPurpose).ToTimeLimitedDataProtector();
@@ -163,7 +163,8 @@ public sealed class AuthorizationController(
         {
             var result = ReadRegistrationResult(receipt);
             if (result is not null && result.Subject == user.Id && result.ClientId == request.ClientId &&
-                result.Nonce == request.Nonce && result.State == request.State &&
+                result.Nonce == request.Nonce && request.State is { } requestState &&
+                result.StateHash == PublicRegistrationController.HashState(requestState) &&
                 await admission.AllowsRegistrationAsync(result.ClientId, HttpContext.RequestAborted) &&
                 await HttpContext.RequestServices.GetRequiredService<PublicRegistrationService>()
                     .TryIssueResultAsync(result.Challenge, HttpContext.RequestAborted))

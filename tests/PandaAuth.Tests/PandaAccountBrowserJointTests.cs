@@ -1,0 +1,289 @@
+extern alias AccountWeb;
+extern alias AccountAdmin;
+
+using System.Diagnostics;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Http;
+using Microsoft.Extensions.Logging;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
+using Npgsql;
+using OpenIddict.Abstractions;
+using PandaAuth.Server.Configuration;
+using PandaAuth.Server.Features.Account;
+using PandaAuth.Server.Infrastructure.Messaging;
+using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Shared;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace PandaAuth.Tests;
+
+public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
+{
+    private const string Issuer = "https://auth.pandacloud.cc/";
+    private const string Client = "fixture-public-account-browser";
+    private const string OperatorSubject = "ffe34276d82143239ca92c6a581e8007";
+    private const string OperatorClient = "panda-account-admin-web";
+    private const string SessionSecret = "synthetic-public-account-browser-session-secret";
+
+    [PostgresFact]
+    public async Task BrowserRegistersAndSubscribesThroughRealServices()
+    {
+        var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
+        var billing = new Uri(Required("ACCOUNT_TEST_URL"));
+        Assert.True(billing.IsLoopback);
+        Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
+        var mail = new PublicRegistrationProtocolTests.RegistrationMail();
+        await using var auth = await SecurityProtocolFixture.CreateAsync(services =>
+        {
+            services.RemoveAll<IEmailSender>();
+            services.AddSingleton<IEmailSender>(mail);
+            services.RemoveAll<IPwnedPasswordChecker>();
+            services.AddSingleton<IPwnedPasswordChecker>(new StubPwnedChecker());
+        }, new Dictionary<string, string>
+        {
+            ["Auth:Issuer"] = Issuer, ["Auth:HttpsRequired"] = "true",
+            [PublicRegistrationController.EnabledConfiguration] = "true",
+            ["Profile:Enabled"] = "true", ["Profile:AllowedClients:0"] = Client,
+        }, userId: OperatorSubject);
+        await RegisterClientAsync(auth);
+
+        using var authTransport = new HttpMessageInvoker(auth.Host.Server.CreateHandler());
+        await using var web = new WebApplicationFactory<AccountWeb::Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment(Environments.Development).UseContentRoot(Path.Combine(webRoot, "src/PandaAuth.Me"));
+            builder.UseSetting("Auth:Issuer", Issuer);
+            builder.UseSetting("Auth:IdpInternalBaseAddress", Issuer);
+            builder.UseSetting("Auth:PublicAccounts", "true");
+            builder.UseSetting("Auth:ClientId", Client);
+            builder.UseSetting("Auth:ClientSecret", SecurityProtocolFixture.Secret);
+            builder.UseSetting("Auth:SessionState:ClientSecret", SessionSecret);
+            builder.UseSetting("Auth:DataProtectionKeyPath", "");
+            builder.UseSetting("Profile:Enabled", "true");
+            builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
+            builder.UseSetting("AccountCenter:CatalogueUrl", billing.AbsoluteUri);
+            builder.UseSetting("AccountCenter:CatalogueToken", Required("ACCOUNT_TEST_TOKEN"));
+            builder.UseSetting("AccountCenter:BillingUrl", billing.AbsoluteUri);
+            builder.UseSetting("AccountCenter:BillingToken", Required("ACCOUNT_TEST_BILLING_TOKEN"));
+            builder.ConfigureLogging(logging => logging.ClearProviders());
+            builder.ConfigureServices(services =>
+            {
+                services.AddDataProtection().UseEphemeralDataProtectionProvider();
+                services.ConfigureAll<HttpClientFactoryOptions>(options => options.HttpMessageHandlerBuilderActions.Add(
+                    http => http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing))));
+            });
+        });
+        using var webTransport = new HttpMessageInvoker(web.Server.CreateHandler());
+        using var adminKeys = new FixtureDirectory();
+        using var adminBackchannel = new HttpClient(new RouteAuthBackchannel(authTransport, billing)
+        {
+            InnerHandler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false },
+        });
+        await using var admin = new WebApplicationFactory<AccountAdmin::Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment(Environments.Development).UseContentRoot(Required("PANDA_ACCOUNT_ADMIN_ROOT"));
+            builder.UseSetting("Admin:PublicOrigin", Issuer);
+            builder.UseSetting("Admin:OperationsOrigin", billing.AbsoluteUri);
+            builder.UseSetting("Admin:OperationsToken", Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
+            builder.UseSetting("Auth:ClientId", OperatorClient);
+            builder.UseSetting("Auth:ClientSecret", SecurityProtocolFixture.Secret);
+            builder.UseSetting("Auth:DataProtectionKeyPath", adminKeys.Path);
+            builder.ConfigureLogging(logging => logging.ClearProviders());
+            builder.ConfigureServices(services =>
+            {
+                services.ConfigureAll<HttpClientFactoryOptions>(options =>
+                    options.HttpMessageHandlerBuilderActions.Add(http =>
+                        http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing))));
+                services.PostConfigure<OpenIdConnectOptions>("PandaAuth", options =>
+                {
+                    options.Backchannel = adminBackchannel;
+                    options.ConfigurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
+                        Issuer + ".well-known/openid-configuration", new OpenIdConnectConfigurationRetriever(),
+                        new HttpDocumentRetriever(adminBackchannel));
+                });
+            });
+        });
+        using var adminTransport = new HttpMessageInvoker(admin.Server.CreateHandler());
+        using var key = RSA.Create(2048);
+        var certificateRequest = new CertificateRequest("CN=auth.pandacloud.cc", key, HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddDnsName("auth.pandacloud.cc");
+        certificateRequest.CertificateExtensions.Add(names.Build());
+        using var certificate = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.UseHttps(certificate)));
+        await using var gateway = builder.Build();
+        var journey = new ConcurrentQueue<string>();
+        gateway.Run(async context =>
+        {
+            if (context.Request.Path == "/__fixture/mail")
+            {
+                await context.Response.WriteAsJsonAsync(new { proof = mail.Proof });
+                return;
+            }
+            if (context.Request.Path == "/__fixture/operator")
+            {
+                await context.Response.WriteAsJsonAsync(new { password = auth.AdminPassword });
+                return;
+            }
+            var transport = context.Request.Path.StartsWithSegments("/public/me") ? webTransport :
+                context.Request.Path.StartsWithSegments("/account-admin") ? adminTransport : authTransport;
+            try
+            {
+                await RelayAsync(context, transport);
+                journey.Enqueue($"{context.Request.Method} {context.Request.Path} {context.Response.StatusCode}");
+            }
+            catch (Exception exception)
+            {
+                journey.Enqueue($"{context.Request.Method} {context.Request.Path} relay {exception.GetType().Name} {exception.StackTrace}");
+                throw;
+            }
+        });
+        await gateway.StartAsync();
+        var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo()))); }
+        catch
+        {
+            output.WriteLine(string.Join(Environment.NewLine, journey));
+            throw;
+        }
+        await gateway.StopAsync();
+    }
+
+    private static async Task RegisterClientAsync(SecurityProtocolFixture auth)
+    {
+        using var scope = auth.Host.Services.CreateScope();
+        var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
+        foreach (var name in new[] { ProfileScopes.Read, ProfileScopes.Write })
+            await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = name, Resources = { ProfileScopes.Resource } });
+        await scopes.CreateAsync(new OpenIddictScopeDescriptor
+        {
+            Name = PandaAuthSessionApi.Scope, Resources = { PandaAuthSessionApi.Audience },
+        });
+
+        const string prefix = "Auth:PublicWebClientRegistration:";
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = Issuer,
+            ["ConnectionStrings:Migration"] = auth.ConnectionString,
+            [prefix + "Enabled"] = "true",
+            [prefix + "AllowAccountCenterRegistration"] = "true",
+            [prefix + "Database"] = new NpgsqlConnectionStringBuilder(auth.ConnectionString).Database,
+            [prefix + "Kind"] = "account-center",
+            [prefix + "ClientId"] = Client,
+            [prefix + "ClientSecret"] = SecurityProtocolFixture.Secret,
+            [prefix + "SessionStateClientSecret"] = SessionSecret,
+            [prefix + "RedirectUri"] = Issuer + "public/me/callback/login/pandaauth",
+            [prefix + "PostLogoutRedirectUri"] = Issuer + "public/me/callback/logout/pandaauth",
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Development, DisableDefaults = true,
+        }).Environment;
+        using var output = new StringWriter();
+        var status = await PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.Argument], settings, environment, output);
+        Assert.True(status == 0, output.ToString());
+
+        settings[prefix + "Kind"] = "account-admin";
+        settings[prefix + "AllowAccountCenterRegistration"] = "false";
+        settings[prefix + "ClientId"] = OperatorClient;
+        settings[prefix + "RedirectUri"] = Issuer + "account-admin/callback/pandaauth";
+        settings[prefix + "PostLogoutRedirectUri"] = Issuer + "account-admin/callback/logout/pandaauth";
+        var adminStatus = await PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.Argument], settings, environment, output);
+        Assert.True(adminStatus == 0, output.ToString());
+    }
+
+    private static async Task RelayAsync(HttpContext context, HttpMessageInvoker transport)
+    {
+        var inbound = context.Request;
+        using var request = new HttpRequestMessage(new HttpMethod(inbound.Method),
+            new Uri(new Uri(Issuer), inbound.Path + inbound.QueryString.ToString()));
+        if (inbound.ContentLength > 0 || inbound.Headers.ContainsKey("Transfer-Encoding"))
+            request.Content = new StreamContent(inbound.Body);
+        foreach (var (name, value) in inbound.Headers)
+        {
+            if (name.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!request.Headers.TryAddWithoutValidation(name, value.ToArray()))
+                request.Content?.Headers.TryAddWithoutValidation(name, value.ToArray());
+        }
+        using var response = await transport.SendAsync(request, context.RequestAborted);
+        context.Response.StatusCode = (int)response.StatusCode;
+        foreach (var (name, value) in response.Headers.Concat(response.Content.Headers))
+        {
+            if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
+            context.Response.Headers[name] = value.ToArray();
+        }
+        await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
+    }
+
+    private static async Task RunBrowserAsync(int port, string certificatePin)
+    {
+        using var process = new Process
+        {
+            StartInfo = new ProcessStartInfo(Required("PANDA_ACCOUNT_TEST_NODE"))
+            {
+                RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
+                ArgumentList =
+                {
+                    Path.Combine(AppContext.BaseDirectory, "Fixtures/PandaAccount/browser.mjs"),
+                    port.ToString(System.Globalization.CultureInfo.InvariantCulture), certificatePin,
+                },
+            },
+        };
+        Assert.True(process.Start());
+        var output = process.StandardOutput.ReadToEndAsync();
+        var errors = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(100));
+        try { await process.WaitForExitAsync(timeout.Token); }
+        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        Assert.True(process.ExitCode == 0, await output + await errors);
+    }
+
+    private static string Required(string name) => Environment.GetEnvironmentVariable(name) ??
+        throw new InvalidOperationException("Set the isolated verification input " + name);
+
+    private sealed class FixtureDirectory : IDisposable
+    {
+        private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("account-admin-joint-");
+        internal string Path => directory.FullName;
+        public void Dispose() => directory.Delete(recursive: true);
+    }
+
+    private sealed class RouteAuthBackchannel(HttpMessageInvoker auth, Uri billing) : DelegatingHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri is { } uri)
+            {
+                if (uri.Scheme == "https" && uri.Host == "auth.pandacloud.cc" && uri.IsDefaultPort)
+                    return auth.SendAsync(request, cancellationToken);
+                if (uri.IsLoopback && uri.Port == billing.Port) return base.SendAsync(request, cancellationToken);
+            }
+            throw new InvalidOperationException("Browser joint fixture refused a non-fixture destination.");
+        }
+    }
+}
