@@ -1,6 +1,6 @@
 # panda-auth-server
 
-**PandaAuth by PandaLabs** · [简体中文](README.zh-CN.md)
+**PandaAuth by Panda Labs** · [简体中文](README.zh-CN.md)
 
 **Official page [pandalabs.cc](https://pandalabs.cc/products/panda-auth/)** · Chinese site [pandalabs.cn](https://pandalabs.cn/products/panda-auth/) · [PandaLabs product suite](https://pandalabs.cc/products/)
 

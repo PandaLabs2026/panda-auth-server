@@ -1,6 +1,6 @@
 # panda-auth-server
 
-**PandaAuth by PandaLabs** · [English](README.md)
+**PandaAuth by Panda Labs** · [English](README.md)
 
 **官方主页 [pandalabs.cc](https://pandalabs.cc/products/panda-auth/)** · 中文官网 [pandalabs.cn](https://pandalabs.cn/products/panda-auth/) · [PandaLabs 产品矩阵](https://pandalabs.cc/products/)
 
