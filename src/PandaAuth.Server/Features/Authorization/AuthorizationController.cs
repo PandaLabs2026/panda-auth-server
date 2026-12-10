@@ -34,6 +34,8 @@ public sealed class AuthorizationController(
     TimeProvider clock,
     LoginMfaChallengeService? challenges = null) : Controller
 {
+    internal const string SuppressLegacyNameKey = "Profile:SuppressLegacyOidcName";
+
     [HttpGet("authorize")]
     // 不挂 [Authorize]：它会在动作前抢先把未认证请求 302 到登录页，使 prompt=none 无法按 OIDC
     // 以 error=login_required 回 redirect_uri。认证改为动作内手动 AuthenticateAsync，
@@ -380,7 +382,7 @@ public sealed class AuthorizationController(
         };
 
         var name = principal.GetClaim(Claims.Name);
-        if (principal.HasScope(Scopes.Profile) && !string.IsNullOrEmpty(name))
+        if (config?.GetValue<bool>(SuppressLegacyNameKey) != true && principal.HasScope(Scopes.Profile) && !string.IsNullOrEmpty(name))
         {
             response[Claims.Name] = name;
         }
@@ -491,7 +493,9 @@ public sealed class AuthorizationController(
             identity.AddClaim(AccountAdmission.PlatformVersionClaim(user));
         identity.AddClaim(new Claim(PandaAuthClaims.SecurityVersion,
             mfaSource!.FindFirstValue(PandaAuthClaims.SecurityVersion)!));
-        identity.AddClaim(new Claim(Claims.Name, user.UserName ?? user.Id));
+        // Keep the legacy human claim during consumer migration. Protocol identity is always sub.
+        if (HttpContext.RequestServices?.GetService<IConfiguration>()?.GetValue<bool>(SuppressLegacyNameKey) != true)
+            identity.AddClaim(new Claim(Claims.Name, user.UserName ?? user.Id));
         // 人类主体事实（subject_type=human + 标准 auth_time 整秒）经 FleetHumanPrincipalClaims 从
         // 受信登录凭据继承；缺失/畸形/重复即抛出（上层转 invalid grant），绝不回退合成 "now"。
         identity.AddClaims(FleetHumanPrincipalClaims.Build(mfaSource, authenticationTimeClaim));
