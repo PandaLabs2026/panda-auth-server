@@ -233,6 +233,26 @@ public sealed class PublicWebClientRegistrationTests
         Assert.Equal(!accountCenter || accountSignup, properties[AccountAdmission.RegistrationProperty].GetBoolean());
         Assert.DoesNotContain(Permissions.GrantTypes.ClientCredentials, await applications.GetPermissionsAsync(app));
 
+        if (accountCenter)
+        {
+            Task<int> SetEligibility() => PublicWebClientRegistrationCommand.RunAsync(
+                ["--set-account-center-registration-only"], configuration, environment, output);
+            configuration[section + "AllowAccountCenterRegistration"] = (!accountSignup).ToString();
+            Assert.Equal(2, await Run());
+            configuration[section + "ClientId"] = id + "-missing";
+            Assert.Equal(2, await SetEligibility());
+            Assert.Null(await applications.FindByClientIdAsync(id + "-missing"));
+            configuration[section + "ClientId"] = id;
+            configuration[section + "SessionStateClientSecret"] = secret + "-wrong-session";
+            Assert.Equal(2, await SetEligibility());
+            configuration[section + "SessionStateClientSecret"] = secret + "-session";
+            Assert.Equal(0, await SetEligibility());
+            Assert.Equal(0, await SetEligibility());
+            configuration[section + "ClientSecret"] = secret + "-wrong-client";
+            Assert.Equal(2, await SetEligibility());
+            configuration[section + "ClientSecret"] = secret;
+            Assert.Equal(0, await Run());
+        }
         configuration[section + "ClientSecret"] = secret + "-conflict";
         Assert.Equal(2, await Run());
         Assert.True(await applications.ValidateClientSecretAsync(app, secret));

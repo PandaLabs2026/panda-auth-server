@@ -126,11 +126,24 @@ public sealed class PublicRegistrationProtocolTests
             ["code_challenge"] = WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))),
             [PandaAuthPublicRegistration.IntentParameter] = PandaAuthPublicRegistration.IntentValue,
         });
+        const string allowlist = "Auth:PublicRegistration:ClientAllowlist";
+        var runtime = fixture.Host.Services.GetRequiredService<IConfiguration>();
+        runtime[allowlist] = clientId + "-other";
+        using (var refused = await browser.GetAsync(authorizeUrl))
+            Assert.Equal("invalid_request", QueryHelpers.ParseQuery(refused.Headers.Location!.Query)["error"].ToString());
+        runtime[allowlist] = clientId;
         using var start = await browser.GetAsync(authorizeUrl);
         Assert.Equal(HttpStatusCode.Redirect, start.StatusCode);
         using var entry = await browser.GetAsync(start.Headers.Location);
         entry.EnsureSuccessStatusCode();
         var entryHtml = await entry.Content.ReadAsStringAsync();
+        runtime[allowlist] = "";
+        using (var closed = await browser.PostAsync("/account/public/register/send", Form(
+            ("Intent", Field(entryHtml, "Intent")), ("Email", address),
+            ("__RequestVerificationToken", Field(entryHtml, "__RequestVerificationToken")))))
+            Assert.Equal(HttpStatusCode.BadRequest, closed.StatusCode);
+        Assert.Null(mail.Address);
+        runtime[allowlist] = clientId;
         using var send = await browser.PostAsync("/account/public/register/send", Form(
             ("Intent", Field(entryHtml, "Intent")), ("Email", address),
             ("__RequestVerificationToken", Field(entryHtml, "__RequestVerificationToken"))));

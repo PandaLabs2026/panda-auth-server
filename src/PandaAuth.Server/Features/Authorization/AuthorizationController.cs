@@ -69,7 +69,7 @@ public sealed class AuthorizationController(
         if (isRegistration &&
             (registration.Count != 1 || registration[0] != PandaAuthPublicRegistration.IntentValue ||
              audience != AccountAudience.Public ||
-             !HttpContext.RequestServices.GetRequiredService<IConfiguration>().GetValue<bool>(PublicRegistrationController.EnabledConfiguration) ||
+             !PublicRegistrationController.EnabledFor(HttpContext.RequestServices.GetRequiredService<IConfiguration>(), request.ClientId) ||
              string.IsNullOrWhiteSpace(request.ClientId) ||
              string.IsNullOrWhiteSpace(request.Nonce) || string.IsNullOrWhiteSpace(request.State) ||
              request.ResponseType != ResponseTypes.Code || request.CodeChallengeMethod != CodeChallengeMethods.Sha256 ||
@@ -158,7 +158,7 @@ public sealed class AuthorizationController(
         var principal = await CreatePrincipalAsync(user, request.GetScopes(), authResult.Principal);
 
         if (user.Audience == AccountAudience.Public &&
-            HttpContext.RequestServices.GetRequiredService<IConfiguration>().GetValue<bool>(PublicRegistrationController.EnabledConfiguration) &&
+            PublicRegistrationController.EnabledFor(HttpContext.RequestServices.GetRequiredService<IConfiguration>(), request.ClientId) &&
             Request.Cookies.TryGetValue(PublicRegistrationController.ResultCookie, out var receipt))
         {
             var result = ReadRegistrationResult(receipt);
