@@ -60,20 +60,22 @@ public sealed class PublicWebClientRegistrationTests
     }
 
     [PostgresTheory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task RegistersOnlyExactPublicClientAndRefusesConflictingRerun(bool accountCenter, bool accountSignup)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public async Task RegistersOnlyExactPublicClientAndRefusesConflictingRerun(bool accountCenter, bool accountSignup,
+        bool standalone)
     {
         await using var fixture = await SecurityProtocolFixture.CreateAsync();
         await using var scope = fixture.Host.Services.CreateAsyncScope();
         const string section = "Auth:PublicWebClientRegistration:";
         const string secret = "synthetic-public-web-client-registration-secret";
-        var id = accountCenter ? "fixture-public-me" : "fixture-public-product";
-        var login = accountCenter ? "https://auth.pandacloud.cc/public/me/callback/login/pandaauth"
-            : "https://product.example.test/callback/pandaauth";
-        var logout = accountCenter ? "https://auth.pandacloud.cc/public/me/callback/logout/pandaauth"
-            : "https://product.example.test/callback/logout/pandaauth";
+        var id = standalone ? "panda-account-web" : accountCenter ? "fixture-public-me" : "fixture-public-product";
+        var login = standalone ? "https://account.pandacloud.cc/me/callback/login/pandaauth" : accountCenter
+            ? "https://auth.pandacloud.cc/public/me/callback/login/pandaauth" : "https://product.example.test/callback/pandaauth";
+        var logout = standalone ? "https://account.pandacloud.cc/me/callback/logout/pandaauth" : accountCenter
+            ? "https://auth.pandacloud.cc/public/me/callback/logout/pandaauth" : "https://product.example.test/callback/logout/pandaauth";
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
@@ -122,6 +124,10 @@ public sealed class PublicWebClientRegistrationTests
 
         if (accountCenter)
         {
+            var sessionId = standalone ? PublicWebClientRegistrationCommand.AccountSessionClient : PandaAuthSessionApi.PublicMeClientId;
+            var session = Assert.IsAssignableFrom<object>(await applications.FindByClientIdAsync(sessionId));
+            Assert.True(await applications.ValidateClientSecretAsync(session, secret + "-session"));
+            Assert.Contains(Permissions.Prefixes.Scope + PandaAuthSessionApi.Scope, await applications.GetPermissionsAsync(session));
             Task<int> SetEligibility() => PublicWebClientRegistrationCommand.RunAsync(
                 ["--set-account-center-registration-only"], configuration, environment, output);
             configuration[section + "AllowAccountCenterRegistration"] = (!accountSignup).ToString();
@@ -154,8 +160,9 @@ public sealed class PublicWebClientRegistrationTests
         const string section = "Auth:PublicWebClientRegistration:";
         const string clientId = "panda-account-admin-web";
         const string issuer = "https://auth.pandacloud.cc/";
-        const string login = issuer + "account-admin/callback/pandaauth";
-        const string logout = issuer + "account-admin/callback/logout/pandaauth";
+        const string accountOrigin = "https://account.pandacloud.cc/";
+        const string login = accountOrigin + "admin/callback/pandaauth";
+        const string logout = accountOrigin + "admin/callback/logout/pandaauth";
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["Auth:Issuer"] = issuer,
@@ -182,9 +189,11 @@ public sealed class PublicWebClientRegistrationTests
         configuration[section + "Kind"] = "product";
         Assert.Equal(2, await Run());
         configuration[section + "Kind"] = "account-admin";
-        configuration[section + "RedirectUri"] = issuer + "account-admin/other";
+        configuration[section + "RedirectUri"] = issuer + "admin/callback/pandaauth";
+        configuration[section + "PostLogoutRedirectUri"] = issuer + "admin/callback/logout/pandaauth";
         Assert.Equal(2, await Run());
         configuration[section + "RedirectUri"] = login;
+        configuration[section + "PostLogoutRedirectUri"] = logout;
         Assert.Equal(0, await Run());
 
         var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();

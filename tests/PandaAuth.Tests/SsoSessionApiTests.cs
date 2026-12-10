@@ -43,6 +43,7 @@ public sealed class SsoSessionApiTests
     [Theory]
     [InlineData("fleet-api", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)]
     [InlineData("sso-session", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)]
+    [InlineData("panda-account-session-api", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)]
     [InlineData("admin-session-api", "not-a-session-id", false)]
     [InlineData("me-session-api", "", false)]
     public async Task UnauthorizedClientsAndMalformedIds_AreRejected(string client, string sid, bool forbidden)

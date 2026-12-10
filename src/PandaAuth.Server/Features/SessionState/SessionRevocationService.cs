@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
+using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Shared;
@@ -82,7 +83,8 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
     {
         PandaAuthSessionApi.SsoPartition => PandaAuthSessionApi.SsoRevocationLifetime,
         PandaAuthSessionApi.AdminClientId => PandaAuthSessionApi.AdminAbsoluteLifetime,
-        PandaAuthSessionApi.MeClientId or PandaAuthSessionApi.PublicMeClientId => PandaAuthSessionApi.MeAbsoluteLifetime,
+        PandaAuthSessionApi.MeClientId or PandaAuthSessionApi.PublicMeClientId or
+            PublicWebClientRegistrationCommand.AccountSessionClient => PandaAuthSessionApi.MeAbsoluteLifetime,
         _ => throw new ArgumentException("The client is not authorized for session revocation.", nameof(clientId)),
     };
 }
