@@ -431,7 +431,7 @@ public sealed class AuthorizationController(
     {
         var scheme = LoginSessionService.Scheme;
         string? hintedSid = null;
-        if (HttpContext.GetOpenIddictServerRequest() is not null)
+        if (HttpContext.GetOpenIddictServerRequest() is { } request)
         {
             var protocol = await HttpContext.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
             if (protocol.Succeeded && protocol.Principal?.GetClaim(Claims.Subject) is { Length: > 0 } subject)
@@ -441,6 +441,14 @@ public sealed class AuthorizationController(
                     account is { Audience: AccountAudience.Public })
                     scheme = LoginSessionService.PublicScheme;
                 hintedSid = protocol.Principal.FindFirstValue(PandaAuthClaims.SsoSessionId);
+            }
+            else if (string.IsNullOrEmpty(request.IdTokenHint) &&
+                     !string.IsNullOrEmpty(request.PostLogoutRedirectUri) &&
+                     await HttpContext.RequestServices.GetRequiredService<AccountAdmission>()
+                         .ResolveAsync(request.ClientId, HttpContext.RequestAborted) == AccountAudience.Public)
+            {
+                // OpenIddict has validated the client's registered end-session redirect.
+                scheme = LoginSessionService.PublicScheme;
             }
 
             if (Guid.TryParseExact(hintedSid, "N", out _) &&

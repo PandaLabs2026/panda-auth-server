@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const [gatewayPort, pin, platformSubject] = process.argv.slice(2);
+const [gatewayPort, pin, platformSubject, loginMode] = process.argv.slice(2);
+const emailOnly = loginMode === 'email';
+const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
+const registrationEmail = 'account-browser-joint@example.test';
+const registrationPassword = 'Fixture!BrowserAccount1234';
 const chrome = process.env.PANDA_ACCOUNT_TEST_CHROMIUM;
 assert(chrome && /^\d+$/.test(gatewayPort) && pin, 'Supply isolated Chromium, gateway and certificate pin');
 const fixture = await mkdtemp(join(tmpdir(), 'account-browser-joint-'));
@@ -120,9 +124,7 @@ try {
       location.pathname === "/account/login" && new URLSearchParams(location.search).has("continuation")`), 'unified public sign-in');
     const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
     assert(password, 'Platform fixture credentials are missing');
-    await fill('input[name=UserName]', 'security-admin');
-    await fill('input[name=Password]', password);
-    await submit('input[name=UserName]');
+    await login(operatorLogin, password);
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === "/me/my-apps" &&
       fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
       'PandaAccount session with the original platform subject');
@@ -149,13 +151,13 @@ try {
 async function registerAndSubscribe() {
   await navigate('/me/login');
   await submit('form[action="/me/register"]');
-  await fill('input[name=Email]', 'account-browser-joint@example.test');
+  await fill('input[name=Email]', registrationEmail);
   await submit('input[name=Email]');
   await visible('input[name=Proof]');
   const proof = await evaluate('fetch("/__fixture/mail").then(response => response.json()).then(value => value.proof)');
   assert(proof, 'Synthetic mail sink did not receive a registration confirmation');
   await fill('input[name=Proof]', proof);
-  await fill('input[name=Password]', 'Fixture!BrowserAccount1234');
+  await fill('input[name=Password]', registrationPassword);
   await submit('input[name=Password]');
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
     fetch("/me/api/session").then(r => r.status === 200)`), 'OIDC callback and authenticated session');
@@ -221,29 +223,24 @@ async function registerAndSubscribe() {
   await rendered('No active entitlements.');
   assert.equal(await evaluate('fetch("/me/api/billing/entitlements").then(r => r.json()).then(data => data.length)'), 0);
 
-  await evaluate(`(async () => {
-    const { token } = await fetch("/me/api/antiforgery").then(r => r.json());
-    const form = document.createElement("form");
-    form.method = "POST";
-    form.action = "/me/api/logout";
-    const input = document.createElement("input");
-    input.type = "hidden";
-    input.name = "__RequestVerificationToken";
-    input.value = token;
-    form.append(input);
-    document.body.append(form);
-    form.submit();
-  })()`);
-  await waitFor(() => evaluate('fetch("/me/api/session").then(r => r.status === 401)'), 'post-logout refusal');
+  await logoutPublic();
+  if (emailOnly) {
+    await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=%2Fme%2Fmy-apps' });
+    await login(registrationEmail, registrationPassword, "/account/public/login");
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === "/me/my-apps" &&
+      fetch("/me/api/session").then(r => r.ok && r.json()).then(session => session.subject === ${JSON.stringify(publicSubject)})`),
+      'same subject after signing in with the verified email');
+    assert.equal(await evaluate('fetch("/me/api/profile").then(r => r.json()).then(p => p.displayName)'), 'PandaAccount Browser Fixture');
+    assert.equal(await evaluate('fetch("/me/api/billing/entitlements").then(r => r.json()).then(items => items.length)'), 0);
+    await logoutPublic();
+  }
   await navigate('/admin');
   await visible('a[href="/admin/challenge"]');
   await evaluate(`document.querySelector('a[href="/admin/challenge"]').click()`);
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)}`), 'admin challenge on the Auth issuer');
   const operatorPassword = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
   assert(operatorPassword, "Platform operator fixture is unavailable");
-  await fill('input[name=UserName]', 'security-admin');
-  await fill('input[name=Password]', operatorPassword);
-  await submit('input[name=UserName]');
+  await login(operatorLogin, operatorPassword);
   await rendered('订单与权益');
   assert(network.some(request => request.includes(`${origin}/admin/callback/pandaauth`)), 'Admin login must return to /admin');
   await navigate('/admin/?subject=' + encodeURIComponent(publicSubject));
@@ -259,4 +256,31 @@ async function registerAndSubscribe() {
   await waitFor(() => evaluate(`Array.from(document.querySelectorAll("#apps tr")).some(
     row => row.innerText.includes("browser-admin-app") && row.innerText.includes("已上架"))`), 'published application');
   console.log('Real public registration and zero-value subscription plus platform operator order review and publication verified.');
+}
+
+async function login(identifier, password, loginPath = '/account/login') {
+  const credential = 'input[name=UserName]';
+  await visible(credential);
+  const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
+  assert.equal(action, emailOnly ? loginPath + '/email' : loginPath);
+  await fill(credential, identifier);
+  await fill('input[name=Password]', password);
+  await submit(credential);
+}
+
+async function logoutPublic() {
+  await evaluate(`(async () => {
+    const { token } = await fetch("/me/api/antiforgery").then(r => r.json());
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = "/me/api/logout";
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = "__RequestVerificationToken";
+    input.value = token;
+    form.append(input);
+    document.body.append(form);
+    form.submit();
+  })()`);
+  await waitFor(() => evaluate('fetch("/me/api/session").then(r => r.status === 401)'), 'post-logout refusal');
 }
