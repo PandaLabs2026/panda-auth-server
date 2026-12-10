@@ -56,6 +56,8 @@ public sealed class BambooInternetJointTests
         {
             ["Auth:Issuer"] = issuer, ["Auth:HttpsRequired"] = "true",
             [AccountAdmission.UnifiedConfigurationKey] = unified.ToString(),
+            ["Auth:EmailLogin:PublicEnabled"] = "true",
+            ["Profile:CurrentVerifiedEmailClients"] = client,
             [PublicRegistrationController.EnabledConfiguration] = "true",
         });
 
@@ -90,7 +92,11 @@ public sealed class BambooInternetJointTests
                 ["ConnectionStrings:Knowledge"] = bambooDb.ConnectionString,
                 ["Knowledge:Frontend"] = directory.FullName, ["Knowledge:KeyPath"] = directory.FullName,
                 ["Knowledge:ClientId"] = client, ["Knowledge:ClientSecret"] = secret,
+                ["Knowledge:VerifyCurrentInvitationEmail"] = "true",
             });
+            builder.Services.PostConfigure<Microsoft.Extensions.Http.HttpClientFactoryOptions>(
+                "BambooInvitationIdentity", options => options.HttpMessageHandlerBuilderActions.Add(
+                    handler => handler.PrimaryHandler = auth.Host.Server.CreateHandler()));
             builder.Services.PostConfigure<OpenIdConnectOptions>("PandaAuth", options =>
             {
                 options.Backchannel = backchannel;
@@ -140,6 +146,22 @@ public sealed class BambooInternetJointTests
                 var member = Assert.Single(session.GetProperty("workspaces").EnumerateArray(),
                     item => item.GetProperty("id").GetGuid() == workspace);
                 Assert.Equal("reader", member.GetProperty("role").GetString());
+
+                using var secondInvitation = await MutateAsync(owner, HttpMethod.Post,
+                    $"/api/internet/workspaces/{workspace}/invitations", new { email = inviteeAddress, role = "reader" });
+                secondInvitation.EnsureSuccessStatusCode();
+                var oldInvite = await secondInvitation.Content.ReadFromJsonAsync<JsonElement>();
+                using (var scope = auth.Host.Services.CreateScope())
+                {
+                    var users = scope.ServiceProvider.GetRequiredService<UserService>();
+                    var account = (await users.FindByEmailAsync(inviteeAddress))!;
+                    account.Email = "bamboo-replacement@example.test";
+                    account.SecurityStamp = Guid.NewGuid().ToString();
+                    Assert.True((await users.UpdateAsync(account)).Succeeded);
+                }
+                using var stale = await MutateAsync(invitee, HttpMethod.Post, "/api/internet/invitations/accept",
+                    new { token = oldInvite.GetProperty("token").GetString() });
+                Assert.Equal(HttpStatusCode.PreconditionRequired, stale.StatusCode);
             }
 
             async Task SignInExistingAsync(HttpClient authBrowser)
@@ -153,8 +175,9 @@ public sealed class BambooInternetJointTests
                 using var page = await authBrowser.GetAsync(loginUri);
                 page.EnsureSuccessStatusCode();
                 var html = await page.Content.ReadAsStringAsync();
-                using var login = await authBrowser.PostAsync(loginUri.AbsolutePath, PublicRegistrationProtocolTests.Form(
-                    ("Continuation", Field(html, "Continuation")), ("UserName", "security-admin"),
+                Assert.Contains(@"action=""/account/login/email""", html, StringComparison.Ordinal);
+                using var login = await authBrowser.PostAsync("/account/login/email", PublicRegistrationProtocolTests.Form(
+                    ("Continuation", Field(html, "Continuation")), ("UserName", "security-admin@example.test"),
                     ("Password", auth.AdminPassword), ("__RequestVerificationToken", Field(html, "__RequestVerificationToken"))));
                 Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
                 using var grant = await authBrowser.GetAsync(login.Headers.Location);
