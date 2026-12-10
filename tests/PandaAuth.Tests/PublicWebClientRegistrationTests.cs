@@ -14,6 +14,65 @@ namespace PandaAuth.Tests;
 public sealed class PublicWebClientRegistrationTests
 {
     [PostgresFact]
+    public async Task RegistersInvitationOnlyClientForPublicLoginAndRefresh()
+    {
+        await using var fixture = await SecurityProtocolFixture.CreateAsync();
+        await using var scope = fixture.Host.Services.CreateAsyncScope();
+        const string section = "Auth:PublicWebClientRegistration:";
+        const string clientId = "fixture-invited-public-product";
+        const string login = "https://product.example.test/signin-oidc";
+        const string logout = "https://product.example.test/";
+        const string secret = "synthetic-invited-public-product-client-secret";
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
+            ["Auth:Mfa:TotpEncryptionKey"] = Convert.ToBase64String(new byte[32]),
+            ["ConnectionStrings:Migration"] = fixture.ConnectionString,
+            [section + "Enabled"] = "true",
+            [section + "Kind"] = "invitation-only-product",
+            [section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
+            [section + "ClientId"] = clientId,
+            [section + "ClientSecret"] = secret,
+            [section + "RedirectUri"] = login,
+            [section + "PostLogoutRedirectUri"] = logout,
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Production, DisableDefaults = true,
+        }).Environment;
+        using var output = new StringWriter();
+        Task<int> Run() => PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.Argument], configuration, environment, output);
+
+        configuration[section + "RedirectUri"] = "https://product.example.test/";
+        Assert.Equal(2, await Run());
+        configuration[section + "RedirectUri"] = login;
+        configuration[section + "PostLogoutRedirectUri"] = "https://other.example.test/";
+        Assert.Equal(2, await Run());
+        configuration[section + "PostLogoutRedirectUri"] = logout;
+        Assert.True(await Run() == 0, output.ToString());
+        Assert.Equal(0, await Run());
+        var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        var client = Assert.IsAssignableFrom<object>(await applications.FindByClientIdAsync(clientId));
+        Assert.Equal(login, Assert.Single(await applications.GetRedirectUrisAsync(client)));
+        Assert.Equal(logout, Assert.Single(await applications.GetPostLogoutRedirectUrisAsync(client)));
+        Assert.Contains(Requirements.Features.ProofKeyForCodeExchange, await applications.GetRequirementsAsync(client));
+        var permissions = await applications.GetPermissionsAsync(client);
+        Assert.Contains(Permissions.GrantTypes.RefreshToken, permissions);
+        Assert.Contains(Permissions.Scopes.Profile, permissions);
+        Assert.DoesNotContain(Permissions.GrantTypes.ClientCredentials, permissions);
+        var admission = new AccountAdmission(applications);
+        Assert.Equal(PandaAuth.Server.Domain.AccountAudience.Public, await admission.ResolveAsync(clientId, default));
+        Assert.False(await admission.AllowsRegistrationAsync(clientId, default));
+
+        configuration[section + "Kind"] = "product";
+        configuration[section + "PostLogoutRedirectUri"] = "https://product.example.test/signed-out";
+        Assert.Equal(2, await Run());
+        Assert.False(await admission.AllowsRegistrationAsync(clientId, default));
+        Assert.DoesNotContain(secret, output.ToString());
+    }
+
+    [PostgresFact]
     public async Task RegistersDriveWithLoopbackPortFlexibilityAndSeparateIntrospection()
     {
         await using var fixture = await SecurityProtocolFixture.CreateAsync();
