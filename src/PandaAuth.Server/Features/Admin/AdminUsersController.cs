@@ -33,7 +33,8 @@ public sealed class AdminUsersController(
     SecurityEventWriter securityEvents,
     PandaAuth.Server.Infrastructure.Security.Mfa.MfaOperationGrantService grants,
     PandaAuthDbContext db,
-    ILogger<AdminUsersController> logger) : Controller
+    ILogger<AdminUsersController> logger,
+    IConfiguration? configuration = null) : Controller
 {
     internal const int MaxPageSize = 50;
     internal const int DefaultPageSize = 20;
@@ -724,6 +725,9 @@ public sealed class AdminUsersController(
 
         var newEmail = request.Email is { } email ? email.Trim() : null;
         var emailChanged = request.HasEmail && !string.Equals(user.Email, newEmail, StringComparison.OrdinalIgnoreCase);
+        if (emailChanged && AccountEmailLogin.ProtectsEmail(configuration, user))
+            return Problem(statusCode: StatusCodes.Status409Conflict, title: "登录邮箱需要独立验证",
+                detail: "请通过受保护的邮箱变更流程验证新地址。");
         var nicknameChanged = (request.HasDisplayName || request.HasNickname) &&
             !string.Equals(profile?.DisplayName, displayName, StringComparison.Ordinal);
         if (!emailChanged && !nicknameChanged)
@@ -854,7 +858,7 @@ public sealed class AdminUsersController(
     }
 
     /// <summary>
-    /// 注销（软删除，终态）：不经 SetStatus——注销是高危不可逆操作，必须逐字回填目标用户名确认。
+    /// 注销（软删除，终态）：不经 SetStatus——注销是高危不可逆操作，必须逐字回填目标标识确认。
     /// 注销后账号无法登录、全部令牌吊销；本批无恢复端点（恢复属未来需求）。
     /// </summary>
     [HttpPost("{id}/deactivate")]
@@ -863,24 +867,32 @@ public sealed class AdminUsersController(
         [FromBody] AdminDeactivateRequest? request,
         CancellationToken cancellationToken)
     {
+        if (request is { ConfirmUserId: not null, ConfirmUserName: not null })
+            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "仅接受一个账号确认值");
+        var byId = request?.ConfirmUserId is not null;
+        var confirmation = byId ? request?.ConfirmUserId : request?.ConfirmUserName;
+        var confirmationKey = byId ? "confirmUserId" : "confirmUserName";
         if (await MfaOperationGrantGate.ConsumeAsync(this, grants, securityEvents,
                 User.FindFirst(Claims.Subject)?.Value ?? string.Empty, MfaOperations.AdminDeactivate, id,
-                new Dictionary<string, string?> { ["confirmUserName"] = request?.ConfirmUserName }, cancellationToken)
+                new Dictionary<string, string?> { [confirmationKey] = confirmation }, cancellationToken)
             is { } grantDenied)
         {
             return grantDenied;
         }
+        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
+        await AccountSecurityTransaction.LockUserAsync(db, id, cancellationToken);
         var user = await userManager.FindByIdAsync(id);
         if (user is null)
         {
             return NotFound();
         }
 
-        // 防误触主门禁：确认名与目标用户名逐字相等才继续。
-        if (request is null || !string.Equals(request.ConfirmUserName, user.UserName, StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(confirmation) ||
+            !string.Equals(confirmation, byId ? user.Id : user.UserName, StringComparison.Ordinal))
         {
-            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "确认用户名不匹配",
-                detail: "注销为不可恢复操作，必须在请求中原样提供目标用户的 UserName。");
+            return Problem(statusCode: StatusCodes.Status400BadRequest,
+                title: byId ? "确认账号 ID 不匹配" : "确认用户名不匹配",
+                detail: "注销为不可恢复操作，必须原样提供目标账号的确认值。");
         }
 
         // 封禁自注销：注销账号无法登录任何端点——把自己锁死在门外，解铃须直接改库。
@@ -897,7 +909,6 @@ public sealed class AdminUsersController(
         }
 
         var previous = user.Status;
-        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
         user.Status = UserStatus.Deleted;
         user.SecurityStamp = Guid.NewGuid().ToString();
         user.UpdatedAt = DateTimeOffset.UtcNow;

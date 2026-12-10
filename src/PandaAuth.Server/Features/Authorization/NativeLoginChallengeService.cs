@@ -13,7 +13,8 @@ namespace PandaAuth.Server.Features.Authorization;
 // registration. The caller supplies the exact scope/resource context of the initial request.
 internal sealed record NativeLoginBinding(
     TenantId TenantId, Uri Issuer, string ClientId, string CodeChallenge, string? Scope,
-    ImmutableArray<string> Resources, string? RedirectUri, string? Nonce = null, string? ResourceRevision = null)
+    ImmutableArray<string> Resources, string? RedirectUri, string? Nonce = null, string? ResourceRevision = null,
+    bool UseEmail = false)
 {
     internal string StorageKey
     {
@@ -30,8 +31,10 @@ internal sealed record NativeLoginBinding(
                 RedirectUri,
                 Nonce,
             })));
-            return ResourceRevision is null ? key
-                : Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes($"{key}:{ResourceRevision}")));
+            if (ResourceRevision is not null)
+                key = Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes($"{key}:{ResourceRevision}")));
+            // Old handles are bound to the username lane and cannot complete after a client switches.
+            return UseEmail ? Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes($"{key}:email"))) : key;
         }
     }
 }
@@ -68,21 +71,23 @@ internal sealed class NativeLoginChallengeService(
     private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
 
     internal async Task<NativeLoginResult> StartAsync(
-        NativeLoginBinding binding, string username, string password, string? ipAddress, string? userAgent, CancellationToken ct,
+        NativeLoginBinding binding, string identifier, string password, string? ipAddress, string? userAgent, CancellationToken ct,
         bool acceptPasswordOnly = false)
     {
-        username = username.Trim();
+        identifier = identifier.Trim();
         using var ipLease = limiter.AttemptByIp(ipAddress);
         if (!ipLease.IsAcquired) return new(NativeLoginStatus.RateLimited);
-        using var accountLease = limiter.AttemptByAccount(username);
+        using var accountLease = limiter.AttemptByAccount(identifier);
         if (!accountLease.IsAcquired) return new(NativeLoginStatus.RateLimited);
 
-        var account = await users.FindByNameAsync(username);
+        var account = binding.UseEmail
+            ? await users.FindByVerifiedEmailAsync(identifier, ct)
+            : await users.FindByNameAsync(identifier);
         var (verified, failure, policyRevision) = await VerifyPasswordAsync(binding, account, password, acceptPasswordOnly, ct);
         await loginAudit.RecordAsync(new LoginLog
         {
             UserId = account?.Id,
-            UserName = username,
+            UserName = identifier,
             ClientId = binding.ClientId,
             IpAddress = ipAddress,
             UserAgent = userAgent,

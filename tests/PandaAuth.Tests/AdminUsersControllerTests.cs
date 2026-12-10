@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -19,7 +20,7 @@ namespace PandaAuth.Tests;
 
 public class AdminUsersControllerTests
 {
-    private static (AdminUsersController Controller, ServiceProvider Provider, StubTokenRevoker Revoker) Create()
+    private static (AdminUsersController Controller, ServiceProvider Provider, StubTokenRevoker Revoker) Create(IConfiguration? configuration = null)
     {
         var (provider, revoker) = AdminTestHost.Create();
         var controller = new AdminUsersController(
@@ -30,7 +31,7 @@ public class AdminUsersControllerTests
             provider.GetRequiredService<SecurityEventWriter>(),
             TestGrants.Create(provider),
             provider.GetRequiredService<PandaAuthDbContext>(),
-            provider.GetRequiredService<ILoggerFactory>().CreateLogger<AdminUsersController>())
+            provider.GetRequiredService<ILoggerFactory>().CreateLogger<AdminUsersController>(), configuration)
         {
             ControllerContext = new() { HttpContext = AdminTestHost.HttpContext(provider) },
         };
@@ -886,6 +887,26 @@ public class AdminUsersControllerTests
     }
 
     [Fact]
+    public async Task UpdateProfile_CannotReplaceLoginEmailAfterEmailModeIsEnabled()
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:EmailLogin:PlatformEnabled"] = "true",
+        }).Build();
+        var (controller, provider, revoker) = Create(configuration);
+        using var ownedProvider = provider;
+        var user = await SeedUserAsync(provider, "email-login", "current@example.test");
+
+        var result = await PatchWithLatestAsync(controller, user.Id,
+            new AdminUserProfileRequest { Email = "replacement@example.test" }, CancellationToken.None);
+        var problem = Assert.IsType<ObjectResult>(result);
+        Assert.Equal(StatusCodes.Status409Conflict, problem.StatusCode);
+        Assert.Equal("current@example.test",
+            (await provider.GetRequiredService<UserService>().FindByIdAsync(user.Id))!.Email);
+        Assert.Empty(revoker.RevokedUsers);
+    }
+
+    [Fact]
     public async Task UpdateProfile_EmailChangeResetsConfirmation()
     {
         var (controller, provider, revoker) = Create();
@@ -1027,6 +1048,31 @@ public class AdminUsersControllerTests
         var entry = SingleAudit(provider);
         Assert.Equal(AdminAuditAction.UserDeactivate, entry.Action);
         Assert.Contains("Active", entry.Detail);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Deactivate_BindsManualAccountIdToTheGrantAndTheTarget(bool matching)
+    {
+        var (controller, provider, revoker) = Create();
+        var user = await SeedUserAsync(provider, "account-id-deactivate");
+        var confirmation = matching ? user.Id : Guid.NewGuid().ToString();
+        await TestGrants.AuthorizeAsync(provider, controller, MfaOperations.AdminDeactivate, user.Id,
+            new Dictionary<string, string?> { ["confirmUserId"] = confirmation });
+
+        var result = await controller.Deactivate(user.Id, new AdminDeactivateRequest { ConfirmUserId = confirmation }, default);
+
+        if (matching)
+        {
+            Assert.Equal(UserStatus.Deleted, DetailOf(result).Status);
+            Assert.Equal([user.Id], revoker.RevokedUsers);
+        }
+        else
+        {
+            Assert.Equal(StatusCodes.Status400BadRequest, Assert.IsType<ObjectResult>(result).StatusCode);
+            Assert.Empty(revoker.RevokedUsers);
+        }
     }
 
     [Fact]

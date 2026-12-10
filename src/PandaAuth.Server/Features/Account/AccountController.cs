@@ -94,13 +94,8 @@ public sealed class AccountController(
     public Task<IActionResult> PublicLogin(LoginViewModel model, CancellationToken cancellationToken) =>
         SignInAccountAsync(model, AccountAudience.Public, cancellationToken);
 
-    private bool UsesEmailLogin(AccountAudience audience)
-    {
-        var configuration = HttpContext.RequestServices.GetService<IConfiguration>();
-        return configuration?.GetValue<bool>(audience == AccountAudience.Public
-            ? "Auth:EmailLogin:PublicEnabled"
-            : "Auth:EmailLogin:PlatformEnabled") == true;
-    }
+    private bool UsesEmailLogin(AccountAudience audience) =>
+        AccountEmailLogin.UsesEmail(HttpContext.RequestServices.GetService<IConfiguration>(), audience);
 
     private async Task<IActionResult> SignInAccountAsync(
         LoginViewModel model, AccountAudience audience, CancellationToken cancellationToken)
