@@ -1068,9 +1068,11 @@ public class AdminUsersControllerTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Deactivate_BindsManualAccountIdToTheGrantAndTheTarget(bool matching)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task Deactivate_BindsManualAccountIdToTheGrantAndTheTarget(bool matching, bool v2)
     {
         var (controller, provider, revoker) = Create();
         var user = await SeedUserAsync(provider, "account-id-deactivate");
@@ -1078,11 +1080,23 @@ public class AdminUsersControllerTests
         await TestGrants.AuthorizeAsync(provider, controller, MfaOperations.AdminDeactivate, user.Id,
             new Dictionary<string, string?> { ["confirmUserId"] = confirmation });
 
-        var result = await controller.Deactivate(user.Id, new AdminDeactivateRequest { ConfirmUserId = confirmation }, default);
+        var result = v2
+            ? await controller.DeactivateV2(user.Id, new AdminDeactivateV2Request(confirmation), default)
+            : await controller.Deactivate(user.Id, new AdminDeactivateRequest { ConfirmUserId = confirmation }, default);
 
         if (matching)
         {
-            Assert.Equal(UserStatus.Deleted, DetailOf(result).Status);
+            if (v2)
+            {
+                Assert.IsType<NoContentResult>(result);
+                Assert.DoesNotContain("userName", SingleAudit(provider).Detail);
+                var updated = await provider.GetRequiredService<UserService>().FindByIdAsync(user.Id);
+                Assert.Equal(UserStatus.Deleted, updated!.Status);
+            }
+            else
+            {
+                Assert.Equal(UserStatus.Deleted, DetailOf(result).Status);
+            }
             Assert.Equal([user.Id], revoker.RevokedUsers);
         }
         else

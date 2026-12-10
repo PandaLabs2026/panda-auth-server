@@ -44,6 +44,7 @@ internal static class BusinessInputLimits
                 switch (name.ToLowerInvariant())
                 {
                     case "id": case "userid": case "roleid": Text(name, text, Identifier); break;
+                    case "accountquery": Text(name, text, Identifier, true); break;
                     case "clientid": Text(name, text, ClientId); break;
                     case "query": case "username": case "actor": case "action":
                         Text(name, text, Name, true); break;
@@ -55,10 +56,18 @@ internal static class BusinessInputLimits
                 Profile(request.Email, request.Nickname);
                 Text("Password", request.Password, NewPassword);
                 break;
+            case AdminCreateUserV2Request request:
+                Text("Email", request.Email, Name, true);
+                Text("DisplayName", request.DisplayName, DisplayName);
+                break;
             case AdminEmailRecoveryRequest request: Text("NewEmail", request.NewEmail, Name, true); break;
             case AdminUserProfileRequest request: Profile(request.Email, request.Nickname); break;
             case AdminResetPasswordRequest request: Text("NewPassword", request.NewPassword, NewPassword); break;
-            case AdminDeactivateRequest request: Text("ConfirmUserName", request.ConfirmUserName, Name, true); break;
+            case AdminDeactivateRequest request:
+                Text("ConfirmUserName", request.ConfirmUserName, Name, true);
+                Text("ConfirmUserId", request.ConfirmUserId, Identifier);
+                break;
+            case AdminDeactivateV2Request request: Text("ConfirmUserId", request.ConfirmUserId, Identifier); break;
             case AdminUserRolesRequest request:
                 if (request.Roles is not null)
                     foreach (var role in request.Roles) Text("Roles", role, Name, true);

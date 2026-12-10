@@ -61,7 +61,7 @@ public sealed class ManagementUsersController(UserService userManager, Managemen
 
     [HttpGet("~" + PandaAuthMgmtApi.UsersV2Route)]
     public async Task<IActionResult> ListV2(
-        [FromQuery] string? query,
+        [FromQuery(Name = "query")] string? accountQuery,
         [FromQuery] int? page,
         [FromQuery] int? pageSize,
         [FromServices] PandaAuthDbContext db,
@@ -85,9 +85,9 @@ public sealed class ManagementUsersController(UserService userManager, Managemen
                     .Select(profile => profile.DisplayName).FirstOrDefault()
                 : null,
         });
-        if (!string.IsNullOrWhiteSpace(query))
+        if (!string.IsNullOrWhiteSpace(accountQuery))
         {
-            var input = query.Trim();
+            var input = accountQuery.Trim();
             var normalized = input.ToUpperInvariant();
             users = users.Where(row => row.User.Id == input
                 || (row.User.NormalizedEmail != null && row.User.NormalizedEmail.Contains(normalized))

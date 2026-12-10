@@ -100,6 +100,65 @@ public sealed class AdminUsersController(
         return Ok(new AdminPageResult<AdminUserSummary>(items, total, pageNumber, size));
     }
 
+    [HttpGet("~" + PandaAuthAdminApi.UsersV2)]
+    public async Task<IActionResult> ListV2(
+        [FromQuery(Name = "query")] string? accountQuery,
+        [FromQuery] UserStatus? status,
+        [FromQuery] int? page,
+        [FromQuery] int? pageSize,
+        [FromQuery] string? orderBy,
+        [FromQuery] string? order,
+        CancellationToken cancellationToken)
+    {
+        var pageNumber = Math.Max(page ?? 1, 1);
+        var size = Math.Clamp(pageSize ?? DefaultPageSize, 1, MaxPageSize);
+        var accounts = userManager.Users.AsNoTracking().Select(user => new
+        {
+            User = user,
+            DisplayName = db.UserProfiles.Where(profile => profile.UserId == user.Id)
+                .Select(profile => profile.DisplayName).FirstOrDefault(),
+        });
+        if (!string.IsNullOrWhiteSpace(accountQuery))
+        {
+            var input = accountQuery.Trim();
+            var normalized = userManager.NormalizeEmail(input)!;
+            accounts = accounts.Where(row => row.User.Id == input
+                || (row.User.NormalizedEmail != null && row.User.NormalizedEmail.Contains(normalized))
+                || (row.DisplayName != null && row.DisplayName.ToUpper().Contains(normalized)));
+        }
+        if (status is { } statusFilter)
+            accounts = accounts.Where(row => row.User.Status == statusFilter);
+
+        var ascending = string.Equals(order?.Trim(), "asc", StringComparison.OrdinalIgnoreCase);
+        var ordered = orderBy?.Trim().ToLowerInvariant() switch
+        {
+            "displayname" => ascending ? accounts.OrderBy(row => row.DisplayName) : accounts.OrderByDescending(row => row.DisplayName),
+            "email" => ascending ? accounts.OrderBy(row => row.User.NormalizedEmail) : accounts.OrderByDescending(row => row.User.NormalizedEmail),
+            _ => ascending ? accounts.OrderBy(row => row.User.CreatedAt) : accounts.OrderByDescending(row => row.User.CreatedAt),
+        };
+        var total = await accounts.CountAsync(cancellationToken);
+        var items = await ordered.ThenBy(row => row.User.Id)
+            .Skip(PaginationOffset.Calculate(pageNumber, size)).Take(size)
+            .Select(row => new AdminUserSummaryV2(
+                row.User.Id, row.User.Email, row.DisplayName, row.User.Status, row.User.CreatedAt))
+            .ToListAsync(cancellationToken);
+        return Ok(new AdminPageResult<AdminUserSummaryV2>(items, total, pageNumber, size));
+    }
+
+    [HttpPost("~" + PandaAuthAdminApi.UsersV2)]
+    public async Task<IActionResult> CreateV2([FromBody] AdminCreateUserV2Request? request, CancellationToken ct)
+    {
+        var result = await Create(request is null ? null : new AdminCreateUserRequest
+        {
+            Email = request.Email,
+            DisplayName = request.DisplayName,
+            ActivateByEmail = true,
+        }, ct);
+        return result is OkObjectResult { Value: AdminCreateUserResponse created }
+            ? Ok(new AdminCreateUserV2Response(created.Id, created.Email!))
+            : result;
+    }
+
     /// <summary>
     /// 建号：密码缺省时服务端生成合规随机密码（明文仅本次响应返回一次）。
     /// 需要八小时内任一 MFA；建的是别人的号，不存在把自己锁在门外的路径。
@@ -215,14 +274,24 @@ public sealed class AdminUsersController(
     }
 
     [HttpGet("{id}")]
-    public async Task<IActionResult> Detail(string id)
+    public Task<IActionResult> Detail(string id) => ReadDetailAsync(id, legacy: true);
+
+    [HttpGet("~" + PandaAuthAdminApi.UserV2Template)]
+    public Task<IActionResult> DetailV2(string id) => ReadDetailAsync(id, legacy: false);
+
+    private async Task<IActionResult> ReadDetailAsync(string id, bool legacy)
     {
         var user = await userManager.FindByIdAsync(id);
         if (user is null) return NotFound();
         var profile = await ReadProfileAsync(user.Id, HttpContext.RequestAborted);
         Response.Headers.ETag = ProfileETag(user, profile);
         Response.Headers.CacheControl = "no-store";
-        return Ok(await BuildDetailAsync(user, profile?.DisplayName));
+        if (legacy) return Ok(await BuildDetailAsync(user, profile?.DisplayName));
+        var roles = await userManager.GetRolesAsync(user);
+        return Ok(new AdminUserDetailV2(
+            user.Id, user.Email, user.EmailConfirmed, profile?.DisplayName, user.Status,
+            [.. roles], user.LockoutEnd, user.AccessFailedCount, user.TwoFactorEnabled,
+            user.RegisterChannel, user.CreatedAt, user.UpdatedAt));
     }
 
     /// <summary>冻结 / 解冻。幂等：状态未变化时不产生吊销与审计。冻结后该用户全部有效令牌即时吊销。</summary>
@@ -914,15 +983,31 @@ public sealed class AdminUsersController(
     /// 注销后账号无法登录、全部令牌吊销；本批无恢复端点（恢复属未来需求）。
     /// </summary>
     [HttpPost("{id}/deactivate")]
-    public async Task<IActionResult> Deactivate(
+    public Task<IActionResult> Deactivate(
         string id,
         [FromBody] AdminDeactivateRequest? request,
         CancellationToken cancellationToken)
     {
         if (request is { ConfirmUserId: not null, ConfirmUserName: not null })
-            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "仅接受一个账号确认值");
+            return Task.FromResult<IActionResult>(Problem(
+                statusCode: StatusCodes.Status400BadRequest, title: "仅接受一个账号确认值"));
         var byId = request?.ConfirmUserId is not null;
-        var confirmation = byId ? request?.ConfirmUserId : request?.ConfirmUserName;
+        return DeactivateAccountAsync(id, byId ? request?.ConfirmUserId : request?.ConfirmUserName,
+            byId, legacyResponse: true, cancellationToken);
+    }
+
+    [HttpPost("~" + PandaAuthAdminApi.UserDeactivateV2Template)]
+    public Task<IActionResult> DeactivateV2(string id, [FromBody] AdminDeactivateV2Request? request, CancellationToken ct)
+    {
+        if (!ModelState.IsValid) return Task.FromResult<IActionResult>(ValidationProblem(ModelState));
+        if (string.IsNullOrEmpty(request?.ConfirmUserId))
+            return Task.FromResult<IActionResult>(Problem(statusCode: StatusCodes.Status400BadRequest, title: "必须提供确认账号 ID"));
+        return DeactivateAccountAsync(id, request.ConfirmUserId, byId: true, legacyResponse: false, ct);
+    }
+
+    private async Task<IActionResult> DeactivateAccountAsync(
+        string id, string? confirmation, bool byId, bool legacyResponse, CancellationToken cancellationToken)
+    {
         var confirmationKey = byId ? "confirmUserId" : "confirmUserName";
         if (await MfaOperationGrantGate.ConsumeAsync(this, grants, securityEvents,
                 User.FindFirst(Claims.Subject)?.Value ?? string.Empty, MfaOperations.AdminDeactivate, id,
@@ -957,7 +1042,7 @@ public sealed class AdminUsersController(
 
         if (user.Status == UserStatus.Deleted)
         {
-            return Ok(await DetailOf(user));
+            return legacyResponse ? Ok(await DetailOf(user)) : NoContent();
         }
 
         var previous = user.Status;
@@ -972,19 +1057,21 @@ public sealed class AdminUsersController(
         }
 
         await sessionSecurity.RevokeUserAuthorizationsAsync(user.Id, cancellationToken: cancellationToken);
+        object details = legacyResponse
+            ? new { userName = user.UserName, from = previous.ToString() }
+            : new { from = previous.ToString() };
         await audit.RecordAsync(
-            AdminAuditing.Entry(User!, AdminAuditAction.UserDeactivate, "user", user.Id,
-                new { userName = user.UserName, from = previous.ToString() },
+            AdminAuditing.Entry(User!, AdminAuditAction.UserDeactivate, "user", user.Id, details,
                 HttpContext.Connection.RemoteIpAddress?.ToString()),
             cancellationToken);
         await securityEvents.RecordAsync(SecurityEventEntryFor(
             "user.deactivated", user.Id, new { from = previous.ToString() }), cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         logger.LogInformation(
-            "管理员 {Actor} 注销了用户 {UserId}（{UserName}）。",
-            User.FindFirst(Claims.Subject)?.Value, user.Id, user.UserName);
+            "管理员 {Actor} 注销了账号 {UserId}。",
+            User.FindFirst(Claims.Subject)?.Value, user.Id);
 
-        return Ok(await DetailOf(user));
+        return legacyResponse ? Ok(await DetailOf(user)) : NoContent();
     }
 
     /// <summary>

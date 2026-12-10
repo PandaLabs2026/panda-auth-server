@@ -38,14 +38,24 @@ public sealed class AdminTenantApplicationAdminsController(
     }
 
     [HttpGet(PandaAuthAdminApi.TenantApplicationAdminAccountsTemplate)]
-    public async Task<IActionResult> Accounts(string instanceKey, int? page, int? pageSize, CancellationToken ct)
+    public Task<IActionResult> Accounts(string instanceKey, int? page, int? pageSize, CancellationToken ct)
+        => ReadAccountsAsync(instanceKey, page, pageSize, legacy: true, ct);
+
+    [HttpGet(PandaAuthAdminApi.TenantApplicationAdminAccountsV2Template)]
+    public Task<IActionResult> AccountsV2(string instanceKey, int? page, int? pageSize, CancellationToken ct)
+        => ReadAccountsAsync(instanceKey, page, pageSize, legacy: false, ct);
+
+    private async Task<IActionResult> ReadAccountsAsync(string instanceKey, int? page, int? pageSize, bool legacy, CancellationToken ct)
     {
         if (!TryGetTenant(out var tenant)) return NotFound();
         if (Actor is not { } actor || !await grants.IsCurrentAdminAsync(actor, ct)) return Forbidden();
         if (!IsRegistered(instanceKey)) return NotFound();
 
-        return Ok(await grants.ListAdministratorsAsync(tenant, instanceKey, Math.Max(1, page ?? 1),
-            Math.Clamp(pageSize ?? AdminUsersController.DefaultPageSize, 1, AdminUsersController.MaxPageSize), ct));
+        var number = Math.Max(1, page ?? 1);
+        var size = Math.Clamp(pageSize ?? AdminUsersController.DefaultPageSize, 1, AdminUsersController.MaxPageSize);
+        return legacy
+            ? Ok(await grants.ListAdministratorsAsync(tenant, instanceKey, number, size, ct))
+            : Ok(await grants.ListAdministratorsV2Async(tenant, instanceKey, number, size, ct));
     }
 
     [HttpGet(PandaAuthAdminApi.TenantApplicationAdminOperationsTemplate)]
