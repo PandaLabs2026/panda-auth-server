@@ -13,7 +13,10 @@ public sealed class LoginViewModel
     public string Password { get; init; } = string.Empty;
 
     [HiddenInput]
-    public string? ReturnUrl { get; init; }
+    public string? ReturnUrl { get; set; }
+
+    [HiddenInput]
+    public string? Continuation { get; init; }
 }
 
 public sealed class ForgotPasswordViewModel

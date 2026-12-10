@@ -711,6 +711,9 @@ namespace PandaAuth.Server.Migrations
                     b.Property<string>("PasswordHash")
                         .HasColumnType("text");
 
+                    b.Property<long>("PlatformAccessVersion")
+                        .HasColumnType("bigint");
+
                     b.Property<int>("RegisterChannel")
                         .HasColumnType("integer");
 

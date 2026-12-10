@@ -1,0 +1,189 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Server.Infrastructure.Security.Mfa;
+using PandaAuth.Shared;
+using Xunit;
+
+namespace PandaAuth.Tests;
+
+public sealed class UnifiedAccountAdmissionTests
+{
+    private const string PublicClient = "unified-public";
+    private const string PlatformClient = "unified-platform";
+    private const string Scopes = "openid roles email offline_access";
+
+    [PostgresFact]
+    public async Task PlatformUserUsesSameSubjectInPublicAppWithoutPlatformPermissions()
+    {
+        await using var fixture = await CreateAsync();
+        await fixture.EnableTotpAsync();
+        using var browser = fixture.Browser();
+
+        var publicRequest = AuthorizeUrl(PublicClient);
+        using var challenge = await browser.GetAsync(publicRequest);
+        Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
+        Assert.StartsWith("/account/login?continuation=", challenge.Headers.Location!.OriginalString);
+        using var invalidContext = await browser.GetAsync("/account/login?continuation=invalid");
+        Assert.Equal(HttpStatusCode.BadRequest, invalidContext.StatusCode);
+
+        var publicTokens = await fixture.IssueAsync(browser, PublicClient, Scopes);
+        var publicIdentity = await GetUserInfoAsync(browser, publicTokens);
+        Assert.Equal(fixture.UserId, publicIdentity.GetProperty("sub").GetString());
+        Assert.Equal("security-admin@example.test", publicIdentity.GetProperty("email").GetString());
+        Assert.False(publicIdentity.TryGetProperty("role", out _));
+        var publicToken = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(
+            publicTokens.GetProperty("id_token").GetString());
+        Assert.False(publicToken.TryGetClaim(PandaAuthPublicRegistration.ResultClaim, out _));
+
+        using var platformChallenge = await browser.GetAsync(AuthorizeUrl(PlatformClient));
+        Assert.StartsWith("/account/login?", platformChallenge.Headers.Location!.PathAndQuery);
+        var platformTokens = await fixture.IssueAsync(browser, PlatformClient, Scopes);
+        var platformIdentity = await GetUserInfoAsync(browser, platformTokens);
+        Assert.Equal(fixture.UserId, platformIdentity.GetProperty("sub").GetString());
+        Assert.Equal(PandaAuthRoles.Admin, Assert.Single(platformIdentity.GetProperty("role").EnumerateArray()).GetString());
+    }
+
+    [PostgresFact]
+    public async Task PlatformGrantAndRevocationLeaveThePublicSessionAndIdentityIntact()
+    {
+        await using var fixture = await CreateAsync();
+        string targetId;
+        const string targetName = "unified-member";
+        using (var scope = fixture.Host.Services.CreateScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserService>();
+            var target = new PandaUser
+            {
+                UserName = targetName, Email = "unified-member@example.test",
+                EmailConfirmed = true, Audience = AccountAudience.Public,
+            };
+            Assert.True((await users.CreateAsync(target, fixture.AdminPassword)).Succeeded);
+            targetId = target.Id;
+        }
+
+        using var publicBrowser = fixture.Browser();
+        using var platformBrowser = fixture.Browser();
+        using var adminBrowser = fixture.Browser();
+        var publicTokens = await fixture.IssueAsync(publicBrowser, PublicClient, Scopes, userName: targetName);
+        await AssertPlatformCookieMissingAsync(publicBrowser);
+
+        await fixture.EnableTotpAsync();
+        await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience);
+        var admin = await fixture.IssueAsync(adminBrowser, PandaAuthAdminApi.ClientId, Scopes + " " + PandaAuthAdminApi.Scope);
+        var path = PandaAuthAdminApi.UserPlatformAccess(targetId);
+        using (var noGrant = await SetPlatformAccessAsync(true))
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, noGrant.StatusCode);
+            Assert.True(noGrant.Headers.Contains(MfaOperationGrantGate.GrantRequiredHeader));
+        }
+
+        await ChangeAsync(true);
+        var platformTokens = await fixture.IssueAsync(platformBrowser, PlatformClient, Scopes, userName: targetName);
+        Assert.Equal(targetId, (await GetUserInfoAsync(platformBrowser, platformTokens)).GetProperty("sub").GetString());
+
+        await ChangeAsync(false);
+        await AssertPlatformCookieMissingAsync(platformBrowser);
+        using (var invalid = await RefreshAsync(platformBrowser, PlatformClient, platformTokens))
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.Equal(targetId, (await GetUserInfoAsync(publicBrowser, publicTokens)).GetProperty("sub").GetString());
+        using (var refreshed = await RefreshAsync(publicBrowser, PublicClient, publicTokens))
+            Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
+
+        await ChangeAsync(true);
+        using var stillInvalid = await RefreshAsync(platformBrowser, PlatformClient, platformTokens);
+        Assert.Equal(HttpStatusCode.BadRequest, stillInvalid.StatusCode);
+
+        async Task ChangeAsync(bool enabled)
+        {
+            await using (var db = fixture.Context())
+            {
+                var factor = await db.TotpFactors.SingleAsync(row => row.UserId == fixture.UserId);
+                // The test makes multiple operations within a single TOTP timestep.
+                factor.LastAcceptedTimeStep = null;
+                await db.SaveChangesAsync();
+            }
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/admin-api/mfa-grants");
+            request.Headers.Authorization = Bearer(admin);
+            request.Content = JsonContent.Create(new
+            {
+                operation = MfaOperations.AdminSetPlatformAccess, targetId,
+                parameters = new { enabled = enabled ? "true" : "false" },
+                totpCode = fixture.CurrentTotpCode(),
+                currentPassword = fixture.AdminPassword,
+            });
+            using var issued = await adminBrowser.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, issued.StatusCode);
+            var grant = (await issued.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("grantId").GetGuid();
+            using var changed = await SetPlatformAccessAsync(enabled, grant);
+            Assert.Equal(HttpStatusCode.OK, changed.StatusCode);
+        }
+
+        async Task<HttpResponseMessage> SetPlatformAccessAsync(bool enabled, Guid? grant = null)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Put, path);
+            request.Headers.Authorization = Bearer(admin);
+            if (grant is { } id) request.Headers.Add(MfaOperationGrantGate.GrantHeader, id.ToString());
+            request.Content = JsonContent.Create(new { enabled });
+            return await adminBrowser.SendAsync(request);
+        }
+    }
+
+    private static async Task<SecurityProtocolFixture> CreateAsync()
+    {
+        var fixture = await SecurityProtocolFixture.CreateAsync(
+            settings: new Dictionary<string, string> { [AccountAdmission.UnifiedConfigurationKey] = "true" });
+        try
+        {
+            await fixture.RegisterClientAsync(PublicClient, publicClient: true);
+            await fixture.RegisterClientAsync(PlatformClient);
+            return fixture;
+        }
+        catch
+        {
+            await fixture.DisposeAsync();
+            throw;
+        }
+    }
+
+    private static string AuthorizeUrl(string client) =>
+        "/connect/authorize?client_id=" + client +
+        "&redirect_uri=http%3A%2F%2Flocalhost%2Fcallback&response_type=code&scope=openid" +
+        "&state=unified-state&nonce=unified-nonce&code_challenge_method=S256&code_challenge=" + new string('a', 43);
+
+    private static async Task AssertPlatformCookieMissingAsync(HttpClient browser)
+    {
+        using var response = await browser.GetAsync(AuthorizeUrl(PlatformClient) + "&prompt=none");
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Contains("error=login_required", response.Headers.Location!.OriginalString);
+    }
+
+    private static AuthenticationHeaderValue Bearer(JsonElement tokens) =>
+        new("Bearer", tokens.GetProperty("access_token").GetString());
+
+    private static async Task<JsonElement> GetUserInfoAsync(HttpClient browser, JsonElement tokens)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+        request.Headers.Authorization = Bearer(tokens);
+        using var response = await browser.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return await response.Content.ReadFromJsonAsync<JsonElement>();
+    }
+
+    private static async Task<HttpResponseMessage> RefreshAsync(HttpClient browser, string client, JsonElement tokens)
+    {
+        using var form = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["client_id"] = client,
+            ["client_secret"] = SecurityProtocolFixture.Secret,
+            ["grant_type"] = "refresh_token",
+            ["refresh_token"] = tokens.GetProperty("refresh_token").GetString()!,
+        });
+        return await browser.PostAsync("/connect/token", form);
+    }
+}

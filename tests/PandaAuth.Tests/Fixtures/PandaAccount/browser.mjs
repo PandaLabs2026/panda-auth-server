@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const [gatewayPort, pin] = process.argv.slice(2);
+const [gatewayPort, pin, platformSubject] = process.argv.slice(2);
 const chrome = process.env.PANDA_ACCOUNT_TEST_CHROMIUM;
 assert(chrome && /^\d+$/.test(gatewayPort) && pin, 'Supply isolated Chromium, gateway and certificate pin');
 const fixture = await mkdtemp(join(tmpdir(), 'account-browser-joint-'));
@@ -114,6 +114,39 @@ try {
   });
   await command('Network.enable');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
+  if (platformSubject) {
+    await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=%2Fme%2Fmy-apps' });
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
+      location.pathname === "/account/login" && new URLSearchParams(location.search).has("continuation")`), 'unified public sign-in');
+    const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
+    assert(password, 'Platform fixture credentials are missing');
+    await fill('input[name=UserName]', 'security-admin');
+    await fill('input[name=Password]', password);
+    await submit('input[name=UserName]');
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === "/me/my-apps" &&
+      fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
+      'PandaAccount session with the original platform subject');
+    const catalogue = await evaluate('fetch("/me/api/my-apps").then(r => r.ok && r.json())');
+    assert(catalogue?.apps?.some(app => app.id === 'bamboo'), 'Authenticated account catalogue did not include Bamboo');
+    const { cookies } = await command('Network.getCookies', { urls: [issuer + '/connect/authorize'] });
+    assert(cookies.some(cookie => cookie.name === 'PandaAuth.PublicLogin.v1'));
+    assert(!cookies.some(cookie => cookie.name === 'PandaAuth.Login.v2'));
+  } else {
+    await registerAndSubscribe();
+  }
+} catch (error) {
+  console.error(network.join("\n"));
+  throw error;
+} finally {
+  socket?.close();
+  await new Promise(resolve => {
+    if (browser.exitCode !== null || browser.signalCode !== null) resolve();
+    else { browser.once('exit', resolve); browser.kill(); }
+  });
+  await rm(fixture, { recursive: true, force: true, maxRetries: 4 });
+}
+
+async function registerAndSubscribe() {
   await navigate('/me/login');
   await submit('form[action="/me/register"]');
   await fill('input[name=Email]', 'account-browser-joint@example.test');
@@ -226,14 +259,4 @@ try {
   await waitFor(() => evaluate(`Array.from(document.querySelectorAll("#apps tr")).some(
     row => row.innerText.includes("browser-admin-app") && row.innerText.includes("已上架"))`), 'published application');
   console.log('Real public registration and zero-value subscription plus platform operator order review and publication verified.');
-} catch (error) {
-  console.error(network.join("\n"));
-  throw error;
-} finally {
-  socket?.close();
-  await new Promise(resolve => {
-    if (browser.exitCode !== null || browser.signalCode !== null) resolve();
-    else { browser.once('exit', resolve); browser.kill(); }
-  });
-  await rm(fixture, { recursive: true, force: true, maxRetries: 4 });
 }

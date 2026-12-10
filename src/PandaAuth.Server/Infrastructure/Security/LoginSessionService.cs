@@ -31,17 +31,18 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     public Task<LoginOutcome> CheckPasswordSignInAsync(PandaUser user, string password, bool lockoutOnFailure)
         => users.VerifyLoginAsync(user, password, lockoutOnFailure);
 
-    public async Task SignInAsync(HttpContext context, PandaUser user, bool isPersistent)
+    public async Task SignInAsync(HttpContext context, PandaUser user, bool isPersistent, AccountAudience? audience = null)
     {
-        var principal = await BuildPrincipalAsync(user, method: null);
-        await context.SignInAsync(SchemeFor(user.Audience), principal, new AuthenticationProperties { IsPersistent = isPersistent });
+        var sessionAudience = audience ?? user.Audience;
+        var principal = await BuildPrincipalAsync(user, sessionAudience, method: null);
+        await context.SignInAsync(SchemeFor(sessionAudience), principal, new AuthenticationProperties { IsPersistent = isPersistent });
     }
 
     /// <summary>
     /// 登录路径 MFA 挑战成功后的签入：会话自诞生起携带 MFA 事实（Method/VerifiedAt），
     /// 不经过「先签入再 MarkMfaAsync 轮换」的两步窗口。
     /// </summary>
-    public async Task SignInWithMfaAsync(HttpContext context, PandaUser user, string method)
+    public async Task SignInWithMfaAsync(HttpContext context, PandaUser user, string method, AccountAudience? audience = null)
     {
         // RecoveryCode 自 AUTH-DELIVERY-002 起可作为登录挑战的完成方式（Passkey 退役后的
         // 存量账号自救通道）：签入的 amr=recovery_code 只满足普通写操作窗，高风险操作
@@ -50,8 +51,9 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         {
             throw new ArgumentOutOfRangeException(nameof(method));
         }
-        var principal = await BuildPrincipalAsync(user, method);
-        await context.SignInAsync(SchemeFor(user.Audience), principal, new AuthenticationProperties { IsPersistent = false });
+        var sessionAudience = audience ?? user.Audience;
+        var principal = await BuildPrincipalAsync(user, sessionAudience, method);
+        await context.SignInAsync(SchemeFor(sessionAudience), principal, new AuthenticationProperties { IsPersistent = false });
     }
 
     internal static string SchemeFor(AccountAudience audience) => audience switch
@@ -61,12 +63,13 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         _ => throw new ArgumentOutOfRangeException(nameof(audience)),
     };
 
-    private async Task<ClaimsPrincipal> BuildPrincipalAsync(PandaUser user, string? method)
+    private async Task<ClaimsPrincipal> BuildPrincipalAsync(PandaUser user, AccountAudience audience, string? method)
     {
         // Fetch again after optimistic retries; never issue a ticket from stale account state.
         var current = await users.ReloadAsync(user.Id);
         if (current is null || current.Status != UserStatus.Active ||
-            current.SecurityStamp != user.SecurityStamp || current.Audience != user.Audience)
+            current.SecurityStamp != user.SecurityStamp || !Allows(current, audience) ||
+            (audience == AccountAudience.Platform && current.PlatformAccessVersion != user.PlatformAccessVersion))
             throw new InvalidOperationException("Account changed during sign-in.");
         var claims = new List<Claim>
         {
@@ -77,14 +80,19 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             new(AuthenticatedAtClaim, clock.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)),
             new(PandaAuthClaims.SsoSessionId, Guid.NewGuid().ToString("N")),
         };
+        if (audience == AccountAudience.Platform)
+            claims.Add(AccountAdmission.PlatformVersionClaim(current));
         if (method is not null)
         {
             claims.Add(new Claim(MfaClaimTypes.Method, method));
             claims.Add(new Claim(MfaClaimTypes.VerifiedAt,
                 clock.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)));
         }
-        return new ClaimsPrincipal(new ClaimsIdentity(claims, SchemeFor(current.Audience)));
+        return new ClaimsPrincipal(new ClaimsIdentity(claims, SchemeFor(audience)));
     }
+
+    internal bool Allows(PandaUser user, AccountAudience audience) =>
+        AccountAdmission.Allows(user, audience, configuration);
 
     public async Task SignOutAsync(HttpContext context, string scheme = Scheme)
     {
@@ -96,10 +104,13 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         await context.SignOutAsync(scheme);
     }
 
-    public async Task SignInForMfaReconfigurationAsync(HttpContext context, PandaUser user)
+    public async Task SignInForMfaReconfigurationAsync(HttpContext context, PandaUser user, AccountAudience? audience = null)
     {
         var current = await users.ReloadAsync(user.Id);
-        if (current is null || current.Status != UserStatus.Active || !current.TwoFactorEnabled)
+        var sessionAudience = audience ?? user.Audience;
+        if (current is null || current.Status != UserStatus.Active || !current.TwoFactorEnabled ||
+            current.SecurityStamp != user.SecurityStamp || !Allows(current, sessionAudience) ||
+            (sessionAudience == AccountAudience.Platform && current.PlatformAccessVersion != user.PlatformAccessVersion))
             throw new InvalidOperationException("MFA reconfiguration is not required.");
         var principal = new ClaimsPrincipal(new ClaimsIdentity(
         [
@@ -108,6 +119,9 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             new Claim(PandaAuthClaims.SecurityVersion, AccountSecurityVersion.From(current)),
             new Claim(PandaAuthClaims.SsoSessionId, Guid.NewGuid().ToString("N")),
         ], ReconfigurationScheme));
+        ((ClaimsIdentity)principal.Identity!).AddClaim(sessionAudience == AccountAudience.Public
+            ? new Claim(AccountAdmission.PublicLoginContextClaim, "true", ClaimValueTypes.Boolean)
+            : AccountAdmission.PlatformVersionClaim(current));
         await context.SignInAsync(ReconfigurationScheme, principal,
             new AuthenticationProperties { IsPersistent = false, AllowRefresh = false });
     }
@@ -170,12 +184,15 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         var userId = principal.FindFirstValue(ClaimTypes.NameIdentifier) ?? principal.FindFirstValue("sub");
         var stamp = principal.FindFirstValue(StampClaim);
         var user = await users.FindByIdAsync(userId ?? string.Empty);
-        var expectedAudience = context.Scheme.Name == PublicScheme
-            ? AccountAudience.Public
-            : AccountAudience.Platform;
-        if (user is null || user.Status != UserStatus.Active || user.Audience != expectedAudience ||
+        var expectedAudience = context.Scheme.Name == PublicScheme ||
+            (context.Scheme.Name == ReconfigurationScheme && principal.HasClaim(AccountAdmission.PublicLoginContextClaim, "true"))
+            ? AccountAudience.Public : AccountAudience.Platform;
+        var configuration = context.HttpContext.RequestServices.GetService<IConfiguration>();
+        if (user is null || user.Status != UserStatus.Active ||
+            !AccountAdmission.Allows(user, expectedAudience, configuration) ||
             string.IsNullOrEmpty(user.SecurityStamp) || user.SecurityStamp != stamp ||
-            !AccountSecurityVersion.Matches(principal, user))
+            !AccountSecurityVersion.Matches(principal, user) ||
+            (expectedAudience == AccountAudience.Platform && !AccountAdmission.MatchesPlatformVersion(user, principal)))
         {
             context.RejectPrincipal();
             await context.HttpContext.SignOutAsync(context.Scheme.Name);

@@ -55,8 +55,12 @@ public sealed class AccountVerificationService(
     PandaAuthDbContext db,
     UserService users,
     IEmailSender emailSender,
-    TimeProvider clock)
+    TimeProvider clock,
+    IConfiguration? configuration = null)
 {
+    private bool Allows(PandaUser user, AccountAudience audience) =>
+        AccountAdmission.Allows(user, audience, configuration);
+
     public const int TokenTtlMinutes = 20;
     public const int MaxAttempts = 5;
 
@@ -229,7 +233,7 @@ public sealed class AccountVerificationService(
                 cancellationToken) >= 5)
             return AccountVerificationResult.Success();
         var user = await users.FindByEmailAsync(email);
-        var eligible = user is { Status: UserStatus.Active, EmailConfirmed: true } && user.Audience == audience;
+        var eligible = user is { Status: UserStatus.Active, EmailConfirmed: true } && Allows(user, audience);
         var token = NewToken();
         // Supersede every previous proof for this target in the issuance transaction.
         var previous = await db.PasswordResetRequests
@@ -288,7 +292,7 @@ public sealed class AccountVerificationService(
 
             var user = await users.FindByIdAsync(candidate.SubjectId);
             if (user is null || user.Status != UserStatus.Active || !user.EmailConfirmed ||
-                user.Audience != audience || user.NormalizedEmail != normalizedTarget)
+                !Allows(user, audience) || user.NormalizedEmail != normalizedTarget)
                 return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
             // Two independently issued proofs can race. A successful reset consumes all outstanding
@@ -312,7 +316,7 @@ public sealed class AccountVerificationService(
 
             var user = await users.FindByIdAsync(candidate.SubjectId);
             if (user is null || user.Status != UserStatus.Active || !user.EmailConfirmed ||
-                user.Audience != audience || user.NormalizedEmail != normalizedTarget)
+                !Allows(user, audience) || user.NormalizedEmail != normalizedTarget)
                 return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
             var outstanding = await db.PasswordResetRequests

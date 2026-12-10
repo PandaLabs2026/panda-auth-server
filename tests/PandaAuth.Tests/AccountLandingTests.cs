@@ -73,7 +73,7 @@ public class AccountLandingTests
         var loginGet = Controller(provider);
         loginGet.ControllerContext.HttpContext = requestContext;
         loginGet.TempData = new TempDataDictionary(requestContext, tempData);
-        var view = Assert.IsType<ViewResult>(loginGet.Login(returnUrl: null));
+        var view = Assert.IsType<ViewResult>(await loginGet.Login(returnUrl: null));
         Assert.Equal("已安全退出。", Assert.IsType<string>(view.ViewData["Notice"]));
     }
 
@@ -81,14 +81,14 @@ public class AccountLandingTests
     [InlineData("/connect/authorize?client_id=portal-web", "/connect/authorize?client_id=portal-web")]
     [InlineData(null, "/me/")]
     [InlineData("https://evil.example/callback", "/me/")]
-    public void AuthenticatedLoginGet_ContinuesLocalReturnUrl_OrLandsOnMe(string? returnUrl, string expected)
+    public async Task AuthenticatedLoginGet_ContinuesLocalReturnUrl_OrLandsOnMe(string? returnUrl, string expected)
     {
         using var provider = TestUserStoreHost.Create();
         var controller = Controller(provider);
         controller.ControllerContext.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(
             [new Claim(ClaimTypes.NameIdentifier, "landing-user")], LoginSessionService.Scheme));
 
-        var redirect = Assert.IsType<LocalRedirectResult>(controller.Login(returnUrl));
+        var redirect = Assert.IsType<LocalRedirectResult>(await controller.Login(returnUrl));
 
         // 本地 returnUrl 续走（SSO 授权续走），缺失或外站值一律落 /me/，绝不再回登录表单或 /。
         Assert.Equal(expected, redirect.Url);

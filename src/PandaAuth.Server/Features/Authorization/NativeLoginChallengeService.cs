@@ -94,7 +94,7 @@ internal sealed class NativeLoginChallengeService(
         if (policyRevision is not null)
             return new(NativeLoginStatus.Verified, User: verified, PasswordOnlyPolicyRevision: policyRevision);
 
-        var pending = new PendingUser(verified.Id, AccountSecurityVersion.From(verified));
+        var pending = new PendingUser(verified.Id, AccountSecurityVersion.From(verified), verified.PlatformAccessVersion);
         var value = JsonSerializer.SerializeToUtf8Bytes(pending);
         var challenge = await challenges.CreateAsync(Purpose, binding.StorageKey, value, Lifetime, ct);
         return new(NativeLoginStatus.TotpRequired, challenge);
@@ -174,12 +174,13 @@ internal sealed class NativeLoginChallengeService(
     private bool Matches(NativeLoginBinding binding, PandaUser? user, PendingUser pending)
         => user is { Status: UserStatus.Active, EmailConfirmed: true, SecurityStamp.Length: > 0 }
             && AllowsSubject(binding, user.Id)
-            && string.Equals(AccountSecurityVersion.From(user), pending.SecurityVersion, StringComparison.Ordinal);
+            && string.Equals(AccountSecurityVersion.From(user), pending.SecurityVersion, StringComparison.Ordinal)
+            && user.PlatformAccessVersion == pending.PlatformAccessVersion;
 
     private bool AllowsSubject(NativeLoginBinding binding, string subject)
         => binding.ResourceRevision is null ? settings.AllowsSubject(subject, configuration)
             : settings.DedicatedResource is { } resource && resource.IsCurrent(configuration)
                 && (!resource.RequirePilotSubjectAdmission || settings.AllowsSubject(subject, configuration));
 
-    private sealed record PendingUser(string UserId, string SecurityVersion);
+    private sealed record PendingUser(string UserId, string SecurityVersion, long PlatformAccessVersion = 0);
 }

@@ -28,14 +28,30 @@ public sealed class AccountController(
     private static readonly PandaUser DummyUser = new();
 
     [HttpGet("login")]
-    public IActionResult Login(string? returnUrl = null) =>
-        LoginPage(returnUrl, User.Identity?.IsAuthenticated == true, "/me/");
+    public async Task<IActionResult> Login(string? returnUrl = null, string? continuation = null)
+    {
+        if (continuation is null)
+            return LoginPage(returnUrl, User.Identity?.IsAuthenticated == true, "/me/");
+
+        if (ReadPublicContinuation(continuation) is not { } publicReturnUrl)
+            return BadRequest();
+        return LoginPage(publicReturnUrl,
+            (await HttpContext.AuthenticateAsync(LoginSessionService.PublicScheme)).Succeeded, "/public/me/", continuation);
+    }
 
     [HttpGet("public/login")]
     public async Task<IActionResult> PublicLogin(string? returnUrl = null) =>
         LoginPage(returnUrl, (await HttpContext.AuthenticateAsync(LoginSessionService.PublicScheme)).Succeeded, "/public/me/");
 
-    private IActionResult LoginPage(string? returnUrl, bool authenticated, string home)
+    private string? ReadPublicContinuation(string continuation)
+    {
+        if (!AccountAdmission.IsUnified(HttpContext.RequestServices.GetService<IConfiguration>()))
+            return null;
+        var returnUrl = PublicLoginContinuation.Read(HttpContext, continuation);
+        return Url.IsLocalUrl(returnUrl) ? returnUrl : null;
+    }
+
+    private IActionResult LoginPage(string? returnUrl, bool authenticated, string home, string? continuation = null)
     {
         // 已认证用户访问登录页：继续本地 returnUrl（SSO 授权续走）或落到账户中心 /me/。
         // auth 源根路径被 Caddy 指回 /account/login——无此重定向会让「登录成功」的用户
@@ -51,13 +67,23 @@ public sealed class AccountController(
             ViewData["Notice"] = notice;
         }
 
-        return View(nameof(Login), new LoginViewModel { ReturnUrl = returnUrl });
+        return View(nameof(Login), new LoginViewModel { ReturnUrl = returnUrl, Continuation = continuation });
     }
 
     [HttpPost("login")]
     [ValidateAntiForgeryToken]
-    public Task<IActionResult> Login(LoginViewModel model, CancellationToken cancellationToken) =>
-        SignInAccountAsync(model, AccountAudience.Platform, cancellationToken);
+    public Task<IActionResult> Login(LoginViewModel model, CancellationToken cancellationToken)
+    {
+        if (model.Continuation is null)
+            return SignInAccountAsync(model, AccountAudience.Platform, cancellationToken);
+        if (ReadPublicContinuation(model.Continuation) is not { } returnUrl)
+            return Task.FromResult<IActionResult>(BadRequest());
+
+        // Only the protected value may supply the public authorization return URL.
+        ModelState.Remove(nameof(LoginViewModel.ReturnUrl));
+        model.ReturnUrl = returnUrl;
+        return SignInAccountAsync(model, AccountAudience.Public, cancellationToken);
+    }
 
     [HttpPost("public/login")]
     [ValidateAntiForgeryToken]
@@ -93,7 +119,7 @@ public sealed class AccountController(
         }
 
         var user = await userManager.FindByNameAsync(normalizedUserName);
-        if (user?.Audience != audience) user = null;
+        if (user is not null && !signInManager.Allows(user, audience)) user = null;
         var succeeded = false;
         PandaUser? signedInUser = null;
         string? failureReason = "user_not_found";
@@ -121,7 +147,7 @@ public sealed class AccountController(
                 // 因子时清标志自愈，按正常（挑战/直登）路径继续；无因子才进重配置流。
                 if (mfa is null || !await mfa.HasVerifiableFactorAsync(result.User.Id, cancellationToken))
                 {
-                    await signInManager.SignInForMfaReconfigurationAsync(HttpContext, result.User);
+                    await signInManager.SignInForMfaReconfigurationAsync(HttpContext, result.User, audience);
                     return LocalRedirect("/account/mfa/user/reconfigure");
                 }
 
@@ -169,20 +195,21 @@ public sealed class AccountController(
         if (mode == TenantTotpMode.Required && !hasFactor)
         {
             loginMfaChallenges!.IssueEnrollment(HttpContext, verifiedUser.Id, verifiedUser.SecurityStamp!,
-                SafeReturnUrl(model.ReturnUrl), revision);
+                SafeReturnUrl(model.ReturnUrl), revision, audience, verifiedUser.PlatformAccessVersion);
             if (decision is not null) await decision.CommitAsync(cancellationToken);
             return LocalRedirect("/account/mfa/enroll");
         }
 
         if (hasFactor && loginMfaChallenges is not null)
         {
-            loginMfaChallenges.Issue(HttpContext, verifiedUser.Id, verifiedUser.SecurityStamp ?? "");
+            loginMfaChallenges.Issue(HttpContext, verifiedUser.Id, verifiedUser.SecurityStamp ?? "", audience,
+                verifiedUser.PlatformAccessVersion, SafeReturnUrl(model.ReturnUrl));
             await RecordSecurityEventAsync("login.mfa_challenge_required", verifiedUser.Id, cancellationToken);
             if (decision is not null) await decision.CommitAsync(cancellationToken);
             return Redirect($"/account/mfa/challenge?returnUrl={Uri.EscapeDataString(SafeReturnUrl(model.ReturnUrl))}");
         }
 
-        await signInManager.SignInAsync(HttpContext, verifiedUser, isPersistent: false);
+        await signInManager.SignInAsync(HttpContext, verifiedUser, isPersistent: false, audience);
         if (decision is not null) await decision.CommitAsync(cancellationToken);
         return LocalRedirect(SafeReturnUrl(model.ReturnUrl));
 

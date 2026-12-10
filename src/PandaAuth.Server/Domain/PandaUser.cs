@@ -28,6 +28,8 @@ public sealed class PandaUser
     public bool LockoutEnabled { get; set; } = true;
     public DateTimeOffset? LockoutEnd { get; set; }
     public int AccessFailedCount { get; set; }
+    // The persisted Audience values double as the platform grant under unified admission.
+    public long PlatformAccessVersion { get; set; }
     public AccountAudience Audience { get; set; } = AccountAudience.Platform;
     public UserStatus Status { get; set; } = UserStatus.Active;
     public RegisterChannel RegisterChannel { get; set; } = RegisterChannel.Password;

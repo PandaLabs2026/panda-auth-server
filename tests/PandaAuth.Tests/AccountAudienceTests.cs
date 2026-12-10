@@ -28,6 +28,19 @@ public sealed class AccountAudienceTests
         Assert.Equal(allowed, AccountAdmission.Allows(account, client));
     }
 
+    [Theory]
+    [InlineData(AccountAudience.Platform, AccountAudience.Public, true)]
+    [InlineData(AccountAudience.Platform, AccountAudience.Platform, true)]
+    [InlineData(AccountAudience.Public, AccountAudience.Public, true)]
+    [InlineData(AccountAudience.Public, AccountAudience.Platform, false)]
+    [InlineData((AccountAudience)99, AccountAudience.Public, false)]
+    [InlineData(AccountAudience.Platform, null, false)]
+    public void UnifiedAdmissionRecognizesPlatformAccessAsAnAdditionalGrant(
+        AccountAudience account, AccountAudience? client, bool allowed)
+    {
+        Assert.Equal(allowed, AccountAdmission.Allows(account, client, unified: true));
+    }
+
     [Fact]
     public void LegacyAccountDefaultsToPlatform()
     {

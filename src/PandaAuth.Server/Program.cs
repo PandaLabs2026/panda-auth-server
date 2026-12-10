@@ -332,6 +332,8 @@ static async Task RunServerAsync(string[] args)
                 {
                     context.Claims.Remove(NativeLoginRoute.PilotRevisionClaim);
                     context.Claims.Remove(NativeResourceClient.RevisionClaim);
+                    context.Claims.Remove(AccountAdmission.PlatformAccessVersionClaim);
+                    context.Claims.Remove(AccountAdmission.PublicLoginContextClaim);
                     return ValueTask.CompletedTask;
                 }).SetOrder(OpenIddict.Server.OpenIddictServerHandlers.Introspection.AttachApplicationClaims.Descriptor.Order + 500));
 

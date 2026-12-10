@@ -195,7 +195,8 @@ internal static class NativeLoginRoute
         if (result is { Status: NativeLoginStatus.Verified, User: { } user })
         {
             var admission = http.RequestServices.GetRequiredService<AccountAdmission>();
-            if (!await admission.AllowsAsync(user, protocol.ClientId, ct))
+            var audience = await admission.ResolveAsync(protocol.ClientId, ct);
+            if (audience is null || !admission.Allows(user, audience))
                 return Json(http, 400, new { error = Errors.AccessDenied });
 
             var now = clock.GetUtcNow().ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
@@ -210,7 +211,7 @@ internal static class NativeLoginRoute
                     new Claim(MfaClaimTypes.VerifiedAt, now),
                 ]);
             authorization.ControllerContext = new ControllerContext { HttpContext = http };
-            var principal = await authorization.CreatePrincipalAsync(user, protocol.GetScopes(), authenticated);
+            var principal = await authorization.CreatePrincipalAsync(user, protocol.GetScopes(), authenticated, audience: audience.Value);
             if (pending.Binding.ResourceRevision is not null)
             {
                 var configuration = http.RequestServices.GetRequiredService<IConfiguration>();
