@@ -74,7 +74,6 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         var claims = new List<Claim>
         {
             new(ClaimTypes.NameIdentifier, current.Id),
-            new(ClaimTypes.Name, current.UserName ?? current.Id),
             new(StampClaim, current.SecurityStamp ?? ""),
             new(PandaAuthClaims.SecurityVersion, AccountSecurityVersion.From(current)),
             new(AuthenticatedAtClaim, clock.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)),
@@ -154,7 +153,7 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         }
 
         var identity = new ClaimsIdentity(ticket.Principal.Claims.Where(claim =>
-            claim.Type is not MfaClaimTypes.Method and not MfaClaimTypes.VerifiedAt), Scheme);
+            claim.Type is not ClaimTypes.Name and not MfaClaimTypes.Method and not MfaClaimTypes.VerifiedAt), Scheme);
         identity.AddClaim(new Claim(MfaClaimTypes.Method, method));
         identity.AddClaim(new Claim(MfaClaimTypes.VerifiedAt,
             clock.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)));

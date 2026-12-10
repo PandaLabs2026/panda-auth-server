@@ -56,6 +56,37 @@ public class LoginCookieTests
     }
 
     [Fact]
+    public async Task NewAndRotatedCookiesUseTheSameStableIdentityWithoutALegacyName()
+    {
+        using var provider = TestUserStoreHost.Create();
+        var user = new PandaUser { UserName = "legacy-session-label" };
+        Assert.True((await provider.GetRequiredService<UserService>().CreateAsync(user, "Fixture!Password123")).Succeeded);
+        const string scheme = LoginSessionService.Scheme;
+        var format = provider.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<Microsoft.AspNetCore.Authentication.Cookies.CookieAuthenticationOptions>>()
+            .Get(scheme).TicketDataFormat;
+        var issued = await IssueAsync(provider, user);
+        var ticket = format.Unprotect(issued[(scheme.Length + 1)..])!;
+        Assert.Null(ticket.Principal.Identity!.Name);
+
+        var identity = new System.Security.Claims.ClaimsIdentity(ticket.Principal.Claims, scheme);
+        identity.AddClaim(new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Name, "old-cookie-label"));
+        var oldCookie = scheme + "=" + format.Protect(new AuthenticationTicket(
+            new System.Security.Claims.ClaimsPrincipal(identity), ticket.Properties, scheme));
+        using var scope = provider.CreateScope();
+        var context = Context(scope.ServiceProvider, oldCookie);
+        Assert.True((await context.AuthenticateAsync(scheme)).Succeeded);
+        await scope.ServiceProvider.GetRequiredService<LoginSessionService>().MarkMfaAsync(context, MfaClaimTypes.Totp);
+
+        var rotated = context.Response.Headers.SetCookie.Single()!.Split(';')[0];
+        var principal = format.Unprotect(rotated[(scheme.Length + 1)..])!.Principal;
+        Assert.Null(principal.Identity!.Name);
+        Assert.Equal(user.Id, principal.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value);
+        Assert.Equal(ticket.Principal.FindFirst(PandaAuthClaims.SsoSessionId)?.Value,
+            principal.FindFirst(PandaAuthClaims.SsoSessionId)?.Value);
+        Assert.Equal(MfaClaimTypes.Totp, principal.FindFirst(MfaClaimTypes.Method)?.Value);
+    }
+
+    [Fact]
     public async Task LegacyCookieWithoutSharedIdentity_RequiresFreshLogin()
     {
         using var provider = TestUserStoreHost.Create();

@@ -482,8 +482,10 @@ public class CredentialControllerTests
         }
     }
 
-    [PostgresFact]
-    public async Task EmailActivation_RequiresAntiforgeryAndDoesNotIssueLoginCookie()
+    [PostgresTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EmailActivation_RequiresAntiforgeryAndDoesNotIssueLoginCookie(bool hasLegacyName)
     {
         const string email = "activate@example.test";
         const string start = "/account/activate";
@@ -505,6 +507,16 @@ public class CredentialControllerTests
             };
             Assert.True((await users.CreateAsync(account, "Temporary!Password123")).Succeeded);
             subject = account.Id;
+            if (!hasLegacyName)
+            {
+                await using var transitional = fixture.Context();
+                await transitional.Users.Where(user => user.Id == subject).ExecuteUpdateAsync(update => update
+                    .SetProperty(user => user.UserName, (string?)null)
+                    .SetProperty(user => user.NormalizedUserName, (string?)null));
+                // A distinct historical account may have null legacy values too.
+                transitional.Users.Add(new PandaUser());
+                await transitional.SaveChangesAsync();
+            }
         }
         using var browser = fixture.Browser();
         using (var noCsrf = await browser.PostAsync(start, PublicRegistrationProtocolTests.Form(("Email", email))))
@@ -533,6 +545,8 @@ public class CredentialControllerTests
         using var verification = fixture.Host.Services.CreateScope();
         var store = verification.ServiceProvider.GetRequiredService<UserService>();
         var user = (await store.FindByIdAsync(subject))!;
+        Assert.Equal(hasLegacyName ? email : null, user.UserName);
+        Assert.Equal(hasLegacyName ? email.ToUpperInvariant() : null, user.NormalizedUserName);
         Assert.True(user.EmailConfirmed);
         Assert.False(user.EmailActivationPending);
         Assert.True(await store.CheckPasswordAsync(user, "Activated!Pass123"));

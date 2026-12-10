@@ -59,7 +59,7 @@ public class UserService(
 
     public async Task<AccountResult> CreateAsync(PandaUser user, string? password = null)
     {
-        var validation = await ValidateAsync(user);
+        var validation = await ValidateAsync(user, requireLegacyName: true);
         if (!validation.Succeeded) return validation;
         if (password is not null)
         {
@@ -73,7 +73,7 @@ public class UserService(
 
     public async Task<AccountResult> UpdateAsync(PandaUser user)
     {
-        var validation = await ValidateAsync(user);
+        var validation = await ValidateAsync(user, requireLegacyName: false);
         if (!validation.Succeeded) return validation;
         // 只读查找已改 AsNoTracking：同一作用域内「已附着旧实例 → 再更新新取的游离实例」会撞键
         // （IdentityMap 冲突）。不可用 Detach 让旧实例出局——Detach 会级联分离其依赖实体，
@@ -102,16 +102,19 @@ public class UserService(
         return result;
     }
 
-    private async Task<AccountResult> ValidateAsync(PandaUser user)
+    private async Task<AccountResult> ValidateAsync(PandaUser user, bool requireLegacyName)
     {
-        if (string.IsNullOrWhiteSpace(user.UserName) || user.UserName.Length > 256 ||
-            user.UserName.Any(c => !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._@+".Contains(c)))
+        // A rollback release can update accounts created with the transitional schema's null legacy columns.
+        if ((requireLegacyName || user.UserName is not null) &&
+            (string.IsNullOrWhiteSpace(user.UserName) || user.UserName.Length > 256 ||
+             user.UserName.Any(c => !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._@+".Contains(c))))
             return AccountResult.Fail("InvalidUserName", "User name contains invalid characters.");
         if (user.Email?.Length > 256)
             return AccountResult.Fail("InvalidEmail", "Email is too long.");
         user.NormalizedUserName = Normalize(user.UserName);
         user.NormalizedEmail = Normalize(user.Email);
-        if (await db.Users.AnyAsync(x => x.Id != user.Id && x.NormalizedUserName == user.NormalizedUserName))
+        if (user.NormalizedUserName is not null &&
+            await db.Users.AnyAsync(x => x.Id != user.Id && x.NormalizedUserName == user.NormalizedUserName))
             return AccountResult.Fail("DuplicateUserName", "User name is already taken.");
         if (user.NormalizedEmail is not null &&
             await db.Users.AnyAsync(x => x.Id != user.Id && x.NormalizedEmail == user.NormalizedEmail))
