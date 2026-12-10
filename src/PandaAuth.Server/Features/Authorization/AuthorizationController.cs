@@ -368,7 +368,10 @@ public sealed class AuthorizationController(
             return UserinfoError(Errors.InvalidToken);
         }
         var presenters = principal.GetPresenters();
-        if (presenters.Contains(FirstPartyClients.OasisWeb, StringComparer.Ordinal)
+        var config = HttpContext.RequestServices.GetService<IConfiguration>();
+        var currentEmailClient = presenters.Any(presenter =>
+            IncludesClient(config?["Profile:CurrentVerifiedEmailClients"], presenter));
+        if ((currentEmailClient || presenters.Contains(FirstPartyClients.OasisWeb, StringComparer.Ordinal))
             && (presenters.Length != 1 || !AccountSecurityVersion.Matches(principal, user)))
             return UserinfoError(Errors.InvalidToken);
         var response = new Dictionary<string, object?>
@@ -384,16 +387,18 @@ public sealed class AuthorizationController(
 
         if (principal.HasScope(Scopes.Email))
         {
-            var email = principal.GetClaim(Claims.Email);
+            var email = currentEmailClient
+                ? (user.EmailConfirmed ? user.Email : null)
+                : principal.GetClaim(Claims.Email);
             if (!string.IsNullOrEmpty(email))
             {
                 response[Claims.Email] = email;
+                if (currentEmailClient) response[Claims.EmailVerified] = true;
             }
         }
 
         if (principal.HasScope(Scopes.Profile) && presenters.Length == 1)
         {
-            var config = HttpContext.RequestServices.GetService<IConfiguration>();
             var presenter = presenters[0];
             if (IncludesClient(config?["Profile:AccountPresentationClients"], presenter))
             {
