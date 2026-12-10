@@ -80,12 +80,13 @@ are development defaults, not production port assignments.
 
 本入口不注册 API 目标授权、Worker/Helper、mTLS/签名身份，也不证明真实人类登录、配置消费或最终验收；这些仍在原 OrgConfig 首批部署/真实使用批次完成。
 
-## PandaAccount client provisioning
+## Browser client provisioning
 
 Run `--register-public-web-client-only` with private configuration under `Auth:PublicWebClientRegistration` and the existing migration identity. The command checks the database name and requires the schema to be current. It creates or matches the client's exact configuration.
 
 - Set `Kind=account-center` for the public Web client and register the exact login and logout callbacks under `https://auth.pandacloud.cc/public/me/`. Set `AllowAccountCenterRegistration=true` at initial provisioning if this client is eligible to offer registration after launch approval. Keep `Auth:PublicRegistration:Enabled` disabled until that approval.
 - Set `Kind=account-admin` and `ClientId=panda-account-admin-web` for platform login. The exact callbacks are `https://auth.pandacloud.cc/account-admin/callback/pandaauth` and `https://auth.pandacloud.cc/account-admin/callback/logout/pandaauth`. This client requires PKCE and cannot initiate public registration.
+- Set `Kind=product-login` for products that admit existing public accounts. The registration requires authorization code with PKCE, enables profile, email, refresh and revocation, and keeps public signup disabled for that client. Set the exact HTTPS login and logout URLs on the same origin. The logout URL may be the origin root.
 
 The optional PandaAccount browser fixture (`-p:PandaAccountBrowserJoint=true`) can also verify two real product status providers. Configure the isolated Account Server to query both providers with their own credentials. Set `ACCOUNT_TEST_STATUS_TOKEN` for the Web BFF and `PANDA_ACCOUNT_TEST_STATUS_CONTROL` to a loopback fixture that accepts `POST /open-bamboo`, `POST /open-drive`, and `POST /stop-drive`. These fixture requests carry the new synthetic account's subject in JSON. Use them to change only the isolated product stores and to stop the isolated Drive service.
 

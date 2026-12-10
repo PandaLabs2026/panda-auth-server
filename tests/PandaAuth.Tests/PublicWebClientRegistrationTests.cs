@@ -1,9 +1,19 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.IdentityModel.JsonWebTokens;
 using Npgsql;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Configuration;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
 using Xunit;
@@ -57,6 +67,109 @@ public sealed class PublicWebClientRegistrationTests
         configuration[section + "IntrospectionSecret"] = secret + "-conflict";
         Assert.Equal(2, await Run());
         Assert.DoesNotContain(secret, output.ToString());
+    }
+
+    [PostgresTheory]
+    [InlineData("product-login", "https://product.example.test/", 0)]
+    [InlineData("product-login", "https://another.example.test/", 2)]
+    [InlineData("product", "https://product.example.test/", 2)]
+    public async Task RegistersInvitationOnlyBrowserClientsWithRefreshAndExactLogout(
+        string kind, string logout, int result)
+    {
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
+        {
+            [PublicRegistrationController.EnabledConfiguration] = "true",
+        });
+        const string section = "Auth:PublicWebClientRegistration:";
+        const string clientId = "fixture-invitation-web";
+        const string login = "https://product.example.test/signin-oidc";
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
+            ["ConnectionStrings:Migration"] = fixture.ConnectionString,
+            [section + "Enabled"] = "true",
+            [section + "Kind"] = kind,
+            [section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
+            [section + "ClientId"] = clientId,
+            [section + "ClientSecret"] = SecurityProtocolFixture.Secret,
+            [section + "RedirectUri"] = login,
+            [section + "PostLogoutRedirectUri"] = logout,
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Development, DisableDefaults = true,
+        }).Environment;
+        Task<int> Run() => PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.Argument], configuration, environment, TextWriter.Null);
+
+        Assert.Equal(result, await Run());
+        await using var scope = fixture.Host.Services.CreateAsyncScope();
+        var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        var client = await applications.FindByClientIdAsync(clientId);
+        if (result != 0)
+        {
+            Assert.Null(client);
+            return;
+        }
+
+        Assert.Equal(0, await Run());
+        Assert.NotNull(client);
+        Assert.Equal(login, Assert.Single(await applications.GetRedirectUrisAsync(client)));
+        Assert.Equal(logout, Assert.Single(await applications.GetPostLogoutRedirectUrisAsync(client)));
+        Assert.Contains(Requirements.Features.ProofKeyForCodeExchange, await applications.GetRequirementsAsync(client));
+        var properties = await applications.GetPropertiesAsync(client);
+        Assert.Equal("public", properties[AccountAdmission.AudienceProperty].GetString());
+        Assert.False(properties[AccountAdmission.RegistrationProperty].GetBoolean());
+        var permissions = await applications.GetPermissionsAsync(client);
+        Assert.Contains(Permissions.GrantTypes.RefreshToken, permissions);
+        Assert.Contains(Permissions.Scopes.Profile, permissions);
+        Assert.Contains(Permissions.Endpoints.Revocation, permissions);
+        Assert.Contains(Permissions.Prefixes.Scope + Scopes.OfflineAccess, permissions);
+        Assert.DoesNotContain(Permissions.Scopes.Roles, permissions);
+        Assert.DoesNotContain(Permissions.GrantTypes.ClientCredentials, permissions);
+
+        var user = new PandaUser
+        {
+            UserName = "existing-public-account", Email = "existing-public@example.test",
+            Audience = AccountAudience.Public, EmailConfirmed = true,
+        };
+        var users = scope.ServiceProvider.GetRequiredService<UserService>();
+        Assert.True((await users.CreateAsync(user, fixture.AdminPassword)).Succeeded);
+
+        using var browser = fixture.Browser();
+        const string requestedScopes = "openid profile email offline_access";
+        var tokens = await fixture.IssueAsync(browser, clientId, requestedScopes,
+            callbackUri: new Uri(login), userName: user.UserName);
+        using var userInfo = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+        userInfo.Headers.Authorization = new AuthenticationHeaderValue("Bearer", tokens.GetProperty("access_token").GetString());
+        using var infoResponse = await browser.SendAsync(userInfo);
+        infoResponse.EnsureSuccessStatusCode();
+        var info = await infoResponse.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(user.Id, info.GetProperty("sub").GetString());
+        Assert.Equal(user.Email, info.GetProperty("email").GetString());
+        var identity = new JsonWebToken(tokens.GetProperty("id_token").GetString());
+        Assert.True(identity.GetPayloadValue<bool>(Claims.EmailVerified));
+
+        using var refresh = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["client_id"] = clientId, ["client_secret"] = SecurityProtocolFixture.Secret,
+            ["grant_type"] = GrantTypes.RefreshToken, ["refresh_token"] = tokens.GetProperty("refresh_token").GetString()!,
+        });
+        using var refreshed = await browser.PostAsync("/connect/token", refresh);
+        refreshed.EnsureSuccessStatusCode();
+
+        using var freshBrowser = fixture.Browser();
+        var registration = QueryHelpers.AddQueryString("/connect/authorize", new Dictionary<string, string?>
+        {
+            ["client_id"] = clientId, ["redirect_uri"] = login, ["response_type"] = "code",
+            ["scope"] = requestedScopes, ["state"] = "invitation-state", ["nonce"] = "invitation-nonce",
+            ["code_challenge_method"] = "S256",
+            ["code_challenge"] = WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(new string('a', 43)))),
+            [PandaAuthPublicRegistration.IntentParameter] = PandaAuthPublicRegistration.IntentValue,
+        });
+        using var denied = await freshBrowser.GetAsync(registration);
+        Assert.Equal(HttpStatusCode.Redirect, denied.StatusCode);
+        Assert.Equal(Errors.InvalidRequest, QueryHelpers.ParseQuery(denied.Headers.Location!.Query)["error"].ToString());
     }
 
     [PostgresTheory]
