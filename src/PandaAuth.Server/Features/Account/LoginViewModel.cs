@@ -5,7 +5,7 @@ namespace PandaAuth.Server.Features.Account;
 
 public sealed class LoginViewModel
 {
-    [Required(ErrorMessage = "请输入用户名。")]
+    [Required(ErrorMessage = "请输入登录账号。")]
     public string UserName { get; init; } = string.Empty;
 
     [Required(ErrorMessage = "请输入密码。")]

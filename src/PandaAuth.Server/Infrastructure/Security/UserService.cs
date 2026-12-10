@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -44,6 +45,15 @@ public class UserService(
         var normalized = Normalize(email);
         return db.Users.SingleOrDefaultAsync(x => x.NormalizedEmail == normalized);
     }
+    internal Task<PandaUser?> FindByVerifiedEmailAsync(string email, CancellationToken cancellationToken)
+    {
+        if (email.Length is 0 or > 256 || !new EmailAddressAttribute().IsValid(email))
+            return Task.FromResult<PandaUser?>(null);
+        var normalized = NormalizeEmail(email);
+        return db.Users.AsNoTracking().SingleOrDefaultAsync(
+            user => user.EmailConfirmed && user.NormalizedEmail == normalized, cancellationToken);
+    }
+
     public Task<PandaUser?> GetUserAsync(ClaimsPrincipal principal)
         => FindByIdAsync(principal.FindFirstValue(ClaimTypes.NameIdentifier) ?? principal.FindFirstValue("sub") ?? "");
 

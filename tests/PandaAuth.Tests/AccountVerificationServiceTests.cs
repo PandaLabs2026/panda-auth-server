@@ -130,7 +130,7 @@ public class AccountVerificationServiceTests
         Assert.Equal(AccountVerificationPurpose.EmailConfirmation, row.Purpose);
         Assert.Equal(user.Id, row.SubjectId);
         Assert.Equal("USER@EXAMPLE.COM", row.NormalizedTarget);
-        Assert.Equal(VerificationHasher.TokenHash(token), row.TokenHash);
+        Assert.Equal(VerificationHasher.TokenHash($"{token}:{user.SecurityStamp}"), row.TokenHash);
         Assert.NotEqual(token, row.TokenHash);
         Assert.Equal(host.Time.Now.AddMinutes(AccountVerificationService.TokenTtlMinutes), row.ExpiresAt);
         Assert.DoesNotContain(token, row.GetType().GetProperties()
@@ -303,6 +303,29 @@ public class AccountVerificationServiceTests
         var token = host.Email.TakeToken();
         Assert.True((await service.ConsumeEmailChangeAsync(user.Id, "new@example.com", token)).Succeeded);
         Assert.Equal("new@example.com", (await users.FindByIdAsync(user.Id))!.Email);
+    }
+
+    [Fact]
+    public async Task PasswordResetProofIssuedBeforeAnEmailRoundTripStaysInvalid()
+    {
+        await using var host = CreateHost();
+        var user = await SeedUserAsync(host.Provider);
+        using var scope = host.Provider.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
+
+        await service.BeginPasswordResetAsync("user@example.com");
+        var reset = host.Email.TakeToken();
+        await service.BeginEmailChangeAsync(user.Id, "new@example.com");
+        Assert.True((await service.ConsumeEmailChangeAsync(
+            user.Id, "new@example.com", host.Email.TakeToken())).Succeeded);
+        await service.BeginEmailChangeAsync(user.Id, "user@example.com");
+        Assert.True((await service.ConsumeEmailChangeAsync(
+            user.Id, "user@example.com", host.Email.TakeToken())).Succeeded);
+
+        var outcome = await service.ConsumePasswordResetAsync(
+            "user@example.com", reset, "NewStrong!Pass456");
+        Assert.False(outcome.Succeeded);
+        Assert.Equal(AccountVerificationError.InvalidOrExpiredToken, outcome.Error);
     }
 
     [Fact]

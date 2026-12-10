@@ -252,10 +252,10 @@ public sealed class CredentialController(
             return StatusCode(409, new { error = "session_changed" });
         var oldEmail = user.Email;
         var outcome = await verification.ConsumeEmailChangeAsync(
-            user.Id, model.NewEmail, model.Token, cancellationToken);
+            user.Id, model.NewEmail, model.Token, cancellationToken,
+            beforeCommit: (userId, token) =>
+                sessionSecurity.RevokeUserAuthorizationsAsync(userId, cancellationToken: token));
         if (!outcome.Succeeded) return CredentialPanelError(model, "token_invalid", "令牌错误、已使用或已过期。");
-        // Verification has committed the credential change. A closed tab cannot cancel revocation.
-        await sessionSecurity.RevokeUserAuthorizationsAsync(user.Id, cancellationToken: CancellationToken.None);
         await signInManager.SignOutAsync(HttpContext);
         if (!string.IsNullOrWhiteSpace(oldEmail))
         {

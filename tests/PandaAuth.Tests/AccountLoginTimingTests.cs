@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Account;
@@ -32,6 +33,73 @@ public class AccountLoginTimingTests
         Assert.Equal(429, result.StatusCode);
         Assert.Equal("60", controller.Response.Headers["Retry-After"]);
         Assert.Equal(1, hasher.VerifyCalls);
+    }
+
+    [Theory]
+    [InlineData(AccountAudience.Public, false, true, false, "legacy")]
+    [InlineData(AccountAudience.Public, true, false, true, "email")]
+    [InlineData(AccountAudience.Platform, true, false, false, "legacy")]
+    [InlineData(AccountAudience.Platform, false, true, true, "email")]
+    [InlineData(AccountAudience.Public, true, false, false, null)]
+    public async Task Login_UsesOnlyTheConfiguredIdentifierForItsAudience(
+        AccountAudience audience, bool publicEmail, bool platformEmail, bool confirmedEmail, string? subject)
+    {
+        var hasher = new RecordingPasswordHasher();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:EmailLogin:PublicEnabled"] = publicEmail.ToString(),
+            ["Auth:EmailLogin:PlatformEnabled"] = platformEmail.ToString(),
+        }).Build();
+        using var provider = TestUserStoreHost.Create(passwordHasher: hasher, configuration: configuration);
+        var users = provider.GetRequiredService<UserService>();
+        var credentials = UnknownUser(" shared@example.com ");
+        Assert.True((await users.CreateAsync(new PandaUser
+        {
+            Id = "legacy", Audience = audience, UserName = "shared@example.com",
+            Email = "legacy@example.com", EmailConfirmed = true,
+        }, credentials.Password)).Succeeded);
+        Assert.True((await users.CreateAsync(new PandaUser
+        {
+            Id = "email", Audience = audience, UserName = "different-username",
+            Email = "SHARED@example.com", EmailConfirmed = confirmedEmail,
+        }, credentials.Password)).Succeeded);
+
+        var controller = TestUserStoreHost.CreateAccountController(provider, hasher);
+        var emailMode = audience == AccountAudience.Public ? publicEmail : platformEmail;
+        controller.Request.Path = audience == AccountAudience.Public
+            ? (emailMode ? "/account/public/login/email" : "/account/public/login")
+            : (emailMode ? "/account/login/email" : "/account/login");
+        var result = audience == AccountAudience.Public
+            ? await controller.PublicLogin(credentials, CancellationToken.None)
+            : await controller.Login(credentials, CancellationToken.None);
+
+        var audit = await provider.GetRequiredService<PandaAuthDbContext>().LoginLogs.SingleAsync();
+        Assert.Equal(subject, audit.UserId);
+        Assert.Equal(subject is not null, audit.Succeeded);
+        Assert.Equal(1, hasher.VerifyCalls);
+        if (subject is null)
+            Assert.IsType<ViewResult>(result);
+        else
+            Assert.IsType<LocalRedirectResult>(result);
+    }
+
+    [Theory]
+    [InlineData(true, "/account/login")]
+    [InlineData(false, "/account/login/email")]
+    public async Task FormFromAnotherLoginMode_IsRejectedWithoutUsingEitherIdentifier(bool enabled, string path)
+    {
+        var hasher = new RecordingPasswordHasher();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:EmailLogin:PlatformEnabled"] = enabled.ToString(),
+        }).Build();
+        using var provider = TestUserStoreHost.Create(passwordHasher: hasher, configuration: configuration);
+        var controller = TestUserStoreHost.CreateAccountController(provider, hasher);
+        controller.Request.Path = path;
+
+        Assert.IsType<BadRequestResult>(await controller.Login(UnknownUser(), CancellationToken.None));
+        Assert.Equal(0, hasher.VerifyCalls);
+        Assert.Empty(provider.GetRequiredService<PandaAuthDbContext>().LoginLogs);
     }
 
     private static LoginViewModel UnknownUser(string userName = "ghost-user") => new()
