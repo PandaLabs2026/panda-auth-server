@@ -16,10 +16,10 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
     internal const string EnabledConfiguration = "Auth:PublicRegistration:Enabled";
 
     [HttpGet]
-    public IActionResult Index(string? intent)
+    public async Task<IActionResult> Index(string? intent, CancellationToken ct)
     {
         NoStore();
-        var transaction = Resolve(intent);
+        var transaction = await ResolveAsync(intent, ct);
         return transaction is null
             ? BadRequest()
             : Page(transaction, new PublicRegistrationForm { Intent = intent! });
@@ -30,7 +30,7 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
     public async Task<IActionResult> Send(PublicRegistrationForm form, CancellationToken ct)
     {
         NoStore();
-        var transaction = Resolve(form.Intent);
+        var transaction = await ResolveAsync(form.Intent, ct);
         if (transaction is null)
             return BadRequest();
 
@@ -52,7 +52,7 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
     public async Task<IActionResult> Complete(PublicRegistrationForm form, CancellationToken ct)
     {
         NoStore();
-        var transaction = Resolve(form.Intent);
+        var transaction = await ResolveAsync(form.Intent, ct);
         if (transaction is null || form.Challenge is not { } challenge)
             return BadRequest();
 
@@ -90,15 +90,17 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
         return View("PublicRegistration", form);
     }
 
-    private PublicRegistrationIntent? Resolve(string? protectedIntent)
+    private async Task<PublicRegistrationIntent?> ResolveAsync(string? protectedIntent, CancellationToken ct)
     {
         if (!configuration.GetValue<bool>(EnabledConfiguration) || string.IsNullOrEmpty(protectedIntent))
             return null;
 
         try
         {
-            return JsonSerializer.Deserialize<PublicRegistrationIntent>(
+            var intent = JsonSerializer.Deserialize<PublicRegistrationIntent>(
                 protection.CreateProtector(IntentPurpose).ToTimeLimitedDataProtector().Unprotect(protectedIntent));
+            var admission = HttpContext.RequestServices.GetRequiredService<AccountAdmission>();
+            return intent is not null && await admission.AllowsRegistrationAsync(intent.ClientId, ct) ? intent : null;
         }
         catch (Exception exception) when (exception is CryptographicException or JsonException)
         {

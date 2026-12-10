@@ -4,7 +4,7 @@ using PandaAuth.Server.Domain;
 
 namespace PandaAuth.Server.Infrastructure.Security;
 
-internal sealed class AccountAdmission(IOpenIddictApplicationManager applications)
+internal sealed class AccountAdmission(IOpenIddictApplicationManager applications, IConfiguration configuration)
 {
     internal const string RegistrationProperty = "panda_public_registration";
     internal const string AudienceProperty = "panda_account_audience";
@@ -17,6 +17,12 @@ internal sealed class AccountAdmission(IOpenIddictApplicationManager application
 
     internal async Task<bool> AllowsRegistrationAsync(string clientId, CancellationToken cancellationToken)
     {
+        var allowlist = configuration["Auth:PublicRegistration:ClientAllowlist"];
+        if (allowlist is not null &&
+            !allowlist.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                .Contains(clientId, StringComparer.Ordinal))
+            return false;
+
         var client = await applications.FindByClientIdAsync(clientId, cancellationToken);
         if (client is null)
             return false;
