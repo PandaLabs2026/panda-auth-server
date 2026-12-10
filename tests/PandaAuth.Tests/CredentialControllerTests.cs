@@ -1,3 +1,4 @@
+using PandaAuth.Server.Infrastructure.Security.Mfa;
 using System.Security.Claims;
 using System.Collections.Concurrent;
 using System.Net;
@@ -368,6 +369,117 @@ public class CredentialControllerTests
 
         Assert.Equal(409, Assert.IsType<ObjectResult>(result).StatusCode);
         Assert.Empty(sender.Messages);
+    }
+
+    [PostgresFact]
+    public async Task AssistedEmailRecoveryRequiresAnAddressBoundAdminGrantAndRevokesTheOldToken()
+    {
+        const string oldEmail = "original@example.test";
+        const string newEmail = "recovered@example.test";
+        const string name = "recover-target";
+        const string route = "/account/recover-email";
+        const string relyingParty = "recovery-relying-party";
+        var sender = new StubEmailSender();
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
+            services.AddSingleton<IEmailSender>(sender));
+
+        string subject;
+        string? passwordHash;
+        using (var setup = fixture.Host.Services.CreateScope())
+        {
+            var users = setup.ServiceProvider.GetRequiredService<UserService>();
+            var user = new PandaUser { UserName = name, Email = oldEmail, EmailConfirmed = true };
+            Assert.True((await users.CreateAsync(user, fixture.AdminPassword)).Succeeded);
+            subject = user.Id;
+            passwordHash = user.PasswordHash;
+        }
+
+        await fixture.RegisterClientAsync(relyingParty);
+        using var userBrowser = fixture.Browser();
+        var existing = await fixture.IssueAsync(userBrowser, relyingParty, "openid email", userName: name);
+        await fixture.EnableTotpAsync();
+        await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience);
+        using var adminBrowser = fixture.Browser();
+        var admin = await fixture.IssueAsync(adminBrowser, PandaAuthAdminApi.ClientId,
+            "openid roles " + PandaAuthAdminApi.Scope);
+        using (var denied = await RequestRecoveryAsync(null))
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+            var required = await denied.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.True(required.GetProperty("passwordRequired").GetBoolean());
+        }
+        Assert.Empty(sender.Messages);
+
+        var wrongGrant = await IssueGrantAsync("someone-else@example.test");
+        using (var denied = await RequestRecoveryAsync(wrongGrant))
+            Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.Empty(sender.Messages);
+
+        var grant = await IssueGrantAsync(newEmail);
+        using (var issued = await RequestRecoveryAsync(grant))
+            Assert.Equal(HttpStatusCode.NoContent, issued.StatusCode);
+        Assert.True(sender.Messages.TryDequeue(out var mail));
+        Assert.Equal(newEmail, mail.Email);
+        var proof = Assert.Single(Regex.Matches(mail.Body, @"[0-9a-f]{32}\.[A-Za-z0-9_-]{43}")).Value;
+        await using (var before = fixture.Context())
+        {
+            var persisted = await before.Users.SingleAsync(item => item.Id == subject);
+            Assert.Equal(oldEmail, persisted.Email);
+            Assert.Equal(passwordHash, persisted.PasswordHash);
+        }
+
+        using var recipient = fixture.Browser();
+        using (var noCsrf = await recipient.PostAsync(route,
+            PublicRegistrationProtocolTests.Form(("NewEmail", newEmail), ("Proof", proof))))
+            Assert.Equal(HttpStatusCode.BadRequest, noCsrf.StatusCode);
+        using var form = await recipient.GetAsync(route);
+        var html = await form.Content.ReadAsStringAsync();
+        using var complete = await recipient.PostAsync(route, PublicRegistrationProtocolTests.Form(("NewEmail", newEmail),
+            ("Proof", proof), ("__RequestVerificationToken", PublicRegistrationProtocolTests.Field(html, "__RequestVerificationToken"))));
+        Assert.Equal(HttpStatusCode.Redirect, complete.StatusCode);
+        if (complete.Headers.TryGetValues("Set-Cookie", out var cookies))
+            Assert.DoesNotContain(cookies, cookie => cookie.StartsWith(LoginSessionService.Scheme + "=", StringComparison.Ordinal));
+
+        using var userInfo = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+        userInfo.Headers.Authorization = new("Bearer", existing.GetProperty("access_token").GetString());
+        using (var revoked = await userBrowser.SendAsync(userInfo))
+            Assert.Equal(HttpStatusCode.Unauthorized, revoked.StatusCode);
+        await using var after = fixture.Context();
+        var recovered = await after.Users.SingleAsync(item => item.Id == subject);
+        Assert.Equal(newEmail, recovered.Email);
+        Assert.Equal(passwordHash, recovered.PasswordHash);
+        Assert.True(recovered.EmailConfirmed);
+        Assert.True(sender.Messages.TryDequeue(out var notice));
+        Assert.Equal(oldEmail, notice.Email);
+
+        async Task<Guid> IssueGrantAsync(string address)
+        {
+            await using (var db = fixture.Context())
+            {
+                var factor = await db.TotpFactors.SingleAsync(item => item.UserId == fixture.UserId);
+                factor.LastAcceptedTimeStep = null;
+                await db.SaveChangesAsync();
+            }
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/admin-api/mfa-grants");
+            request.Headers.Authorization = new("Bearer", admin.GetProperty("access_token").GetString());
+            request.Content = JsonContent.Create(new
+            {
+                operation = MfaOperations.AdminRecoverEmail, targetId = subject, parameters = new { newEmail = address },
+                totpCode = fixture.CurrentTotpCode(), currentPassword = fixture.AdminPassword,
+            });
+            using var response = await adminBrowser.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("grantId").GetGuid();
+        }
+
+        async Task<HttpResponseMessage> RequestRecoveryAsync(Guid? grant)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, PandaAuthAdminApi.UserEmailRecovery(subject));
+            request.Headers.Authorization = new("Bearer", admin.GetProperty("access_token").GetString());
+            if (grant is { } id) request.Headers.Add(MfaOperationGrantGate.GrantHeader, id.ToString());
+            request.Content = JsonContent.Create(new { newEmail });
+            return await adminBrowser.SendAsync(request);
+        }
     }
 
     [PostgresFact]

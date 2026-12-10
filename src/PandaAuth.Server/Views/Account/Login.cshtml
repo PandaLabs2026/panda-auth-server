@@ -32,4 +32,5 @@
     {
         <p class="footnote"><a href="/account/activate@(Model.ReturnUrl is { Length: > 0 } ? $"?returnUrl={Uri.EscapeDataString(Model.ReturnUrl)}" : "")">激活管理员创建的账号</a></p>
     }
+    <p class="footnote"><a href="/account/recover-email">验证恢复邮箱</a></p>
 </form>

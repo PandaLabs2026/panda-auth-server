@@ -700,6 +700,36 @@ public sealed class AdminUsersController(
         return Ok(sessions);
     }
 
+    [HttpPost("{id}/email-recovery")]
+    public async Task<IActionResult> RequestEmailRecovery(string id, [FromBody] AdminEmailRecoveryRequest? request,
+        [FromServices] AccountVerificationService verification, CancellationToken cancellationToken)
+    {
+        if (!AdminApiAuthorization.HasValidMfa(User)) return AdminApiAuthorization.MfaRequired();
+        if (!ModelState.IsValid) return ValidationProblem(ModelState);
+        var email = request?.NewEmail?.Trim();
+        if (string.IsNullOrEmpty(email) || !new EmailAddressAttribute().IsValid(email))
+            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "请输入有效的新邮箱");
+
+        var actorId = User.FindFirst(Claims.Subject)?.Value ?? string.Empty;
+        if (string.Equals(id, actorId, StringComparison.Ordinal))
+            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "请由另一位管理员发起恢复");
+
+        if (await MfaOperationGrantGate.ConsumeAsync(this, grants, securityEvents,
+                actorId, MfaOperations.AdminRecoverEmail, id,
+                new Dictionary<string, string?> { ["newEmail"] = email }, cancellationToken) is { } denied)
+            return denied;
+
+        var result = await verification.BeginAssistedEmailRecoveryAsync(id, email, cancellationToken);
+        if (result.Error == AccountVerificationError.DeliveryUnavailable)
+            return Problem(statusCode: StatusCodes.Status503ServiceUnavailable, title: "暂时无法发送恢复邮件");
+        if (!result.Succeeded)
+            return Problem(statusCode: StatusCodes.Status409Conflict, title: "无法发起恢复，请核对账号和新邮箱");
+
+        await audit.RecordAsync(AdminAuditing.Entry(User!, AdminAuditAction.UserEmailRecoveryRequested,
+            "user", id, new { channel = "email" }, HttpContext.Connection.RemoteIpAddress?.ToString()), cancellationToken);
+        return NoContent();
+    }
+
     [HttpPatch("{id}/profile")]
     public async Task<IActionResult> UpdateProfile(
         string id,

@@ -93,3 +93,15 @@ public sealed class ConfirmEmailChangeViewModel
     [HiddenInput]
     public string? ReturnUrl { get; init; }
 }
+
+public sealed class AssistedEmailRecoveryViewModel
+{
+    [Required]
+    [EmailAddress]
+    [StringLength(256)]
+    public string NewEmail { get; init; } = string.Empty;
+
+    [Required]
+    [StringLength(76, MinimumLength = 76)]
+    public string Proof { get; init; } = string.Empty;
+}

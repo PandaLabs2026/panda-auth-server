@@ -55,6 +55,7 @@ internal static class BusinessInputLimits
                 Profile(request.Email, request.Nickname);
                 Text("Password", request.Password, NewPassword);
                 break;
+            case AdminEmailRecoveryRequest request: Text("NewEmail", request.NewEmail, Name, true); break;
             case AdminUserProfileRequest request: Profile(request.Email, request.Nickname); break;
             case AdminResetPasswordRequest request: Text("NewPassword", request.NewPassword, NewPassword); break;
             case AdminDeactivateRequest request: Text("ConfirmUserName", request.ConfirmUserName, Name, true); break;
@@ -107,6 +108,9 @@ internal static class BusinessInputLimits
             case ChangeEmailViewModel model:
                 Text("NewEmail", model.NewEmail, Name, true);
                 Text("ReturnUrl", model.ReturnUrl, ReturnUrl);
+                break;
+            case AssistedEmailRecoveryViewModel model:
+                Text("NewEmail", model.NewEmail, Name, true);
                 break;
             case ConfirmEmailChangeViewModel model:
                 Text("NewEmail", model.NewEmail, Name, true);

@@ -25,8 +25,11 @@ public class AccountVerificationServiceTests
 
         public Task SendPasswordResetNoticeAsync(string email, CancellationToken ct) => Task.CompletedTask;
 
+        public bool FailDelivery { get; set; }
+
         public Task SendAsync(string email, string subject, string htmlBody, CancellationToken ct)
         {
+            if (FailDelivery) throw new InvalidOperationException("test mail failure");
             Messages.Enqueue((email, subject, htmlBody));
             return Task.CompletedTask;
         }
@@ -128,6 +131,65 @@ public class AccountVerificationServiceTests
         Assert.True(activated.EmailConfirmed);
         Assert.False(activated.EmailActivationPending);
         Assert.True(await users.CheckPasswordAsync(activated, "Activated!Pass123"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AssistedEmailRecoveryPreservesCredentialsUntilTheReplacementIsVerified(bool emailConfirmed)
+    {
+        const string replacement = "replacement@example.test";
+        await using var host = CreateHost();
+        var user = await SeedUserAsync(host.Provider, emailConfirmed: emailConfirmed);
+        using var scope = host.Provider.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
+        var users = scope.ServiceProvider.GetRequiredService<UserService>();
+        var account = (await users.FindByIdAsync(user.Id))!;
+        account.TwoFactorEnabled = true;
+        Assert.True((await users.UpdateAsync(account)).Succeeded);
+
+        Assert.True((await service.BeginAssistedEmailRecoveryAsync(account.Id, replacement)).Succeeded);
+        Assert.True(host.Email.Messages.TryDequeue(out var mail));
+        Assert.Equal(replacement, mail.Email);
+        var proof = Assert.Single(System.Text.RegularExpressions.Regex.Matches(mail.Body, "[0-9a-f]{32}\\.[A-Za-z0-9_-]{43}")).Value;
+
+        var before = (await users.FindByIdAsync(user.Id))!;
+        Assert.Equal(user.Email, before.Email);
+        Assert.Equal(emailConfirmed, before.EmailConfirmed);
+        Assert.Equal(user.PasswordHash, before.PasswordHash);
+        Assert.Equal(user.SecurityStamp, before.SecurityStamp);
+        Assert.True(before.TwoFactorEnabled);
+        Assert.False((await service.ConsumeAssistedEmailRecoveryAsync("other@example.test", proof)).Succeeded);
+        Assert.False((await service.ConsumeEmailChangeAsync(user.Id, replacement, proof)).Succeeded);
+
+        var recovered = await service.ConsumeAssistedEmailRecoveryAsync(replacement, proof);
+        Assert.True(recovered.Succeeded);
+        Assert.False((await service.ConsumeAssistedEmailRecoveryAsync(replacement, proof)).Succeeded);
+        var after = (await users.FindByIdAsync(user.Id))!;
+        Assert.Equal(replacement, after.Email);
+        Assert.True(after.EmailConfirmed);
+        Assert.True(after.TwoFactorEnabled);
+        Assert.Equal(user.PasswordHash, after.PasswordHash);
+        Assert.NotEqual(user.SecurityStamp, after.SecurityStamp);
+    }
+
+    [Fact]
+    public async Task AssistedEmailRecoveryReportsFailedDeliveryWithoutChangingTheAccount()
+    {
+        await using var host = CreateHost();
+        var user = await SeedUserAsync(host.Provider);
+        using var scope = host.Provider.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
+        host.Email.FailDelivery = true;
+
+        var outcome = await service.BeginAssistedEmailRecoveryAsync(user.Id, "unavailable@example.test");
+
+        Assert.Equal(AccountVerificationError.DeliveryUnavailable, outcome.Error);
+        var persisted = (await scope.ServiceProvider.GetRequiredService<UserService>().FindByIdAsync(user.Id))!;
+        Assert.Equal(user.Email, persisted.Email);
+        Assert.Equal(user.SecurityStamp, persisted.SecurityStamp);
+        Assert.Equal(user.PasswordHash, persisted.PasswordHash);
+        Assert.Empty(host.Email.Messages);
     }
 
     [Fact]

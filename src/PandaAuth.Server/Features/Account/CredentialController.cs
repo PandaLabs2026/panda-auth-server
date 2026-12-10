@@ -167,6 +167,43 @@ public sealed class CredentialController(
             new { returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl) });
     }
 
+    [HttpGet("recover-email")]
+    public IActionResult RecoverEmail()
+    {
+        Response.Headers.CacheControl = "no-store";
+        return View(new AssistedEmailRecoveryViewModel());
+    }
+
+    [HttpPost("recover-email")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> RecoverEmail(AssistedEmailRecoveryViewModel model, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "no-store";
+        if (!ModelState.IsValid) return View(model);
+        using var ipLease = AttemptRecoveryByIp("/account");
+        if (!ipLease.IsAcquired)
+            return ViewWithError(model, "尝试过于频繁，请稍后再试。");
+
+        var outcome = await verification.ConsumeAssistedEmailRecoveryAsync(model.NewEmail, model.Proof, cancellationToken,
+            beforeCommit: async (userId, ct) =>
+            {
+                await tokenRevoker.RevokeUserTokensAsync(userId, cancellationToken: ct);
+                await securityEvents.RecordAsync(new SecurityEventEntry(
+                    "user.email_recovered", userId, null, "user", userId, "email_token", null,
+                    HttpContext.Connection.RemoteIpAddress?.ToString(), Request.Headers.UserAgent.ToString(),
+                    HttpContext.TraceIdentifier), ct);
+            });
+        if (!outcome.Succeeded)
+        {
+            ModelState.Remove(nameof(model.Proof));
+            return ViewWithError(new AssistedEmailRecoveryViewModel { NewEmail = model.NewEmail }, "恢复令牌无效、已过期或新邮箱不可用。");
+        }
+
+        var user = await userManager.FindByIdAsync(outcome.SecurityEvent!.SubjectId);
+        TempData["Notice"] = "登录邮箱已更新，请重新登录。";
+        return RedirectToAction(user?.Audience == AccountAudience.Public ? "PublicLogin" : "Login", "Account");
+    }
+
     private string RecoveryPrefix()
     {
         var prefix = Request.Path.StartsWithSegments("/account/public") ? "/account/public" : "/account";

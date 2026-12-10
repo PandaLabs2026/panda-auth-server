@@ -4,6 +4,7 @@ public enum AccountVerificationPurpose
 {
     EmailConfirmation,
     EmailChange,
+    AdminEmailRecovery,
 }
 
 /// <summary>One-time proof for confirming the current email or a pending replacement email.</summary>
