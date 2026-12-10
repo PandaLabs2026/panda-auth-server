@@ -21,7 +21,9 @@ internal static class HistoricalAccountSchema
         {
             base.Customize(modelBuilder, context);
             modelBuilder.UseOpenIddict();
-            modelBuilder.Entity<PandaUser>().Ignore(user => user.Audience);
+            modelBuilder.Entity<PandaUser>()
+                .Ignore(user => user.Audience)
+                .Ignore(user => user.PlatformAccessVersion);
         }
     }
 }
