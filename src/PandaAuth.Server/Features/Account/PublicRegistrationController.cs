@@ -99,13 +99,24 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
         {
             var intent = JsonSerializer.Deserialize<PublicRegistrationIntent>(
                 protection.CreateProtector(IntentPurpose).ToTimeLimitedDataProtector().Unprotect(protectedIntent));
+            if (intent is null || !EnabledFor(configuration, intent.ClientId))
+                return null;
             var admission = HttpContext.RequestServices.GetRequiredService<AccountAdmission>();
-            return intent is not null && await admission.AllowsRegistrationAsync(intent.ClientId, ct) ? intent : null;
+            return await admission.AllowsRegistrationAsync(intent.ClientId, ct) ? intent : null;
         }
         catch (Exception exception) when (exception is CryptographicException or JsonException)
         {
             return null;
         }
+    }
+
+    internal static bool EnabledFor(IConfiguration configuration, string? clientId)
+    {
+        if (clientId is null || !configuration.GetValue<bool>(EnabledConfiguration))
+            return false;
+        var allowlist = configuration["Auth:PublicRegistration:ClientAllowlist"];
+        return allowlist is null || allowlist.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Contains(clientId, StringComparer.Ordinal);
     }
 
     // The protected return path already carries the complete OIDC state.
