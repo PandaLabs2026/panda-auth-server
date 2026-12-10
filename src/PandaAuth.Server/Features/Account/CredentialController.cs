@@ -267,6 +267,25 @@ public sealed class CredentialController(
         return RedirectToAction("Login", "Account");
     }
 
+    [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
+    [HttpGet("public/change-email")]
+    public IActionResult PublicChangeEmail([FromServices] IAntiforgery antiforgery)
+        => CredentialPanelRequest ? ChangeEmail(antiforgery) : NotFound();
+
+    [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
+    [HttpPost("public/change-email")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> PublicChangeEmail(ChangeEmailViewModel model, CancellationToken cancellationToken)
+        => CredentialPanelRequest ? ChangeEmail(model, cancellationToken) : Task.FromResult<IActionResult>(NotFound());
+
+    [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
+    [HttpPost("public/confirm-email-change")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> PublicConfirmEmailChange(ConfirmEmailChangeViewModel model, CancellationToken cancellationToken)
+        => CredentialPanelRequest
+            ? CompleteEmailChangeAsync(model, LoginSessionService.PublicScheme, cancellationToken)
+            : Task.FromResult<IActionResult>(NotFound());
+
     [Authorize]
     [HttpGet("change-email")]
     public IActionResult ChangeEmail([FromServices] IAntiforgery antiforgery, string? returnUrl = null)
@@ -310,8 +329,12 @@ public sealed class CredentialController(
     [Authorize]
     [HttpPost("confirm-email-change")]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> ConfirmEmailChange(
+    public Task<IActionResult> ConfirmEmailChange(
         ConfirmEmailChangeViewModel model, CancellationToken cancellationToken)
+        => CompleteEmailChangeAsync(model, LoginSessionService.Scheme, cancellationToken);
+
+    private async Task<IActionResult> CompleteEmailChangeAsync(
+        ConfirmEmailChangeViewModel model, string scheme, CancellationToken cancellationToken)
     {
         if (!ModelState.IsValid) return CredentialPanelError(model, "invalid_input");
         var user = await userManager.GetUserAsync(User);
@@ -324,7 +347,7 @@ public sealed class CredentialController(
             beforeCommit: (userId, token) =>
                 sessionSecurity.RevokeUserAuthorizationsAsync(userId, cancellationToken: token));
         if (!outcome.Succeeded) return CredentialPanelError(model, "token_invalid", "令牌错误、已使用或已过期。");
-        await signInManager.SignOutAsync(HttpContext);
+        await signInManager.SignOutAsync(HttpContext, scheme);
         if (!string.IsNullOrWhiteSpace(oldEmail))
         {
             try { await emailSender.SendEmailChangeNoticeAsync(oldEmail, cancellationToken); }
