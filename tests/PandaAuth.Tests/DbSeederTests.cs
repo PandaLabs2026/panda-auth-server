@@ -74,6 +74,46 @@ public class DbSeederTests
         await DbSeeder.SeedAsync(services.BuildServiceProvider());
     }
 
+    [PostgresFact]
+    public async Task ExistingAdministratorIsBoundByIdAcrossEmailAndLegacyNameChanges()
+    {
+        await using var fixture = await SecurityProtocolFixture.CreateAsync();
+        using var scope = fixture.Host.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var options = services.GetRequiredService<IOptions<AuthOptions>>().Value.Seed;
+        options.Enabled = true;
+        options.Me.Enabled = false;
+        options.AdminWeb.Enabled = false;
+        options.Admin.Email = "security-admin@example.test";
+        options.Admin.Password = "Fixture!Bootstrap456";
+
+        var users = services.GetRequiredService<UserService>();
+        var admin = (await users.FindByIdAsync(fixture.UserId))!;
+        var originalHash = admin.PasswordHash;
+        admin.UserName = "restored-compatibility-value";
+        admin.Email = "replacement@example.test";
+        Assert.True((await users.UpdateAsync(admin)).Succeeded);
+
+        var missingAnchor = await Assert.ThrowsAsync<InvalidOperationException>(() => DbSeeder.SeedAsync(services));
+        Assert.Contains("Auth:Seed:Admin:ExistingAccountId", missingAnchor.Message);
+        Assert.Equal(1, await users.Users.CountAsync());
+
+        options.Admin.ExistingAccountId = fixture.UserId;
+        await DbSeeder.SeedAsync(services);
+        await DbSeeder.SeedAsync(services);
+        var current = Assert.Single(await users.Users.AsNoTracking().ToListAsync());
+        Assert.Equal(fixture.UserId, current.Id);
+        Assert.Equal("replacement@example.test", current.Email);
+        Assert.Equal(originalHash, current.PasswordHash);
+        Assert.Contains(PandaUser.AdminRole, await users.GetRolesAsync(current));
+
+        Assert.True((await users.RemoveFromRoleAsync(current, PandaUser.AdminRole)).Succeeded);
+        var removedRole = await Assert.ThrowsAsync<InvalidOperationException>(() => DbSeeder.SeedAsync(services));
+        Assert.Contains("existing active platform administrator", removedRole.Message);
+        Assert.Empty(await users.GetRolesAsync(current));
+        Assert.Equal(1, await users.Users.CountAsync());
+    }
+
     [Fact]
     public async Task DemoDisabledByDefault_DoesNotCreateDemoClients()
     {

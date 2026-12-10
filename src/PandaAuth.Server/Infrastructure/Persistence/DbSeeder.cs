@@ -56,32 +56,7 @@ public static class DbSeeder
             }
         }
 
-        if (options.Seed.Admin.Password.Length > 0)
-        {
-            var admin = await userManager.FindByNameAsync(options.Seed.Admin.Email);
-            if (admin is null)
-            {
-                admin = new PandaUser
-                {
-                    UserName = options.Seed.Admin.Email,
-                    Email = options.Seed.Admin.Email,
-                    EmailConfirmed = true,
-                    RegisterChannel = RegisterChannel.Password,
-                };
-                await using var creation = await AccountSecurityTransaction.BeginAsync(userManager.Store);
-                var userResult = await userManager.CreateAsync(admin, options.Seed.Admin.Password);
-                if (!userResult.Succeeded)
-                {
-                    throw new InvalidOperationException(
-                        $"创建管理员账号失败：{string.Join("; ", userResult.Errors.Select(e => e.Description))}");
-                }
-
-                userManager.Store.UserProfiles.Add(SelfProfileService.NewNamedProfile(admin.Id, "PandaAdmin", DateTimeOffset.UtcNow));
-                await userManager.Store.SaveChangesAsync();
-                await userManager.AddToRoleAsync(admin, PandaUser.AdminRole);
-                await creation.CommitAsync();
-            }
-        }
+        await SeedAdministratorAsync(userManager, options.Seed.Admin);
 
         if (options.Seed.Demo.Enabled)
         {
@@ -234,6 +209,49 @@ public static class DbSeeder
             await SeedSessionStateScopeAsync(scopes);
             await SeedSessionStateApplicationsAsync(applications, reconciliation, logger, db, options.Seed.SessionState);
         }
+    }
+
+    private static async Task SeedAdministratorAsync(UserService users, AdminSeedOptions options)
+    {
+        if (options.ExistingAccountId is { } existingId)
+        {
+            var existing = await users.FindByIdAsync(existingId);
+            if (existing is not { Status: UserStatus.Active, Audience: AccountAudience.Platform } ||
+                !(await users.GetRolesAsync(existing)).Contains(PandaUser.AdminRole, StringComparer.Ordinal))
+                throw new InvalidOperationException("The configured seed administrator must be an existing active platform administrator.");
+            return;
+        }
+
+        if (options.Password.Length == 0) return;
+
+        var db = users.Store;
+        await using var creation = await AccountSecurityTransaction.BeginAsync(db);
+        if (db.Database.IsNpgsql())
+            await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(20261211, 2)");
+
+        // Compatibility for databases originally bootstrapped through a username equal to the configured email.
+        if (await users.FindByNameAsync(options.Email) is not null) return;
+
+        if (await users.Users.AnyAsync())
+            throw new InvalidOperationException("Set Auth:Seed:Admin:ExistingAccountId for an existing account database.");
+
+        var admin = new PandaUser
+        {
+            UserName = options.Email,
+            Email = options.Email,
+            EmailConfirmed = true,
+            RegisterChannel = RegisterChannel.Password,
+        };
+        var created = await users.CreateAsync(admin, options.Password);
+        if (!created.Succeeded)
+            throw new InvalidOperationException($"创建管理员账号失败：{string.Join("; ", created.Errors.Select(error => error.Description))}");
+
+        db.UserProfiles.Add(SelfProfileService.NewNamedProfile(admin.Id, "PandaAdmin", DateTimeOffset.UtcNow));
+        await db.SaveChangesAsync();
+        var granted = await users.AddToRoleAsync(admin, PandaUser.AdminRole);
+        if (!granted.Succeeded)
+            throw new InvalidOperationException("The seed administrator could not be assigned the administrator role.");
+        await creation.CommitAsync();
     }
 
     private static async Task SeedFleetScopesAsync(IOpenIddictScopeManager scopes)

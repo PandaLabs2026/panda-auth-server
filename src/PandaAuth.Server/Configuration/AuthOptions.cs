@@ -177,6 +177,9 @@ public sealed class AdminSeedOptions
 {
     public string Email { get; set; } = "admin@example.com";
 
+    /// <summary>Existing bootstrap administrator's immutable account ID. This account is only validated.</summary>
+    public string? ExistingAccountId { get; set; }
+
     /// <summary>管理员初始密码；为空则跳过管理员账号创建。生产环境通过 Auth__Seed__Admin__Password 环境变量注入。</summary>
     public string Password { get; set; } = string.Empty;
 }
