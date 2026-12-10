@@ -74,6 +74,7 @@ public sealed class AccountController(
 
     [HttpPost("login")]
     [HttpPost("login/email")]
+    [ActionName("LoginPost")]
     [ValidateAntiForgeryToken]
     public Task<IActionResult> Login(LoginViewModel model, CancellationToken cancellationToken)
     {
@@ -90,6 +91,7 @@ public sealed class AccountController(
 
     [HttpPost("public/login")]
     [HttpPost("public/login/email")]
+    [ActionName("PublicLoginPost")]
     [ValidateAntiForgeryToken]
     public Task<IActionResult> PublicLogin(LoginViewModel model, CancellationToken cancellationToken) =>
         SignInAccountAsync(model, AccountAudience.Public, cancellationToken);
