@@ -255,7 +255,7 @@ public class UserStoreMigrationTests
         {
             SubjectId = user.Id,
             NormalizedTarget = "ATTEMPTS@EXAMPLE.COM",
-            TokenHash = VerificationHasher.TokenHash("correct-token"),
+            TokenHash = VerificationHasher.TokenHash($"correct-token:{user.SecurityStamp}"),
             CreatedAt = DateTimeOffset.UtcNow,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(AccountVerificationService.TokenTtlMinutes),
         };
@@ -299,7 +299,7 @@ public class UserStoreMigrationTests
         {
             SubjectId = user.Id,
             NormalizedTarget = "CONSUME@EXAMPLE.COM",
-            TokenHash = VerificationHasher.TokenHash("correct-token"),
+            TokenHash = VerificationHasher.TokenHash($"correct-token:{user.SecurityStamp}"),
             CreatedAt = DateTimeOffset.UtcNow,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(AccountVerificationService.TokenTtlMinutes),
         };
@@ -344,7 +344,7 @@ public class UserStoreMigrationTests
             Purpose = AccountVerificationPurpose.EmailChange,
             SubjectId = user.Id,
             NormalizedTarget = "TAKEN-EMAIL@EXAMPLE.COM",
-            TokenHash = VerificationHasher.TokenHash(token),
+            TokenHash = VerificationHasher.TokenHash($"{token}:{user.SecurityStamp}"),
             CreatedAt = DateTimeOffset.UtcNow,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(AccountVerificationService.TokenTtlMinutes),
         });
@@ -388,7 +388,7 @@ public class UserStoreMigrationTests
         {
             SubjectId = user.Id,
             NormalizedTarget = "ROLLBACK-PASSWORD@EXAMPLE.COM",
-            TokenHash = VerificationHasher.TokenHash(token),
+            TokenHash = VerificationHasher.TokenHash($"{token}:{user.SecurityStamp}"),
             CreatedAt = DateTimeOffset.UtcNow,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(AccountVerificationService.TokenTtlMinutes),
         });
