@@ -50,6 +50,7 @@ internal static class PublicWebClientRegistrationCommand
         var secret = section["ClientSecret"];
         var accountCenter = section["Kind"] == "account-center";
         var accountAdmin = section["Kind"] == "account-admin";
+        var invitationOnly = section["Kind"] == "invitation-only-product";
         var standaloneAccount = clientId == AccountWebClient;
         var centerOrigin = standaloneAccount ? AccountOrigin : new Uri(Issuer);
         var centerRoot = standaloneAccount ? "me" : "public/me";
@@ -61,11 +62,12 @@ internal static class PublicWebClientRegistrationCommand
             return Reject(output, "public_client_registration_input_invalid");
 
         var sessionSecret = section["SessionStateClientSecret"];
-        if (section["Kind"] is not ("account-center" or "account-admin" or "product") ||
+        if (section["Kind"] is not ("account-center" or "account-admin" or "product" or "invitation-only-product") ||
             clientId is null || !Regex.IsMatch(clientId, @"\A[a-z][a-z0-9-]{2,95}\z") || FirstPartyClients.All.Contains(clientId) ||
             clientId is PandaAuthSessionApi.PublicMeClientId or AccountSessionClient ||
             !ValidSecret(secret) || (accountCenter && (!ValidSecret(sessionSecret) || sessionSecret == secret)) ||
-            !ExactHttps(section["RedirectUri"], out var callback) || !ExactHttps(section["PostLogoutRedirectUri"], out var logout) ||
+            !ExactHttps(section["RedirectUri"], out var callback) ||
+            !ExactHttps(section["PostLogoutRedirectUri"], out var logout, allowRoot: invitationOnly) ||
             logout.Origin() != callback.Origin() || logout == callback ||
             (accountCenter && (callback.AbsoluteUri != new Uri(centerOrigin, centerRoot + "/callback/login/pandaauth").AbsoluteUri ||
                 logout.AbsoluteUri != new Uri(centerOrigin, centerRoot + "/callback/logout/pandaauth").AbsoluteUri)) ||
@@ -114,9 +116,9 @@ internal static class PublicWebClientRegistrationCommand
                     Permissions.Scopes.Email },
                 Requirements = { Requirements.Features.ProofKeyForCodeExchange },
                 Properties = { [AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement(accountAdmin ? "platform" : "public"),
-                    [AccountAdmission.RegistrationProperty] = JsonSerializer.SerializeToElement(!accountAdmin && (!accountCenter || allowAccountCenterRegistration)) },
+                    [AccountAdmission.RegistrationProperty] = JsonSerializer.SerializeToElement(!accountAdmin && !invitationOnly && (!accountCenter || allowAccountCenterRegistration)) },
             };
-            if (accountAdmin)
+            if (accountAdmin || invitationOnly)
                 descriptor.Permissions.UnionWith([Permissions.GrantTypes.RefreshToken, Permissions.Scopes.Profile]);
 
             if (accountCenter)
@@ -280,9 +282,9 @@ internal static class PublicWebClientRegistrationCommand
     private static bool ValidSecret(string? secret) => secret is { Length: >= 32 and <= 256 } &&
         !secret.Any(c => char.IsControl(c) || char.IsWhiteSpace(c));
 
-    private static bool ExactHttps(string? value, [NotNullWhen(true)] out Uri? uri) =>
+    private static bool ExactHttps(string? value, [NotNullWhen(true)] out Uri? uri, bool allowRoot = false) =>
         Uri.TryCreate(value, UriKind.Absolute, out uri) && uri.Scheme == Uri.UriSchemeHttps &&
-        uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 && uri.AbsolutePath != "/";
+        uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 && (allowRoot || uri.AbsolutePath != "/");
 
     private static string Origin(this Uri uri) => uri.GetLeftPart(UriPartial.Authority);
 
