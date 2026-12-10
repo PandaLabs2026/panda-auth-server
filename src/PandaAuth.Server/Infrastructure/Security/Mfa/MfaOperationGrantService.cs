@@ -14,6 +14,7 @@ public static class MfaOperations
     // ---- 管理域（Admin API）----
     public const string AdminUpdateTenantApplicationAdmin = "admin.tenant.update-application-admin";
     public const string AdminUpdateTenantTotp = "admin.tenant.update-totp";
+    public const string AdminSetPlatformAccess = "admin.users.set-platform-access";
     public const string AdminUpdateRoles = "admin.users.update-roles";
     public const string AdminSetStatus = "admin.users.set-status";
     public const string AdminResetTwoFactor = "admin.users.reset-2fa";
@@ -33,7 +34,7 @@ public static class MfaOperations
 
     private static readonly HashSet<string> All =
     [
-        AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminUpdateRoles, AdminSetStatus, AdminResetTwoFactor, AdminDeactivate,
+        AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminSetPlatformAccess, AdminUpdateRoles, AdminSetStatus, AdminResetTwoFactor, AdminDeactivate,
         AdminUpdateRedirectUris, AdminUpdatePermissions, AdminRotateSecret,
         AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
@@ -42,9 +43,11 @@ public static class MfaOperations
     /// <summary>特敏感操作：权限提升与自身 MFA/恢复方式变更，签发时须再核验操作者当前密码。</summary>
     private static readonly HashSet<string> PasswordRequiredOperations =
     [
-        AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
+        AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminSetPlatformAccess, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
     ];
+
+    internal static bool IsAdminOperation(string operation) => operation.StartsWith("admin.", StringComparison.Ordinal);
 
     public static bool IsValid(string operation) => All.Contains(operation);
 
@@ -140,7 +143,8 @@ public sealed class MfaOperationGrantService(
         var payload = JsonSerializer.SerializeToUtf8Bytes(new OperationGrantPayload(
             targetId,
             HashParameters(parameters),
-            AccountSecurityVersion.From(user)));
+            AccountSecurityVersion.From(user),
+            MfaOperations.IsAdminOperation(operation) ? user.PlatformAccessVersion : 0));
         var grantId = await challenges.CreateAsync(
             PurposeOf(operation), operatorId, payload, GrantLifetime, cancellationToken);
         return (new MfaGrantIssued(grantId, clock.GetUtcNow().Add(GrantLifetime)), MfaGrantIssueError.None);
@@ -179,11 +183,13 @@ public sealed class MfaOperationGrantService(
         }
 
         var user = await users.FindByIdAsync(operatorId);
-        return user is not null && string.Equals(payload.SecurityVersion, CurrentSecurityVersion(user), StringComparison.Ordinal);
+        return user is not null && string.Equals(payload.SecurityVersion, CurrentSecurityVersion(user), StringComparison.Ordinal) &&
+            (!MfaOperations.IsAdminOperation(operation) ||
+             (user.Audience == AccountAudience.Platform && payload.PlatformAccessVersion == user.PlatformAccessVersion));
     }
 
     private static string CurrentSecurityVersion(PandaUser? user)
         => user is null ? string.Empty : AccountSecurityVersion.From(user);
 }
 
-internal sealed record OperationGrantPayload(string TargetId, string ParamsHash, string SecurityVersion);
+internal sealed record OperationGrantPayload(string TargetId, string ParamsHash, string SecurityVersion, long PlatformAccessVersion = 0);

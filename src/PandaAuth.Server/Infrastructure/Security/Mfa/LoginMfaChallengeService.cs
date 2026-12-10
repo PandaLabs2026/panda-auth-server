@@ -1,9 +1,16 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Infrastructure.Security;
 
 namespace PandaAuth.Server.Infrastructure.Security.Mfa;
 
-public sealed record LoginMfaChallenge(string UserId, string SecurityStamp, DateTimeOffset IssuedAt, string? EnrollmentReturnUrl = null, long EnrollmentRevision = 0);
+public sealed record LoginMfaChallenge(string UserId, string SecurityStamp, DateTimeOffset IssuedAt, string? EnrollmentReturnUrl = null, long EnrollmentRevision = 0, AccountAudience? Audience = null, long PlatformAccessVersion = 0, string? ReturnUrl = null)
+{
+    internal bool Allows(PandaUser user, LoginSessionService sessions) =>
+        sessions.Allows(user, Audience ?? user.Audience) &&
+        ((Audience ?? user.Audience) != AccountAudience.Platform || PlatformAccessVersion == user.PlatformAccessVersion);
+}
 
 /// <summary>
 /// 登录路径 MFA 挑战的 pending 状态：密码验证通过但尚未完成第二因子时签发的自包含受保护 cookie。
@@ -23,11 +30,13 @@ public sealed class LoginMfaChallengeService(IDataProtectionProvider protection,
     private readonly IDataProtector _protector =
         protection.CreateProtector("PandaAuth.LoginMfaChallenge.v1");
 
-    public void Issue(HttpContext context, string userId, string securityStamp)
-        => Issue(context, new LoginMfaChallenge(userId, securityStamp, clock.GetUtcNow()));
+    public void Issue(HttpContext context, string userId, string securityStamp, AccountAudience? audience = null,
+        long platformAccessVersion = 0, string? returnUrl = null)
+        => Issue(context, new LoginMfaChallenge(userId, securityStamp, clock.GetUtcNow(), Audience: audience,
+            PlatformAccessVersion: platformAccessVersion, ReturnUrl: returnUrl));
 
-    internal void IssueEnrollment(HttpContext context, string userId, string securityStamp, string returnUrl, long revision)
-        => Issue(context, new LoginMfaChallenge(userId, securityStamp, clock.GetUtcNow(), returnUrl, revision));
+    internal void IssueEnrollment(HttpContext context, string userId, string securityStamp, string returnUrl, long revision, AccountAudience? audience = null, long platformAccessVersion = 0)
+        => Issue(context, new LoginMfaChallenge(userId, securityStamp, clock.GetUtcNow(), returnUrl, revision, audience, platformAccessVersion));
 
     private void Issue(HttpContext context, LoginMfaChallenge challenge)
     {

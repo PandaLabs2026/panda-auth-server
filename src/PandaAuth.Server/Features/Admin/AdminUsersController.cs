@@ -357,6 +357,71 @@ public sealed class AdminUsersController(
         return Ok(new AdminResetPasswordResponse(password));
     }
 
+    [HttpGet("~" + PandaAuthAdminApi.UserPlatformAccessTemplate)]
+    public async Task<IActionResult> GetPlatformAccess(string id, [FromServices] IConfiguration configuration)
+    {
+        if (!AccountAdmission.IsUnified(configuration))
+            return NotFound();
+        var user = await userManager.FindByIdAsync(id);
+        return user is null ? NotFound() : Ok(new { enabled = user.Audience == AccountAudience.Platform });
+    }
+
+    [HttpPut("~" + PandaAuthAdminApi.UserPlatformAccessTemplate)]
+    public async Task<IActionResult> SetPlatformAccess(
+        string id, [FromBody] PlatformAccessRequest? request, [FromServices] IConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        if (!AccountAdmission.IsUnified(configuration))
+            return NotFound();
+        if (request?.Enabled is not { } enabled)
+            return BadRequest();
+
+        var actorId = User.FindFirst(Claims.Subject)?.Value ?? string.Empty;
+        if (string.Equals(id, actorId, StringComparison.Ordinal))
+            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "请由另一位管理员调整你的平台资格。");
+
+        if (await MfaOperationGrantGate.ConsumeAsync(this, grants, securityEvents, actorId,
+                MfaOperations.AdminSetPlatformAccess, id,
+                new Dictionary<string, string?> { ["enabled"] = enabled ? "true" : "false" }, cancellationToken)
+            is { } grantDenied)
+            return grantDenied;
+
+        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
+        foreach (var accountId in new[] { actorId, id }.Order(StringComparer.Ordinal))
+            await AccountSecurityTransaction.LockUserAsync(db, accountId, cancellationToken);
+
+        var actor = await userManager.FindByIdAsync(actorId);
+        if (actor is not { Status: UserStatus.Active, Audience: AccountAudience.Platform, EmailConfirmed: true } ||
+            !AccountSecurityVersion.Matches(User, actor) || !AccountAdmission.MatchesPlatformVersion(actor, User) ||
+            !(await userManager.GetRolesAsync(actor)).Contains(PandaUser.AdminRole, StringComparer.OrdinalIgnoreCase))
+            return StatusCode(StatusCodes.Status403Forbidden);
+
+        var target = await userManager.FindByIdAsync(id);
+        if (target is null)
+            return NotFound();
+        if (DeletedGuard(target) is { } blocked)
+            return blocked;
+
+        var audience = enabled ? AccountAudience.Platform : AccountAudience.Public;
+        if (target.Audience == audience)
+            return Ok(new { enabled });
+
+        target.Audience = audience;
+        target.PlatformAccessVersion = checked(target.PlatformAccessVersion + 1);
+        if (!(await userManager.UpdateAsync(target)).Succeeded)
+            return Conflict();
+
+        await audit.RecordAsync(
+            AdminAuditing.Entry(User, AdminAuditAction.UserSetPlatformAccess, "user", target.Id, new { enabled },
+                HttpContext.Connection.RemoteIpAddress?.ToString()), cancellationToken);
+        await securityEvents.RecordAsync(SecurityEventEntryFor("user.platform_access_changed", target.Id,
+            new { enabled }), cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return Ok(new { enabled });
+    }
+
+    public sealed record PlatformAccessRequest(bool? Enabled);
+
     /// <summary>
     /// 角色全量替换：Roles 即目标用户的完整角色集合。无变化时幂等（不吊销不审计）。
     /// 角色只写入访问令牌（AT 有效期 10 分钟），变更后吊销全部令牌保证即时生效。

@@ -27,11 +27,13 @@ public sealed class LoginMfaChallengeController(
     [HttpGet]
     public async Task<IActionResult> Index(string? returnUrl, CancellationToken cancellationToken)
     {
-        var user = await ResolveChallengeUserAsync(cancellationToken);
+        var challenge = challenges.Read(HttpContext);
+        var user = await ResolveChallengeUserAsync(challenge, cancellationToken);
         if (user is null)
         {
             return Redirect("/account/login");
         }
+        returnUrl = challenge!.ReturnUrl ?? returnUrl;
         var factors = await mfa.ListFactorsAsync(user.Id, cancellationToken);
         if (!factors.Any(factor => factor.Type == "totp"))
         {
@@ -52,26 +54,28 @@ public sealed class LoginMfaChallengeController(
     public async Task<IActionResult> AssertTotp(
         LoginMfaChallengeTotpRequest request, CancellationToken cancellationToken)
     {
-        var user = await ResolveChallengeUserAsync(cancellationToken);
+        var challenge = challenges.Read(HttpContext);
+        var user = await ResolveChallengeUserAsync(challenge, cancellationToken);
         if (user is null)
         {
             return Redirect("/account/login");
         }
+        var returnUrl = challenge!.ReturnUrl ?? request.ReturnUrl;
         if (!ModelState.IsValid || string.IsNullOrWhiteSpace(request.Code))
         {
-            return await ChallengeViewAsync(user.Id, request.ReturnUrl, "请输入验证码。");
+            return await ChallengeViewAsync(user.Id, returnUrl, "请输入验证码。");
         }
         if (!TryAcquireRateLimit(user.Id, out var error))
         {
-            return await ChallengeViewAsync(user.Id, request.ReturnUrl, error);
+            return await ChallengeViewAsync(user.Id, returnUrl, error);
         }
         if (!await mfa.VerifyAsync(user.Id, request.Code.Trim(), cancellationToken))
         {
             await RecordSecurityEventAsync("login.mfa_challenge_failed", user.Id, MfaClaimTypes.Totp, cancellationToken);
-            return await ChallengeViewAsync(user.Id, request.ReturnUrl, "验证码错误、已过期或已被使用。");
+            return await ChallengeViewAsync(user.Id, returnUrl, "验证码错误、已过期或已被使用。");
         }
-        await CompleteChallengeAsync(user, MfaClaimTypes.Totp, cancellationToken);
-        return LocalRedirect(SafeReturnUrl(request.ReturnUrl));
+        await CompleteChallengeAsync(user, challenge, MfaClaimTypes.Totp, cancellationToken);
+        return LocalRedirect(SafeReturnUrl(returnUrl));
     }
 
     /// <summary>恢复码挑战：单次消费，成功即签入（amr=recovery_code）；Passkey 退役后的存量账号自救通道。</summary>
@@ -80,32 +84,33 @@ public sealed class LoginMfaChallengeController(
     public async Task<IActionResult> AssertRecoveryCode(
         LoginMfaChallengeRecoveryRequest request, CancellationToken cancellationToken)
     {
-        var user = await ResolveChallengeUserAsync(cancellationToken);
+        var challenge = challenges.Read(HttpContext);
+        var user = await ResolveChallengeUserAsync(challenge, cancellationToken);
         if (user is null)
         {
             return Redirect("/account/login");
         }
+        var returnUrl = challenge!.ReturnUrl ?? request.ReturnUrl;
         if (!ModelState.IsValid || string.IsNullOrWhiteSpace(request.Code))
         {
-            return await ChallengeViewAsync(user.Id, request.ReturnUrl, "请输入恢复码。");
+            return await ChallengeViewAsync(user.Id, returnUrl, "请输入恢复码。");
         }
         if (!TryAcquireRateLimit(user.Id, out var error))
         {
-            return await ChallengeViewAsync(user.Id, request.ReturnUrl, error);
+            return await ChallengeViewAsync(user.Id, returnUrl, error);
         }
         if (!await mfa.ConsumeRecoveryCodeAsync(user.Id, request.Code.Trim(), cancellationToken))
         {
             await RecordSecurityEventAsync("login.mfa_challenge_failed", user.Id, MfaClaimTypes.RecoveryCode, cancellationToken);
-            return await ChallengeViewAsync(user.Id, request.ReturnUrl, "恢复码无效或已使用。");
+            return await ChallengeViewAsync(user.Id, returnUrl, "恢复码无效或已使用。");
         }
-        await CompleteChallengeAsync(user, MfaClaimTypes.RecoveryCode, cancellationToken);
-        return LocalRedirect(SafeReturnUrl(request.ReturnUrl));
+        await CompleteChallengeAsync(user, challenge, MfaClaimTypes.RecoveryCode, cancellationToken);
+        return LocalRedirect(SafeReturnUrl(returnUrl));
     }
 
     /// <summary>从 pending 挑战 cookie 解析用户：cookie 无效/过期、用户不存在、非活跃或安全戳已变都视为挑战失效。</summary>
-    private async Task<PandaUser?> ResolveChallengeUserAsync(CancellationToken cancellationToken)
+    private async Task<PandaUser?> ResolveChallengeUserAsync(LoginMfaChallenge? challenge, CancellationToken cancellationToken)
     {
-        var challenge = challenges.Read(HttpContext);
         if (challenge is null || challenge.EnrollmentReturnUrl is not null)
         {
             challenges.Clear(HttpContext);
@@ -113,7 +118,8 @@ public sealed class LoginMfaChallengeController(
         }
         var user = await users.FindByIdAsync(challenge.UserId);
         if (user is null || user.Status != UserStatus.Active ||
-            string.IsNullOrEmpty(user.SecurityStamp) || user.SecurityStamp != challenge.SecurityStamp)
+            string.IsNullOrEmpty(user.SecurityStamp) || user.SecurityStamp != challenge.SecurityStamp ||
+            !challenge.Allows(user, sessions))
         {
             challenges.Clear(HttpContext);
             return null;
@@ -138,9 +144,9 @@ public sealed class LoginMfaChallengeController(
         return false;
     }
 
-    private async Task CompleteChallengeAsync(PandaUser user, string method, CancellationToken cancellationToken)
+    private async Task CompleteChallengeAsync(PandaUser user, LoginMfaChallenge challenge, string method, CancellationToken cancellationToken)
     {
-        await sessions.SignInWithMfaAsync(HttpContext, user, method);
+        await sessions.SignInWithMfaAsync(HttpContext, user, method, challenge.Audience);
         challenges.Clear(HttpContext);
         await RecordSecurityEventAsync("login.mfa_challenge_succeeded", user.Id, method, cancellationToken);
     }

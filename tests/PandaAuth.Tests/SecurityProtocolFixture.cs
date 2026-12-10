@@ -84,7 +84,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         catch { await fixture.DisposeAsync(); throw; }
     }
 
-    internal async Task RegisterClientAsync(string clientId, string? scopeName = null, string? audience = null, Uri? callbackUri = null)
+    internal async Task RegisterClientAsync(string clientId, string? scopeName = null, string? audience = null, Uri? callbackUri = null, bool publicClient = false)
     {
         using var scope = Host.Services.CreateScope();
         if (scopeName is not null)
@@ -112,6 +112,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
             Requirements = { Requirements.Features.ProofKeyForCodeExchange },
         };
         if (scopeName is not null) descriptor.Permissions.Add(Permissions.Prefixes.Scope + scopeName);
+        if (publicClient) descriptor.Properties[AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement("public");
         await scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>().CreateAsync(descriptor);
     }
 
@@ -170,19 +171,23 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
     {
         using var challenge = await browser.GetAsync(authorize);
         Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
-        using var page = await browser.GetAsync(challenge.Headers.Location!.PathAndQuery);
-        var hidden = Regex.Match(await page.Content.ReadAsStringAsync(), "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"");
+        using var page = await browser.GetAsync(new Uri(browser.BaseAddress!, challenge.Headers.Location!).PathAndQuery);
+        var html = await page.Content.ReadAsStringAsync();
+        var hidden = Regex.Match(html, "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"");
         Assert.True(hidden.Success);
-        using var form = new FormUrlEncodedContent(new Dictionary<string, string>
+        var fields = new Dictionary<string, string>
         {
             ["__RequestVerificationToken"] = WebUtility.HtmlDecode(hidden.Groups[1].Value),
             ["UserName"] = userName, ["Password"] = password, ["ReturnUrl"] = authorize,
-        });
+        };
+        var continuation = Regex.Match(html, "name=\"Continuation\"[^>]*value=\"([^\"]+)\"");
+        if (continuation.Success) fields["Continuation"] = WebUtility.HtmlDecode(continuation.Groups[1].Value);
+        using var form = new FormUrlEncodedContent(fields);
         using var login = await browser.PostAsync(new Uri(browser.BaseAddress!, challenge.Headers.Location!).AbsolutePath, form);
         Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
-        if (mfaSecret is not null)
+        if (login.Headers.Location!.OriginalString.StartsWith("/account/mfa/challenge", StringComparison.Ordinal))
         {
-            Assert.StartsWith("/account/mfa/challenge", login.Headers.Location!.OriginalString);
+            Assert.NotNull(mfaSecret);
             using var challengePage = await browser.GetAsync(login.Headers.Location);
             var csrf = Regex.Match(await challengePage.Content.ReadAsStringAsync(), "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"");
             Assert.True(csrf.Success);

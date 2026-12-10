@@ -23,9 +23,11 @@ internal static class AccountSecurityVersion
             && versions.Length == 1 && versions[0].Value == From(user);
     }
 
-    internal static async Task<bool> IsCurrentAsync(ClaimsPrincipal principal, UserService users)
+    internal static async Task<bool> IsCurrentAsync(ClaimsPrincipal principal, UserService users, AccountAdmission? admission, CancellationToken cancellationToken)
     {
         var subjects = principal.FindAll("sub").ToArray();
-        return subjects.Length == 1 && Matches(principal, await users.FindByIdAsync(subjects[0].Value));
+        var user = subjects.Length == 1 ? await users.FindByIdAsync(subjects[0].Value) : null;
+        return user is not null && Matches(principal, user) &&
+            (admission is null || await admission.AllowsTokenAsync(user, principal, cancellationToken));
     }
 }
