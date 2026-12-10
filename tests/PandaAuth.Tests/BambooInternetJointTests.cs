@@ -28,7 +28,12 @@ namespace PandaAuth.Tests;
 public sealed class BambooInternetJointTests
 {
     [PostgresFact]
-    public async Task PublicRegistrationOpensWorkspaceAndInvitedAccountJoinsAfterConsent()
+    public Task PublicRegistrationOpensWorkspaceAndInvitedAccountJoinsAfterConsent() => RunJointAsync(unified: false);
+
+    [PostgresFact]
+    public Task ExistingPlatformAccountOpensBambooOnlyAfterConsent() => RunJointAsync(unified: true);
+
+    private async Task RunJointAsync(bool unified)
     {
         const string issuer = "https://auth.pandacloud.cc/";
         const string bambooOrigin = "https://bamboo.pandacloud.cc";
@@ -50,6 +55,7 @@ public sealed class BambooInternetJointTests
         }, new Dictionary<string, string>
         {
             ["Auth:Issuer"] = issuer, ["Auth:HttpsRequired"] = "true",
+            [AccountAdmission.UnifiedConfigurationKey] = unified.ToString(),
             [PublicRegistrationController.EnabledConfiguration] = "true",
         });
 
@@ -100,21 +106,67 @@ public sealed class BambooInternetJointTests
             using var invitee = BambooClient();
             using var ownerAuth = AuthClient(true);
             using var inviteeAuth = AuthClient(true);
-            const string inviteeAddress = "bamboo-invited@example.test";
-            var workspace = await RegisterAsync(owner, ownerAuth, address);
-            using var invitation = await MutateAsync(owner, HttpMethod.Post, $"/api/internet/workspaces/{workspace}/invitations",
-                new { email = inviteeAddress, role = "reader" });
-            invitation.EnsureSuccessStatusCode();
-            var invite = await invitation.Content.ReadFromJsonAsync<JsonElement>();
-            var personal = await RegisterAsync(invitee, inviteeAuth, inviteeAddress);
-            Assert.NotEqual(workspace, personal);
-            using var joined = await MutateAsync(invitee, HttpMethod.Post, "/api/internet/invitations/accept",
-                new { token = invite.GetProperty("token").GetString() });
-            joined.EnsureSuccessStatusCode();
-            var session = await invitee.GetFromJsonAsync<JsonElement>("/api/internet/session");
-            var member = Assert.Single(session.GetProperty("workspaces").EnumerateArray(),
-                item => item.GetProperty("id").GetGuid() == workspace);
-            Assert.Equal("reader", member.GetProperty("role").GetString());
+            if (unified)
+            {
+                await SignInExistingAsync(ownerAuth);
+                using var loggedOut = await MutateAsync(owner, HttpMethod.Post, "/account/logout", new { });
+                loggedOut.EnsureSuccessStatusCode();
+                using var anonymous = await owner.GetAsync("/api/internet/session");
+                Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+
+                using var freshAuth = AuthClient(true);
+                await SignInExistingAsync(freshAuth);
+                using var opened = await MutateAsync(owner, HttpMethod.Post, "/api/internet/workspaces/personal", new { });
+                opened.EnsureSuccessStatusCode();
+                var session = await owner.GetFromJsonAsync<JsonElement>("/api/internet/session");
+                Assert.Equal(auth.UserId, session.GetProperty("subject").GetString());
+                Assert.False(session.GetProperty("needsOpening").GetBoolean());
+                Assert.Single(session.GetProperty("workspaces").EnumerateArray());
+            }
+            else
+            {
+                const string inviteeAddress = "bamboo-invited@example.test";
+                var workspace = await RegisterAsync(owner, ownerAuth, address);
+                using var invitation = await MutateAsync(owner, HttpMethod.Post, $"/api/internet/workspaces/{workspace}/invitations",
+                    new { email = inviteeAddress, role = "reader" });
+                invitation.EnsureSuccessStatusCode();
+                var invite = await invitation.Content.ReadFromJsonAsync<JsonElement>();
+                var personal = await RegisterAsync(invitee, inviteeAuth, inviteeAddress);
+                Assert.NotEqual(workspace, personal);
+                using var joined = await MutateAsync(invitee, HttpMethod.Post, "/api/internet/invitations/accept",
+                    new { token = invite.GetProperty("token").GetString() });
+                joined.EnsureSuccessStatusCode();
+                var session = await invitee.GetFromJsonAsync<JsonElement>("/api/internet/session");
+                var member = Assert.Single(session.GetProperty("workspaces").EnumerateArray(),
+                    item => item.GetProperty("id").GetGuid() == workspace);
+                Assert.Equal("reader", member.GetProperty("role").GetString());
+            }
+
+            async Task SignInExistingAsync(HttpClient authBrowser)
+            {
+                using var challenge = await owner.GetAsync("/account/login");
+                Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
+                using var authorization = await authBrowser.GetAsync(challenge.Headers.Location);
+                Assert.Equal(HttpStatusCode.Redirect, authorization.StatusCode);
+                var loginUri = new Uri(authBrowser.BaseAddress!, authorization.Headers.Location!);
+                Assert.Equal("/account/login", loginUri.AbsolutePath);
+                using var page = await authBrowser.GetAsync(loginUri);
+                page.EnsureSuccessStatusCode();
+                var html = await page.Content.ReadAsStringAsync();
+                using var login = await authBrowser.PostAsync(loginUri.AbsolutePath, PublicRegistrationProtocolTests.Form(
+                    ("Continuation", Field(html, "Continuation")), ("UserName", "security-admin"),
+                    ("Password", auth.AdminPassword), ("__RequestVerificationToken", Field(html, "__RequestVerificationToken"))));
+                Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
+                using var grant = await authBrowser.GetAsync(login.Headers.Location);
+                Assert.Equal(HttpStatusCode.Redirect, grant.StatusCode);
+                using var callback = await owner.GetAsync(grant.Headers.Location);
+                Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
+                Assert.Equal("/documents", callback.Headers.Location?.OriginalString);
+                var session = await owner.GetFromJsonAsync<JsonElement>("/api/internet/session");
+                Assert.Equal(auth.UserId, session.GetProperty("subject").GetString());
+                Assert.True(session.GetProperty("needsOpening").GetBoolean());
+                Assert.Empty(session.GetProperty("workspaces").EnumerateArray());
+            }
 
             HttpClient BambooClient() => new(new CookieContainerHandler
             {

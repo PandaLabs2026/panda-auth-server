@@ -45,7 +45,12 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
     private const string SessionSecret = "synthetic-public-account-browser-session-secret";
 
     [PostgresFact]
-    public async Task BrowserRegistersAndSubscribesThroughRealServices()
+    public Task BrowserRegistersAndSubscribesThroughRealServices() => RunJointAsync(unified: false);
+
+    [PostgresFact]
+    public Task PlatformAccountOpensPublicAccountCenterWithTheSameSubject() => RunJointAsync(unified: true);
+
+    private async Task RunJointAsync(bool unified)
     {
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
         var billing = new Uri(Required("ACCOUNT_TEST_URL"));
@@ -61,6 +66,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         }, new Dictionary<string, string>
         {
             ["Auth:Issuer"] = Issuer, ["Auth:HttpsRequired"] = "true",
+            [AccountAdmission.UnifiedConfigurationKey] = unified.ToString(),
             [PublicRegistrationController.EnabledConfiguration] = "true",
             ["Auth:PublicRegistration:ClientAllowlist"] = Client,
             ["Profile:Enabled"] = "true", ["Profile:AllowedClients:0"] = Client,
@@ -179,7 +185,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo()))); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -259,7 +265,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified)
     {
         using var process = new Process
         {
@@ -270,6 +276,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
                 {
                     Path.Combine(AppContext.BaseDirectory, "Fixtures/PandaAccount/browser.mjs"),
                     port.ToString(System.Globalization.CultureInfo.InvariantCulture), certificatePin,
+                    unified ? OperatorSubject : string.Empty,
                 },
             },
         };
