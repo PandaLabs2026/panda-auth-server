@@ -79,6 +79,9 @@ public sealed class ChangeEmailViewModel
 
     [HiddenInput]
     public string? ReturnUrl { get; init; }
+
+    [HiddenInput]
+    public string? TargetSubject { get; init; }
 }
 
 public sealed class ConfirmEmailChangeViewModel
@@ -92,6 +95,9 @@ public sealed class ConfirmEmailChangeViewModel
 
     [HiddenInput]
     public string? ReturnUrl { get; init; }
+
+    [HiddenInput]
+    public string? TargetSubject { get; init; }
 }
 
 public sealed class AssistedEmailRecoveryViewModel

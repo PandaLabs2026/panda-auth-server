@@ -269,22 +269,33 @@ public sealed class CredentialController(
 
     [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
     [HttpGet("public/change-email")]
-    public IActionResult PublicChangeEmail([FromServices] IAntiforgery antiforgery)
-        => CredentialPanelRequest ? ChangeEmail(antiforgery) : NotFound();
+    public IActionResult PublicChangeEmail([FromServices] IAntiforgery antiforgery, string? subject = null)
+    {
+        if (CredentialPanelRequest) return ChangeEmail(antiforgery);
+        if (!MatchesPublicCredentialSubject(subject)) return Conflict();
+        Response.Headers.CacheControl = "no-store";
+        return View(nameof(ChangeEmail), new ChangeEmailViewModel { TargetSubject = subject });
+    }
 
     [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
     [HttpPost("public/change-email")]
     [ValidateAntiForgeryToken]
     public Task<IActionResult> PublicChangeEmail(ChangeEmailViewModel model, CancellationToken cancellationToken)
-        => CredentialPanelRequest ? ChangeEmail(model, cancellationToken) : Task.FromResult<IActionResult>(NotFound());
+        => CredentialPanelRequest || MatchesPublicCredentialSubject(model.TargetSubject)
+            ? BeginEmailChangeAsync(model, LoginSessionService.PublicScheme, cancellationToken)
+            : Task.FromResult<IActionResult>(Conflict());
 
     [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
     [HttpPost("public/confirm-email-change")]
     [ValidateAntiForgeryToken]
     public Task<IActionResult> PublicConfirmEmailChange(ConfirmEmailChangeViewModel model, CancellationToken cancellationToken)
-        => CredentialPanelRequest
+        => CredentialPanelRequest || MatchesPublicCredentialSubject(model.TargetSubject)
             ? CompleteEmailChangeAsync(model, LoginSessionService.PublicScheme, cancellationToken)
-            : Task.FromResult<IActionResult>(NotFound());
+            : Task.FromResult<IActionResult>(Conflict());
+
+    private bool MatchesPublicCredentialSubject(string? subject)
+        => !string.IsNullOrEmpty(subject)
+            && string.Equals(User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, subject, StringComparison.Ordinal);
 
     [Authorize]
     [HttpGet("change-email")]
@@ -299,7 +310,11 @@ public sealed class CredentialController(
     [Authorize]
     [HttpPost("change-email")]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> ChangeEmail(ChangeEmailViewModel model, CancellationToken cancellationToken)
+    public Task<IActionResult> ChangeEmail(ChangeEmailViewModel model, CancellationToken cancellationToken)
+        => BeginEmailChangeAsync(model, LoginSessionService.Scheme, cancellationToken);
+
+    private async Task<IActionResult> BeginEmailChangeAsync(
+        ChangeEmailViewModel model, string scheme, CancellationToken cancellationToken)
     {
         if (!ModelState.IsValid) return CredentialPanelError(model, "invalid_input");
         var user = await userManager.GetUserAsync(User);
@@ -312,6 +327,16 @@ public sealed class CredentialController(
         var outcome = await verification.BeginEmailChangeAsync(check.User!.Id, model.NewEmail, cancellationToken);
         if (!outcome.Succeeded) return CredentialPanelError(model, "email_unavailable", "无法变更邮箱，请检查目标地址。");
         if (CredentialPanelRequest) return NoContent();
+        if (scheme == LoginSessionService.PublicScheme)
+        {
+            Response.Headers.CacheControl = "no-store";
+            ModelState.Clear();
+            return View(nameof(ConfirmEmailChange), new ConfirmEmailChangeViewModel
+            {
+                NewEmail = model.NewEmail.Trim(),
+                TargetSubject = user.Id,
+            });
+        }
         TempData["PendingEmail"] = model.NewEmail;
         TempData["ReturnUrl"] = NormalizeLocalReturnUrl(model.ReturnUrl);
         return RedirectToAction(nameof(ConfirmEmailChange));
@@ -356,7 +381,13 @@ public sealed class CredentialController(
                 logger.LogError(exception, "旧邮箱变更通知发送失败 userId={UserId}", user.Id);
             }
         }
-        return CredentialPanelRequest ? NoContent() : Redirect(NormalizeLocalReturnUrl(model.ReturnUrl));
+        if (CredentialPanelRequest) return NoContent();
+        if (scheme == LoginSessionService.PublicScheme)
+        {
+            Response.Headers.CacheControl = "no-store";
+            return View("PublicEmailChanged");
+        }
+        return Redirect(NormalizeLocalReturnUrl(model.ReturnUrl));
     }
 
     // Me and the legacy pages use the same credential actions and antiforgery policy.
@@ -367,7 +398,17 @@ public sealed class CredentialController(
             && values.Count == 1 && string.Equals(values[0], userId, StringComparison.Ordinal);
 
     private IActionResult CredentialPanelError(object model, string code, string? message = null)
-        => CredentialPanelRequest ? BadRequest(new { error = code }) : message is null ? View(model) : ViewWithError(model, message);
+    {
+        if (CredentialPanelRequest) return BadRequest(new { error = code });
+        if (message is not null) ModelState.AddModelError(string.Empty, message);
+
+        return model switch
+        {
+            ChangeEmailViewModel => View(nameof(ChangeEmail), model),
+            ConfirmEmailChangeViewModel => View(nameof(ConfirmEmailChange), model),
+            _ => View(model),
+        };
+    }
 
     [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
     [HttpGet("public/change-password")]
