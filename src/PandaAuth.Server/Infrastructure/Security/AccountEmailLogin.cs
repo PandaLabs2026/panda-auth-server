@@ -18,6 +18,9 @@ internal static class AccountEmailLogin
         (user.Audience == AccountAudience.Platform &&
             (UsesEmail(configuration, AccountAudience.Platform) || NativeClients(configuration).Length > 0));
 
+    // Existing database versions require a unique username even for accounts created in email mode.
+    internal static string CompatibilityUserName(PandaUser user) => "account-" + user.Id;
+
     private static string[] NativeClients(IConfiguration? configuration) =>
         configuration?["Auth:EmailLogin:NativeClients"]?
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];

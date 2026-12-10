@@ -24,6 +24,7 @@ internal sealed class PublicRegistrationService(
         if (issuanceBudget is < 1 or > 1000)
             return id;
 
+        var useEmail = AccountEmailLogin.UsesEmail(configuration, AccountAudience.Public);
         var normalized = users.NormalizeEmail(address)!;
         var now = clock.GetUtcNow();
         var threshold = now.AddMinutes(-20);
@@ -36,7 +37,7 @@ internal sealed class PublicRegistrationService(
             if (await db.PublicRegistrationChallenges.CountAsync(x => x.IssuedAt >= threshold, ct) >= issuanceBudget)
                 return id;
             if (await db.Users.AnyAsync(user => user.NormalizedEmail == normalized ||
-                    user.NormalizedUserName == normalized, ct) ||
+                    (!useEmail && user.NormalizedUserName == normalized), ct) ||
                 await db.PublicRegistrationChallenges.CountAsync(x =>
                     x.NormalizedEmail == normalized && x.IssuedAt >= threshold, ct) >= 3)
                 return id;
@@ -51,7 +52,7 @@ internal sealed class PublicRegistrationService(
             db.PublicRegistrationChallenges.Add(new PublicRegistrationChallenge
             {
                 Id = id, TransactionId = transactionId, Email = address, NormalizedEmail = normalized,
-                ProofHash = Hash(proof), IssuedAt = now, ExpiresAt = now.AddMinutes(20),
+                ProofHash = Hash(proof, useEmail), IssuedAt = now, ExpiresAt = now.AddMinutes(20),
             });
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
@@ -75,10 +76,11 @@ internal sealed class PublicRegistrationService(
         if (transactionId == Guid.Empty || proof.Length != 32 || password.Length is < 1 or > 128)
             return null;
 
+        var useEmail = AccountEmailLogin.UsesEmail(configuration, AccountAudience.Public);
         var challenge = await db.PublicRegistrationChallenges.AsNoTracking().SingleOrDefaultAsync(
             x => x.Id == challengeId && x.TransactionId == transactionId, ct);
         if (challenge is null || challenge.ConsumedAt is not null || challenge.ExpiresAt <= clock.GetUtcNow() ||
-            !CryptographicOperations.FixedTimeEquals(Convert.FromHexString(challenge.ProofHash), Convert.FromHexString(Hash(proof))))
+            !CryptographicOperations.FixedTimeEquals(Convert.FromHexString(challenge.ProofHash), Convert.FromHexString(Hash(proof, useEmail))))
             return null;
         if ((await passwords.CheckAsync(password, ct)).Rejected)
             return null;
@@ -93,9 +95,10 @@ internal sealed class PublicRegistrationService(
 
         var account = new PandaUser
         {
-            UserName = challenge.Email, Email = challenge.Email,
+            Email = challenge.Email,
             EmailConfirmed = true, Audience = AccountAudience.Public,
         };
+        account.UserName = useEmail ? AccountEmailLogin.CompatibilityUserName(account) : challenge.Email;
         if (!(await users.CreateAsync(account, password)).Succeeded)
             return null;
 
@@ -111,5 +114,6 @@ internal sealed class PublicRegistrationService(
             .ExecuteUpdateAsync(update => update.SetProperty(x => x.ResultIssuedAt, now), ct) == 1;
     }
 
-    private static string Hash(string proof) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(proof)));
+    private static string Hash(string proof, bool useEmail) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(useEmail ? "email:" + proof : proof)));
 }
