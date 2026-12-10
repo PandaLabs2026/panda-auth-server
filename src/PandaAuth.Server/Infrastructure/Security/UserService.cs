@@ -51,7 +51,7 @@ public class UserService(
             return Task.FromResult<PandaUser?>(null);
         var normalized = NormalizeEmail(email);
         return db.Users.AsNoTracking().SingleOrDefaultAsync(
-            user => user.EmailConfirmed && user.NormalizedEmail == normalized, cancellationToken);
+            user => user.EmailConfirmed && !user.EmailActivationPending && user.NormalizedEmail == normalized, cancellationToken);
     }
 
     public Task<PandaUser?> GetUserAsync(ClaimsPrincipal principal)
@@ -245,7 +245,7 @@ public class UserService(
                 verifiedHash = user.PasswordHash;
                 verification = await hasher.VerifyAsync(verifiedHash, password);
             }
-            if (user.Status != UserStatus.Active) return new(false, IsNotAllowed: true);
+            if (user.Status != UserStatus.Active || user.EmailActivationPending) return new(false, IsNotAllowed: true);
             if (user.LockoutEnabled && user.LockoutEnd > clock.GetUtcNow()) return new(false, IsLockedOut: true);
             var success = verification != PasswordVerificationOutcome.Failed;
             if (success && user.TwoFactorEnabled)

@@ -28,4 +28,8 @@
     }
     <button type="submit">登录</button>
     <p class="footnote"><a href="@recoveryPath@(Model.ReturnUrl is { Length: > 0 } ? $"?returnUrl={Uri.EscapeDataString(Model.ReturnUrl)}" : "")">忘记密码？</a></p>
+    @if (!isPublic)
+    {
+        <p class="footnote"><a href="/account/activate@(Model.ReturnUrl is { Length: > 0 } ? $"?returnUrl={Uri.EscapeDataString(Model.ReturnUrl)}" : "")">激活管理员创建的账号</a></p>
+    }
 </form>

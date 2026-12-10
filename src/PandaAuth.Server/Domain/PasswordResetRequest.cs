@@ -4,6 +4,7 @@ public enum PasswordResetPurpose
 {
     PasswordReset,
     PublicPasswordReset,
+    AdminActivation,
 }
 
 /// <summary>

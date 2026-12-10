@@ -371,6 +371,71 @@ public class CredentialControllerTests
     }
 
     [PostgresFact]
+    public async Task EmailActivation_RequiresAntiforgeryAndDoesNotIssueLoginCookie()
+    {
+        const string email = "activate@example.test";
+        const string start = "/account/activate";
+        const string complete = "/account/complete-activation";
+        var sender = new StubEmailSender();
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
+        {
+            services.AddSingleton<IEmailSender>(sender);
+            services.AddSingleton<IPwnedPasswordChecker>(new StubPwnedChecker());
+        }, new Dictionary<string, string> { ["Auth:EmailLogin:PlatformEnabled"] = "true" });
+
+        string subject;
+        using (var setup = fixture.Host.Services.CreateScope())
+        {
+            var users = setup.ServiceProvider.GetRequiredService<UserService>();
+            var account = new PandaUser
+            {
+                Email = email, UserName = email, EmailActivationPending = true,
+            };
+            Assert.True((await users.CreateAsync(account, "Temporary!Password123")).Succeeded);
+            subject = account.Id;
+        }
+        using var browser = fixture.Browser();
+        using (var noCsrf = await browser.PostAsync(start, PublicRegistrationProtocolTests.Form(("Email", email))))
+            Assert.Equal(HttpStatusCode.BadRequest, noCsrf.StatusCode);
+
+        using var startForm = await browser.GetAsync(start + "/");
+        var html = await startForm.Content.ReadAsStringAsync();
+        Assert.Contains(start, html);
+        using var sent = await browser.PostAsync(start, PublicRegistrationProtocolTests.Form(
+            ("Email", email), ("__RequestVerificationToken", PublicRegistrationProtocolTests.Field(html, "__RequestVerificationToken"))));
+        Assert.Equal(HttpStatusCode.Redirect, sent.StatusCode);
+        Assert.Equal(complete, sent.Headers.Location!.OriginalString);
+        var proof = sender.TakeToken();
+
+        using var setPassword = await browser.GetAsync(complete);
+        var form = await setPassword.Content.ReadAsStringAsync();
+        Assert.Contains(complete, form);
+        using var activated = await browser.PostAsync(complete, PublicRegistrationProtocolTests.Form(
+            ("Email", email), ("Token", proof), ("NewPassword", "Activated!Pass123"),
+            ("__RequestVerificationToken", PublicRegistrationProtocolTests.Field(form, "__RequestVerificationToken"))));
+        Assert.Equal(HttpStatusCode.Redirect, activated.StatusCode);
+        Assert.StartsWith("/account/login", activated.Headers.Location!.OriginalString);
+        if (activated.Headers.TryGetValues("Set-Cookie", out var cookies))
+            Assert.DoesNotContain(cookies, cookie => cookie.StartsWith("PandaAuth.", StringComparison.Ordinal));
+
+        using var verification = fixture.Host.Services.CreateScope();
+        var store = verification.ServiceProvider.GetRequiredService<UserService>();
+        var user = (await store.FindByIdAsync(subject))!;
+        Assert.True(user.EmailConfirmed);
+        Assert.False(user.EmailActivationPending);
+        Assert.True(await store.CheckPasswordAsync(user, "Activated!Pass123"));
+
+        using var loginPage = await browser.GetAsync("/account/login");
+        var loginHtml = await loginPage.Content.ReadAsStringAsync();
+        using var login = await browser.PostAsync("/account/login/email", PublicRegistrationProtocolTests.Form(
+            ("UserName", email), ("Password", "Activated!Pass123"),
+            ("__RequestVerificationToken", PublicRegistrationProtocolTests.Field(loginHtml, "__RequestVerificationToken"))));
+        Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
+        Assert.Contains(login.Headers.GetValues("Set-Cookie"),
+            cookie => cookie.StartsWith(LoginSessionService.Scheme + "=", StringComparison.Ordinal));
+    }
+
+    [PostgresFact]
     public async Task PanelEmailChange_HttpRequiresSignedInCookieAndAntiforgeryForBothWrites()
     {
         const string start = "/account/change-email";

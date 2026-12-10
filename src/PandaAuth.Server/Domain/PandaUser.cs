@@ -19,6 +19,7 @@ public sealed class PandaUser
     public string? NormalizedEmail { get; set; }
     // Migrated users may still sign in while false. Sensitive account workflows gate on it.
     public bool EmailConfirmed { get; set; }
+    public bool EmailActivationPending { get; set; }
     public string? PasswordHash { get; set; }
     // Credential material is deliberately not migrated. A preserved true value blocks
     // password-only sign-in until an administrator resets/reconfigures MFA.

@@ -46,6 +46,23 @@ public class AdminUsersControllerTests
         return user;
     }
 
+    [Fact]
+    public async Task CreateEmailInvitation_WithholdsPasswordAndRequiresActivation()
+    {
+        var (controller, provider, _) = Create();
+        using var ownedProvider = provider;
+        var result = await controller.Create(new AdminCreateUserRequest
+        {
+            Email = " invited@example.test ", ActivateByEmail = true, DisplayName = "Invited user",
+        }, default);
+        var created = Assert.IsType<AdminCreateUserResponse>(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Null(created.Password);
+        Assert.Equal("invited@example.test", created.Email);
+        var account = await provider.GetRequiredService<UserService>().FindByIdAsync(created.Id);
+        Assert.True(account!.EmailActivationPending);
+        Assert.False(account.EmailConfirmed);
+    }
+
     private static AdminPageResult<AdminUserSummary> PageOf(IActionResult result)
     {
         var ok = Assert.IsType<OkObjectResult>(result);

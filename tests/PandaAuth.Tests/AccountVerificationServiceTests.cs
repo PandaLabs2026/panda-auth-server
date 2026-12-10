@@ -98,6 +98,39 @@ public class AccountVerificationServiceTests
     }
 
     [Fact]
+    public async Task AdminInvitationActivatesOnlyItsPendingAccountAndConsumesItsOwnProof()
+    {
+        await using var host = CreateHost();
+        var invited = await SeedUserAsync(host.Provider, "invited@example.com", emailConfirmed: false);
+        var legacy = await SeedUserAsync(host.Provider, "legacy@example.com", emailConfirmed: false);
+        using var scope = host.Provider.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
+        var users = scope.ServiceProvider.GetRequiredService<UserService>();
+        var account = (await users.FindByIdAsync(invited.Id))!;
+        account.EmailActivationPending = true;
+        Assert.True((await users.UpdateAsync(account)).Succeeded);
+
+        Assert.False((await users.VerifyLoginAsync(account, "Strong!Pass123", true)).Succeeded);
+        await service.BeginEmailConfirmationAsync(account.Id);
+        await service.BeginPasswordResetAsync(account.Email!);
+        await service.BeginActivationAsync(legacy.Email!);
+        Assert.Empty(host.Email.Messages);
+
+        await service.BeginActivationAsync(account.Email!);
+        var proof = host.Email.TakeToken();
+        Assert.False((await service.ConsumePasswordResetAsync(account.Email!, proof, "Activated!Pass123")).Succeeded);
+        Assert.False((await service.ConsumeActivationAsync(legacy.Email!, proof, "Activated!Pass123")).Succeeded);
+        Assert.True((await service.ConsumeActivationAsync(account.Email!, proof, "Activated!Pass123")).Succeeded);
+        Assert.False((await service.ConsumeActivationAsync(account.Email!, proof, "Another!Pass123")).Succeeded);
+
+        var activated = (await users.FindByIdAsync(invited.Id))!;
+        Assert.Equal(invited.Id, activated.Id);
+        Assert.True(activated.EmailConfirmed);
+        Assert.False(activated.EmailActivationPending);
+        Assert.True(await users.CheckPasswordAsync(activated, "Activated!Pass123"));
+    }
+
+    [Fact]
     public async Task EmailConfirmationToken_CannotBeUsedForEmailChange()
     {
         await using var host = CreateHost();

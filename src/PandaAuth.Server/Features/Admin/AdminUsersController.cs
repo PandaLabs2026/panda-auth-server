@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -111,7 +112,23 @@ public sealed class AdminUsersController(
         if (!AdminApiAuthorization.HasValidMfa(User)) return AdminApiAuthorization.MfaRequired();
         if (!ModelState.IsValid) return ValidationProblem(ModelState);
 
-        if (request is null || string.IsNullOrWhiteSpace(request.UserName))
+        if (request is null)
+            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "请求体不能为空");
+
+        var activateByEmail = request.ActivateByEmail;
+        var email = string.IsNullOrWhiteSpace(request.Email) ? null : request.Email.Trim();
+        if (activateByEmail)
+        {
+            if (email is null || !new EmailAddressAttribute().IsValid(email))
+                return Problem(statusCode: StatusCodes.Status400BadRequest, title: "必须提供有效的激活邮箱");
+            if (!string.IsNullOrEmpty(request.Password) || !string.IsNullOrEmpty(request.UserName) || request.GrantAdminRole)
+                return Problem(statusCode: StatusCodes.Status400BadRequest, title: "邮件激活由本人设置密码，激活后再授予管理员角色");
+        }
+        else if (AccountEmailLogin.UsesEmail(configuration, AccountAudience.Platform))
+        {
+            return Problem(statusCode: StatusCodes.Status409Conflict, title: "此实例需要使用邮件激活建号");
+        }
+        else if (string.IsNullOrWhiteSpace(request.UserName))
         {
             return Problem(statusCode: StatusCodes.Status400BadRequest, title: "用户名不能为空",
                 detail: "必须提供 UserName。");
@@ -124,9 +141,10 @@ public sealed class AdminUsersController(
 
         var user = new PandaUser
         {
-            UserName = request.UserName.Trim(),
-            Email = string.IsNullOrWhiteSpace(request.Email) ? null : request.Email.Trim(),
+            UserName = activateByEmail ? email : request.UserName.Trim(),
+            Email = email,
             EmailConfirmed = false,
+            EmailActivationPending = activateByEmail,
             RegisterChannel = RegisterChannel.Admin,
         };
 
@@ -173,7 +191,8 @@ public sealed class AdminUsersController(
                 new
                 {
                     userName = user.UserName,
-                    generatedPassword = generated,
+                    generatedPassword = generated && !activateByEmail,
+                    activateByEmail,
                     grantAdminRole = request.GrantAdminRole && roleGrantError is null,
                     roleGrantError,
                 },
@@ -181,7 +200,7 @@ public sealed class AdminUsersController(
             cancellationToken);
         await securityEvents.RecordAsync(SecurityEventEntryFor(
             "user.created", user.Id,
-            new { generatedPassword = generated, grantAdminRole = request.GrantAdminRole && roleGrantError is null }), cancellationToken);
+            new { generatedPassword = generated && !activateByEmail, activateByEmail, grantAdminRole = request.GrantAdminRole && roleGrantError is null }), cancellationToken);
         logger.LogInformation(
             "管理员 {Actor} 创建了用户 {UserId}（{UserName}）。",
             User.FindFirst(Claims.Subject)?.Value, user.Id, user.UserName);
@@ -192,7 +211,7 @@ public sealed class AdminUsersController(
                 detail: $"{roleGrantError}。账号已可用；明文初始密码未返回，请用「重置密码」重新生成，并稍后经角色管理补授。");
         }
 
-        return Ok(new AdminCreateUserResponse(user.Id, user.UserName!, user.Email, generated ? password : null));
+        return Ok(new AdminCreateUserResponse(user.Id, user.UserName!, user.Email, generated && !activateByEmail ? password : null));
     }
 
     [HttpGet("{id}")]
@@ -304,6 +323,9 @@ public sealed class AdminUsersController(
         {
             return blocked;
         }
+
+        if (user.EmailActivationPending)
+            return Problem(statusCode: StatusCodes.Status409Conflict, title: "请由账号持有人完成邮件激活");
 
         // 封禁自重置：管理员重置自己的密码会跳过旧密码验证并强制下线自己（会话与令牌全部吊销），
         // 新密码只能靠响应卡片一次性带回——一旦没接住就被锁在门外。改自己的密码属自助流程
@@ -725,7 +747,7 @@ public sealed class AdminUsersController(
 
         var newEmail = request.Email is { } email ? email.Trim() : null;
         var emailChanged = request.HasEmail && !string.Equals(user.Email, newEmail, StringComparison.OrdinalIgnoreCase);
-        if (emailChanged && AccountEmailLogin.ProtectsEmail(configuration, user))
+        if (emailChanged && (user.EmailActivationPending || AccountEmailLogin.ProtectsEmail(configuration, user)))
             return Problem(statusCode: StatusCodes.Status409Conflict, title: "登录邮箱需要独立验证",
                 detail: "请通过受保护的邮箱变更流程验证新地址。");
         var nicknameChanged = (request.HasDisplayName || request.HasNickname) &&

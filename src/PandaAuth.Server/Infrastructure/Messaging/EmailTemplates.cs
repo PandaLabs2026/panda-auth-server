@@ -21,6 +21,12 @@ public static class EmailTemplates
         TokenMessage("重置密码", "你正在恢复 PandaAuth 账号。", token)
     );
 
+    public static (string Subject, string Html) AdminActivation(string token) =>
+    (
+        "激活你的 PandaAuth 账号",
+        TokenMessage("激活账号", "请回到激活页面验证邮箱并设置密码。", token)
+    );
+
     public static (string Subject, string Html) EmailChangeNotice() =>
     (
         "你的 PandaAuth 邮箱已更改",

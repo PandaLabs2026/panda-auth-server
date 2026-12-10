@@ -67,7 +67,7 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     {
         // Fetch again after optimistic retries; never issue a ticket from stale account state.
         var current = await users.ReloadAsync(user.Id);
-        if (current is null || current.Status != UserStatus.Active ||
+        if (current is null || current.Status != UserStatus.Active || current.EmailActivationPending ||
             current.SecurityStamp != user.SecurityStamp || !Allows(current, audience) ||
             (audience == AccountAudience.Platform && current.PlatformAccessVersion != user.PlatformAccessVersion))
             throw new InvalidOperationException("Account changed during sign-in.");

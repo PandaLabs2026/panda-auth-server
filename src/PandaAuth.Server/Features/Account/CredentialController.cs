@@ -30,6 +30,7 @@ public sealed class CredentialController(
     /// <summary>忘记密码：存在与否都走同一签发路径、回同一句话。</summary>
     [HttpGet("forgot-password")]
     [HttpGet("public/forgot-password")]
+    [HttpGet("activate")]
     public IActionResult ForgotPassword(string? returnUrl = null)
     {
         var prefix = RecoveryPrefix();
@@ -38,6 +39,7 @@ public sealed class CredentialController(
 
     [HttpPost("forgot-password")]
     [HttpPost("public/forgot-password")]
+    [HttpPost("activate")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ForgotPassword(ForgotPasswordViewModel model, CancellationToken cancellationToken)
     {
@@ -49,28 +51,35 @@ public sealed class CredentialController(
 
         var email = model.Email.Trim();
         var returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl);
+        var activation = IsActivation();
+        var next = activation ? "/account/complete-activation" : prefix + "/reset-password";
+        var info = activation ? "如果该账号等待激活，请查收邮件中的一次性令牌。" : RecoveryMessage;
         using var ipLease = AttemptRecoveryByIp(prefix);
         if (!ipLease.IsAcquired)
         {
             // 限流命中与成功发出同形（同一跳转、同一提示），不暴露差异。
             TempData[RecoveryKey(prefix, "ResetEmail")] = email;
             TempData[RecoveryKey(prefix, "ReturnUrl")] = returnUrl;
-            TempData[RecoveryKey(prefix, "Info")] = RecoveryMessage;
-            return LocalRedirect(prefix + "/reset-password");
+            TempData[RecoveryKey(prefix, "Info")] = info;
+            return LocalRedirect(next);
         }
 
-        await verification.BeginPasswordResetAsync(email, cancellationToken, RecoveryAudience(prefix));
+        if (activation)
+            await verification.BeginActivationAsync(email, cancellationToken);
+        else
+            await verification.BeginPasswordResetAsync(email, cancellationToken, RecoveryAudience(prefix));
 
         // 中性完成后直接带邮箱进重置页（PRG：刷新/回退不重复发信）。
         // ReturnUrl（发起方授权上下文）随 TempData 与表单隐藏字段双层携带，重置完成后回原发起方。
         TempData[RecoveryKey(prefix, "ResetEmail")] = email;
         TempData[RecoveryKey(prefix, "ReturnUrl")] = returnUrl;
-        TempData[RecoveryKey(prefix, "Info")] = RecoveryMessage;
-        return LocalRedirect(prefix + "/reset-password");
+        TempData[RecoveryKey(prefix, "Info")] = info;
+        return LocalRedirect(next);
     }
 
     [HttpGet("reset-password")]
     [HttpGet("public/reset-password")]
+    [HttpGet("complete-activation")]
     public IActionResult ResetPassword()
     {
         var prefix = RecoveryPrefix();
@@ -85,6 +94,7 @@ public sealed class CredentialController(
 
     [HttpPost("reset-password")]
     [HttpPost("public/reset-password")]
+    [HttpPost("complete-activation")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ResetPassword(ResetPasswordViewModel model, CancellationToken cancellationToken)
     {
@@ -110,20 +120,33 @@ public sealed class CredentialController(
                 : "暂时无法核验密码安全性，请稍后再试。");
         }
 
-        var outcome = await verification.ConsumePasswordResetAsync(
-            email, model.Token, model.NewPassword, cancellationToken, beforeCommit: async (userId, token) =>
-            {
-                await tokenRevoker.RevokeUserTokensAsync(userId, cancellationToken: token);
-                await securityEvents.RecordAsync(new SecurityEventEntry(
-                    "user.password_reset", userId, null, "user", userId, "email_token",
-                    new { source = "forgot_password" }, HttpContext.Connection.RemoteIpAddress?.ToString(),
-                    Request.Headers.UserAgent.ToString(), HttpContext.TraceIdentifier), token);
-            }, audience: RecoveryAudience(prefix));
+        var activation = IsActivation();
+        var outcome = activation
+            ? await verification.ConsumeActivationAsync(email, model.Token, model.NewPassword, cancellationToken, RecordProofAsync)
+            : await verification.ConsumePasswordResetAsync(email, model.Token, model.NewPassword, cancellationToken,
+                RecordProofAsync, RecoveryAudience(prefix));
+
+        async Task RecordProofAsync(string userId, CancellationToken token)
+        {
+            await tokenRevoker.RevokeUserTokensAsync(userId, cancellationToken: token);
+            await securityEvents.RecordAsync(new SecurityEventEntry(
+                activation ? "user.email_activated" : "user.password_reset",
+                userId, null, "user", userId, "email_token",
+                new { source = activation ? "admin_invitation" : "forgot_password" },
+                HttpContext.Connection.RemoteIpAddress?.ToString(),
+                Request.Headers.UserAgent.ToString(), HttpContext.TraceIdentifier), token);
+        }
         if (!outcome.Succeeded)
         {
             return ViewWithError(model, outcome.Error == AccountVerificationError.PasswordPolicy
                 ? "新密码不合规。"
                 : "令牌错误、已使用或已过期。");
+        }
+
+        if (activation)
+        {
+            TempData["Notice"] = "账号已激活，请使用邮箱和新密码登录。";
+            return RedirectToAction("Login", "Account", new { returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl) });
         }
 
         logger.LogInformation("用户通过邮箱恢复重置密码 userId={UserId}", outcome.SecurityEvent!.SubjectId);
@@ -148,6 +171,7 @@ public sealed class CredentialController(
     {
         var prefix = Request.Path.StartsWithSegments("/account/public") ? "/account/public" : "/account";
         ViewData["RecoveryPrefix"] = prefix;
+        ViewData["Activation"] = IsActivation();
         if (RecoveryAudience(prefix) == AccountAudience.Public)
             ViewData["PublicIdentityName"] = "Panda Labs";
         return prefix;
@@ -156,7 +180,14 @@ public sealed class CredentialController(
     private static AccountAudience RecoveryAudience(string prefix) =>
         prefix == "/account/public" ? AccountAudience.Public : AccountAudience.Platform;
 
-    private static string RecoveryKey(string prefix, string key) =>
+    private bool IsActivation()
+    {
+        var path = new PathString(Request.Path.Value?.TrimEnd('/'));
+        return path == "/account/activate" || path == "/account/complete-activation";
+    }
+
+    private string RecoveryKey(string prefix, string key) =>
+        IsActivation() ? "Activation" + key :
         RecoveryAudience(prefix) == AccountAudience.Public ? "Public" + key : key;
 
     private RateLimitLease AttemptRecoveryByIp(string prefix)
