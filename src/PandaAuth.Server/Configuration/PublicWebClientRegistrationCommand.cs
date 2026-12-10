@@ -20,7 +20,10 @@ internal static class PublicWebClientRegistrationCommand
     private const string Issuer = "https://auth.pandacloud.cc/";
 
     internal const string DriveArgument = "--register-public-drive-client-only";
+    internal const string AccountSessionClient = "panda-account-session-api";
+    private const string AccountWebClient = "panda-account-web";
     private const string AccountAdminClient = "panda-account-admin-web";
+    private static readonly Uri AccountOrigin = new("https://account.pandacloud.cc/");
     private const string DriveSection = "Auth:PublicDriveClientRegistration";
     private const string DriveClient = "panda-drive-desktop";
     private const string DriveScope = "drive.team.sync";
@@ -47,23 +50,27 @@ internal static class PublicWebClientRegistrationCommand
         var secret = section["ClientSecret"];
         var accountCenter = section["Kind"] == "account-center";
         var accountAdmin = section["Kind"] == "account-admin";
+        var standaloneAccount = clientId == AccountWebClient;
+        var centerOrigin = standaloneAccount ? AccountOrigin : new Uri(Issuer);
+        var centerRoot = standaloneAccount ? "me" : "public/me";
         var configuredRegistration = section["AllowAccountCenterRegistration"];
         var hasRegistration = bool.TryParse(configuredRegistration, out var allowAccountCenterRegistration);
         if ((configuredRegistration is not null && !hasRegistration) || (setEligibility && (!accountCenter || !hasRegistration)) ||
-            (allowAccountCenterRegistration && !accountCenter) ||
+            (allowAccountCenterRegistration && !accountCenter) || (standaloneAccount && !accountCenter) ||
             accountAdmin != string.Equals(clientId, AccountAdminClient, StringComparison.Ordinal))
             return Reject(output, "public_client_registration_input_invalid");
 
         var sessionSecret = section["SessionStateClientSecret"];
         if (section["Kind"] is not ("account-center" or "account-admin" or "product") ||
-            clientId is null || !Regex.IsMatch(clientId, @"\A[a-z][a-z0-9-]{2,95}\z") || FirstPartyClients.All.Contains(clientId) || clientId == PandaAuthSessionApi.PublicMeClientId ||
+            clientId is null || !Regex.IsMatch(clientId, @"\A[a-z][a-z0-9-]{2,95}\z") || FirstPartyClients.All.Contains(clientId) ||
+            clientId is PandaAuthSessionApi.PublicMeClientId or AccountSessionClient ||
             !ValidSecret(secret) || (accountCenter && (!ValidSecret(sessionSecret) || sessionSecret == secret)) ||
             !ExactHttps(section["RedirectUri"], out var callback) || !ExactHttps(section["PostLogoutRedirectUri"], out var logout) ||
             logout.Origin() != callback.Origin() || logout == callback ||
-            (accountCenter && (callback.AbsolutePath != "/public/me/callback/login/pandaauth" ||
-                logout.AbsolutePath != "/public/me/callback/logout/pandaauth" || callback.Origin() != new Uri(Issuer).Origin())) ||
-            (accountAdmin && (callback.AbsolutePath != "/account-admin/callback/pandaauth" ||
-                logout.AbsolutePath != "/account-admin/callback/logout/pandaauth" || callback.Origin() != new Uri(Issuer).Origin())))
+            (accountCenter && (callback.AbsoluteUri != new Uri(centerOrigin, centerRoot + "/callback/login/pandaauth").AbsoluteUri ||
+                logout.AbsoluteUri != new Uri(centerOrigin, centerRoot + "/callback/logout/pandaauth").AbsoluteUri)) ||
+            (accountAdmin && (callback.AbsoluteUri != new Uri(AccountOrigin, "admin/callback/pandaauth").AbsoluteUri ||
+                logout.AbsoluteUri != new Uri(AccountOrigin, "admin/callback/logout/pandaauth").AbsoluteUri)))
             return Reject(output, "public_client_registration_input_invalid");
 
         var report = StartupConfiguration.Validate(configuration, environment, migrate: true);
@@ -130,7 +137,8 @@ internal static class PublicWebClientRegistrationCommand
 
                 var sessionClient = new OpenIddictApplicationDescriptor
                 {
-                    ClientId = PandaAuthSessionApi.PublicMeClientId, ClientSecret = sessionSecret,
+                    ClientId = standaloneAccount ? AccountSessionClient : PandaAuthSessionApi.PublicMeClientId,
+                    ClientSecret = sessionSecret,
                     ClientType = ClientTypes.Confidential, ConsentType = ConsentTypes.Implicit,
                     Permissions = { Permissions.Endpoints.Token, Permissions.GrantTypes.ClientCredentials,
                         Permissions.Prefixes.Scope + PandaAuthSessionApi.Scope },

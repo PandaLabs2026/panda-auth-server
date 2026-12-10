@@ -12,13 +12,14 @@ const fixture = await mkdtemp(join(tmpdir(), 'account-browser-joint-'));
 const browser = spawn(chrome, [
   '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run', '--disable-background-networking',
   '--no-proxy-server', `--user-data-dir=${fixture}`, '--remote-debugging-port=0',
-  `--host-resolver-rules=MAP auth.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP * ~NOTFOUND`,
+  `--host-resolver-rules=MAP auth.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP account.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP * ~NOTFOUND`,
   `--ignore-certificate-errors-spki-list=${pin}`, 'about:blank',
 ], { stdio: 'ignore' });
 let socket;
 let sequence = 0;
 const network = [];
-const origin = 'https://auth.pandacloud.cc';
+const issuer = 'https://auth.pandacloud.cc';
+const origin = 'https://account.pandacloud.cc';
 
 async function waitFor(probe, detail, attempts = 100) {
   for (let attempt = 0; attempt < attempts; ++attempt) {
@@ -113,8 +114,8 @@ try {
   });
   await command('Network.enable');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
-  await navigate('/public/me/login');
-  await submit('form[action="/public/me/register"]');
+  await navigate('/me/login');
+  await submit('form[action="/me/register"]');
   await fill('input[name=Email]', 'account-browser-joint@example.test');
   await submit('input[name=Email]');
   await visible('input[name=Proof]');
@@ -123,16 +124,22 @@ try {
   await fill('input[name=Proof]', proof);
   await fill('input[name=Password]', 'Fixture!BrowserAccount1234');
   await submit('input[name=Password]');
-  await waitFor(() => evaluate('fetch("/public/me/api/session").then(r => r.status === 200)'), 'OIDC callback and authenticated session');
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
+    fetch("/me/api/session").then(r => r.status === 200)`), 'OIDC callback and authenticated session');
+  assert(network.some(request => request.includes(`${issuer}/connect/authorize`)), 'Account login must use the Auth issuer');
+  assert(network.some(request => request.includes(`${origin}/me/callback/login/pandaauth`)), 'Account login must return to /me');
+  const { cookies: accountCookies } = await command('Network.getCookies', { urls: [origin + '/me/'] });
+  assert(accountCookies.length > 0 && accountCookies.every(cookie => cookie.domain === 'account.pandacloud.cc'),
+    'Account session cookies must be host-only');
 
-  const publicSubject = await evaluate('fetch("/public/me/api/session").then(r => r.json()).then(s => s.subject)');
+  const publicSubject = await evaluate('fetch("/me/api/session").then(r => r.json()).then(s => s.subject)');
   assert(publicSubject, "Authenticated subject is missing");
-  await navigate('/public/me/profile');
+  await navigate('/me/profile');
   await fill('#profile-name', 'PandaAccount Browser Fixture');
   await evaluate('document.querySelector("#profile-name").closest("form").requestSubmit()');
-  await waitFor(() => evaluate('fetch("/public/me/api/profile").then(r => r.ok && r.json()).then(p => p.displayName === "PandaAccount Browser Fixture")'),
+  await waitFor(() => evaluate('fetch("/me/api/profile").then(r => r.ok && r.json()).then(p => p.displayName === "PandaAccount Browser Fixture")'),
     'Saved profile');
-  await navigate('/public/me/my-apps');
+  await navigate('/me/my-apps');
   await rendered('PandaDrive');
   if (process.env.PANDA_ACCOUNT_TEST_STATUS_CONTROL) {
     const control = new URL(process.env.PANDA_ACCOUNT_TEST_STATUS_CONTROL);
@@ -149,7 +156,7 @@ try {
         signal: AbortSignal.timeout(10000),
       });
       assert.equal(response.status, 204, `Product status fixture did not complete ${action}`);
-      await navigate('/public/me/my-apps');
+      await navigate('/me/my-apps');
     }
     async function assertAppStates(bamboo, drive) {
       await waitFor(() => evaluate(`(() => {
@@ -164,7 +171,7 @@ try {
     await assertAppStates('Activated', 'Not activated');
     await changeProductState('open-drive');
     await assertAppStates('Activated', 'Activated');
-    const suppliedHeader = await evaluate(`fetch("/public/me/api/my-apps", {
+    const suppliedHeader = await evaluate(`fetch("/me/api/my-apps", {
       headers: {"X-Account-Subject": "unopened-other-subject"},
     }).then(response => response.json())`);
     assert.deepEqual(Object.fromEntries(suppliedHeader.apps.map(app => [app.id, app.status])),
@@ -173,19 +180,19 @@ try {
     await assertAppStates('Activated', 'Access status unknown');
     console.log('Both real product states followed the authenticated public subject, including a single-provider outage.');
   }
-  await navigate('/public/me/subscriptions');
+  await navigate('/me/subscriptions');
   await rendered('Fixture · bamboo');
   await clickLabel('Confirm free subscription');
   await rendered('Zero-value order');
   await clickLabel('Cancel subscription');
   await rendered('No active entitlements.');
-  assert.equal(await evaluate('fetch("/public/me/api/billing/entitlements").then(r => r.json()).then(data => data.length)'), 0);
+  assert.equal(await evaluate('fetch("/me/api/billing/entitlements").then(r => r.json()).then(data => data.length)'), 0);
 
   await evaluate(`(async () => {
-    const { token } = await fetch("/public/me/api/antiforgery").then(r => r.json());
+    const { token } = await fetch("/me/api/antiforgery").then(r => r.json());
     const form = document.createElement("form");
     form.method = "POST";
-    form.action = "/public/me/api/logout";
+    form.action = "/me/api/logout";
     const input = document.createElement("input");
     input.type = "hidden";
     input.name = "__RequestVerificationToken";
@@ -194,15 +201,19 @@ try {
     document.body.append(form);
     form.submit();
   })()`);
-  await waitFor(() => evaluate('fetch("/public/me/api/session").then(r => r.status === 401)'), 'post-logout refusal');
-  await navigate('/account-admin/challenge');
+  await waitFor(() => evaluate('fetch("/me/api/session").then(r => r.status === 401)'), 'post-logout refusal');
+  await navigate('/admin');
+  await visible('a[href="/admin/challenge"]');
+  await evaluate(`document.querySelector('a[href="/admin/challenge"]').click()`);
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)}`), 'admin challenge on the Auth issuer');
   const operatorPassword = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
   assert(operatorPassword, "Platform operator fixture is unavailable");
   await fill('input[name=UserName]', 'security-admin');
   await fill('input[name=Password]', operatorPassword);
   await submit('input[name=UserName]');
   await rendered('订单与权益');
-  await navigate('/account-admin/?subject=' + encodeURIComponent(publicSubject));
+  assert(network.some(request => request.includes(`${origin}/admin/callback/pandaauth`)), 'Admin login must return to /admin');
+  await navigate('/admin/?subject=' + encodeURIComponent(publicSubject));
   await rendered(publicSubject);
   await rendered('已取消');
 

@@ -38,7 +38,8 @@ namespace PandaAuth.Tests;
 public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
 {
     private const string Issuer = "https://auth.pandacloud.cc/";
-    private const string Client = "fixture-public-account-browser";
+    private const string AccountOrigin = "https://account.pandacloud.cc/";
+    private const string Client = "panda-account-web";
     private const string OperatorSubject = "ffe34276d82143239ca92c6a581e8007";
     private const string OperatorClient = "panda-account-admin-web";
     private const string SessionSecret = "synthetic-public-account-browser-session-secret";
@@ -61,6 +62,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         {
             ["Auth:Issuer"] = Issuer, ["Auth:HttpsRequired"] = "true",
             [PublicRegistrationController.EnabledConfiguration] = "true",
+            ["Auth:PublicRegistration:ClientAllowlist"] = Client,
             ["Profile:Enabled"] = "true", ["Profile:AllowedClients:0"] = Client,
         }, userId: OperatorSubject);
         await RegisterClientAsync(auth);
@@ -74,9 +76,12 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             builder.UseSetting("Auth:PublicAccounts", "true");
             builder.UseSetting("Auth:ClientId", Client);
             builder.UseSetting("Auth:ClientSecret", SecurityProtocolFixture.Secret);
+            builder.UseSetting("Auth:SessionState:ClientId", PublicWebClientRegistrationCommand.AccountSessionClient);
             builder.UseSetting("Auth:SessionState:ClientSecret", SessionSecret);
             builder.UseSetting("Auth:DataProtectionKeyPath", "");
             builder.UseSetting("Profile:Enabled", "true");
+            builder.UseSetting("AccountCenter:PublicOrigin", AccountOrigin);
+            builder.UseSetting("AccountCenter:UseStandaloneRoutes", "true");
             builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
             builder.UseSetting("AccountCenter:CatalogueUrl", billing.AbsoluteUri);
             builder.UseSetting("AccountCenter:CatalogueToken", Required("ACCOUNT_TEST_TOKEN"));
@@ -101,7 +106,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         await using var admin = new WebApplicationFactory<AccountAdmin::Program>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment(Environments.Development).UseContentRoot(Required("PANDA_ACCOUNT_ADMIN_ROOT"));
-            builder.UseSetting("Admin:PublicOrigin", Issuer);
+            builder.UseSetting("Admin:PublicOrigin", AccountOrigin);
             builder.UseSetting("Admin:OperationsOrigin", billing.AbsoluteUri);
             builder.UseSetting("Admin:OperationsToken", Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
             builder.UseSetting("Auth:ClientId", OperatorClient);
@@ -128,6 +133,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             RSASignaturePadding.Pkcs1);
         var names = new SubjectAlternativeNameBuilder();
         names.AddDnsName("auth.pandacloud.cc");
+        names.AddDnsName("account.pandacloud.cc");
         certificateRequest.CertificateExtensions.Add(names.Build());
         using var certificate = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
         var builder = WebApplication.CreateBuilder();
@@ -137,22 +143,33 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         var journey = new ConcurrentQueue<string>();
         gateway.Run(async context =>
         {
-            if (context.Request.Path == "/__fixture/mail")
+            var host = context.Request.Host.Host;
+            if (host == "auth.pandacloud.cc" && context.Request.Path == "/__fixture/mail")
             {
                 await context.Response.WriteAsJsonAsync(new { proof = mail.Proof });
                 return;
             }
-            if (context.Request.Path == "/__fixture/operator")
+            if (host == "auth.pandacloud.cc" && context.Request.Path == "/__fixture/operator")
             {
                 await context.Response.WriteAsJsonAsync(new { password = auth.AdminPassword });
                 return;
             }
-            var transport = context.Request.Path.StartsWithSegments("/public/me") ? webTransport :
-                context.Request.Path.StartsWithSegments("/account-admin") ? adminTransport : authTransport;
+            var transport = host switch
+            {
+                "auth.pandacloud.cc" => authTransport,
+                "account.pandacloud.cc" when context.Request.Path.StartsWithSegments("/me") => webTransport,
+                "account.pandacloud.cc" when context.Request.Path.StartsWithSegments("/admin") => adminTransport,
+                _ => null,
+            };
+            if (transport is null)
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return;
+            }
             try
             {
                 await RelayAsync(context, transport);
-                journey.Enqueue($"{context.Request.Method} {context.Request.Path} {context.Response.StatusCode}");
+                journey.Enqueue($"{context.Request.Method} {host}{context.Request.Path} {context.Response.StatusCode}");
             }
             catch (Exception exception)
             {
@@ -194,8 +211,8 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             [prefix + "ClientId"] = Client,
             [prefix + "ClientSecret"] = SecurityProtocolFixture.Secret,
             [prefix + "SessionStateClientSecret"] = SessionSecret,
-            [prefix + "RedirectUri"] = Issuer + "public/me/callback/login/pandaauth",
-            [prefix + "PostLogoutRedirectUri"] = Issuer + "public/me/callback/logout/pandaauth",
+            [prefix + "RedirectUri"] = AccountOrigin + "me/callback/login/pandaauth",
+            [prefix + "PostLogoutRedirectUri"] = AccountOrigin + "me/callback/logout/pandaauth",
         }).Build();
         var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
         {
@@ -209,8 +226,8 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         settings[prefix + "Kind"] = "account-admin";
         settings[prefix + "AllowAccountCenterRegistration"] = "false";
         settings[prefix + "ClientId"] = OperatorClient;
-        settings[prefix + "RedirectUri"] = Issuer + "account-admin/callback/pandaauth";
-        settings[prefix + "PostLogoutRedirectUri"] = Issuer + "account-admin/callback/logout/pandaauth";
+        settings[prefix + "RedirectUri"] = AccountOrigin + "admin/callback/pandaauth";
+        settings[prefix + "PostLogoutRedirectUri"] = AccountOrigin + "admin/callback/logout/pandaauth";
         var adminStatus = await PublicWebClientRegistrationCommand.RunAsync(
             [PublicWebClientRegistrationCommand.Argument], settings, environment, output);
         Assert.True(adminStatus == 0, output.ToString());
@@ -220,7 +237,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
     {
         var inbound = context.Request;
         using var request = new HttpRequestMessage(new HttpMethod(inbound.Method),
-            new Uri(new Uri(Issuer), inbound.Path + inbound.QueryString.ToString()));
+            new Uri($"https://{inbound.Host.Host}{inbound.Path}{inbound.QueryString}"));
         if (inbound.ContentLength > 0 || inbound.Headers.ContainsKey("Transfer-Encoding"))
             request.Content = new StreamContent(inbound.Body);
         foreach (var (name, value) in inbound.Headers)
