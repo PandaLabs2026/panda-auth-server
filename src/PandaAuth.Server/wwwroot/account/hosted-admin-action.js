@@ -1,0 +1,69 @@
+(() => {
+  const path = "/account/security/admin-action";
+  const status = document.getElementById("action-status");
+  const form = document.getElementById("action-confirm");
+  const totp = document.getElementById("action-totp");
+  const password = document.getElementById("action-password");
+  const ticket = new URLSearchParams(location.hash.slice(1)).get("ticket");
+  history.replaceState(history.state, "", path);
+
+  if (!ticket || !/^[A-Za-z0-9_-]{1,16384}$/.test(ticket)) {
+    status.textContent = "确认请求已失效，请返回身份管理重新发起。";
+    return;
+  }
+
+  const headers = { "X-Panda-Admin-Action": ticket };
+  const names = {
+    "admin.users.update-roles": "变更用户角色",
+    "admin.clients.rotate-secret": "轮换客户端密钥",
+  };
+  void open();
+
+  async function open() {
+    try {
+      const response = await fetch(path + "/details", { headers, cache: "no-store", redirect: "error" });
+      if (!response.ok) throw new Error();
+      const detail = await response.json();
+      if (!Object.hasOwn(names, detail.operation) || typeof detail.csrf !== "string") throw new Error();
+      document.getElementById("action-name").textContent = names[detail.operation];
+      document.getElementById("action-target").textContent = detail.targetId;
+      if (Array.isArray(detail.roles)) {
+        const roles = document.getElementById("action-roles");
+        roles.textContent = detail.roles.length ? detail.roles.join("、") : "移除全部角色";
+        roles.hidden = document.getElementById("action-roles-label").hidden = false;
+      }
+      password.required = detail.passwordRequired === true;
+      document.getElementById("action-password-field").hidden = !password.required;
+      document.getElementById("action-details").hidden = false;
+      form.addEventListener("submit", event => {
+        event.preventDefault();
+        void confirm(detail.csrf);
+      }, { once: true });
+      status.textContent = "核对动作后，输入验证码确认授权。";
+      form.hidden = false;
+    } catch {
+      status.textContent = "无法读取这次确认请求，请返回身份管理重新发起。";
+    }
+  }
+
+  async function confirm(csrf) {
+    const body = JSON.stringify({ totpCode: totp.value, currentPassword: password.value || null });
+    form.reset();
+    form.hidden = true;
+    status.textContent = "正在验证授权。";
+    try {
+      const response = await fetch(path + "/confirm", {
+        method: "POST", headers: { ...headers, "Content-Type": "application/json", RequestVerificationToken: csrf },
+        cache: "no-store", redirect: "error", body,
+      });
+      if (!response.ok) throw new Error();
+      const { location: next } = await response.json();
+      const destination = new URL(next);
+      if (destination.origin !== "https://account.pandacloud.cc" ||
+          destination.pathname !== "/admin/identity/confirm" || destination.search) throw new Error();
+      location.replace(destination.href);
+    } catch {
+      status.textContent = "未能完成授权，请返回身份管理核对状态后重新发起。";
+    }
+  }
+})();

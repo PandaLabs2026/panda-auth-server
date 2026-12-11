@@ -1,0 +1,22 @@
+@{
+    ViewData["Title"] = "确认身份管理操作";
+}
+
+<p id="action-status" role="status" aria-live="polite">正在读取待确认的操作。</p>
+<dl id="action-details" hidden>
+    <dt>操作</dt><dd id="action-name"></dd>
+    <dt>目标</dt><dd id="action-target"></dd>
+    <dt id="action-roles-label" hidden>变更后的角色</dt><dd id="action-roles" hidden></dd>
+</dl>
+<form id="action-confirm" hidden>
+    <label for="action-totp">认证器验证码</label>
+    <input type="text" id="action-totp" required inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" />
+    <div id="action-password-field" hidden>
+        <label for="action-password">当前密码</label>
+        <input type="password" id="action-password" autocomplete="current-password" maxlength="1024" />
+    </div>
+    <button type="submit">确认授权</button>
+</form>
+<p class="footnote"><a href="https://account.pandacloud.cc/admin/identity">返回身份管理</a></p>
+<noscript>请开启 JavaScript 后从身份管理重新发起操作。</noscript>
+<script src="/account/hosted-admin-action.js" defer></script>

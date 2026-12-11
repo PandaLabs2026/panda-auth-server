@@ -11,8 +11,12 @@ namespace PandaAuth.Server.Features.Admin;
 public sealed record HostedAdminActionRequest(string Operation, string TargetId,
     string[]? Roles, string ShellSession, string ReturnState);
 
-internal sealed record HostedAdminAction(string Id, string Operation, string TargetId,
-    string[]? Roles, string Actor, string LoginSession, string ShellSession, string ReturnState);
+internal sealed record HostedAdminAction(Guid Id, string Operation, string TargetId,
+    string[]? Roles, string Actor, string LoginSession, string ShellSession, string ReturnState)
+{
+    public Dictionary<string, string?>? GrantParameters => Roles is null
+        ? null : new() { ["roles"] = string.Join(",", Roles) };
+}
 
 public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, IConfiguration configuration)
 {
@@ -29,7 +33,7 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
             && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(value), Encoding.UTF8.GetBytes(expected));
     }
 
-    internal string? Issue(ClaimsPrincipal actor, HostedAdminActionRequest request)
+    internal HostedAdminAction? Freeze(ClaimsPrincipal actor, HostedAdminActionRequest request)
     {
         if (actor.FindFirstValue("sub") is not { Length: > 0 and <= 450 } subject
             || !Guid.TryParseExact(LoginSession(actor), "N", out var login)
@@ -55,23 +59,31 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
             return null;
         }
 
-        var action = new HostedAdminAction(Guid.NewGuid().ToString("N"), request.Operation, request.TargetId,
+        return new HostedAdminAction(Guid.Empty, request.Operation, request.TargetId,
             roles, subject, login.ToString("N"), request.ShellSession, request.ReturnState);
-        return protector.Protect(JsonSerializer.Serialize(action), TimeSpan.FromMinutes(5));
     }
 
-    internal HostedAdminAction? Read(ClaimsPrincipal browser, string? ticket)
+    internal string Seal(HostedAdminAction action) =>
+        protector.Protect(JsonSerializer.Serialize(action), TimeSpan.FromMinutes(5));
+
+    internal HostedAdminAction? Read(ClaimsPrincipal browser, string? ticket) =>
+        ReadFor(browser, browser.FindFirstValue(ClaimTypes.NameIdentifier), ticket);
+
+    internal HostedAdminAction? ReadForWorkspace(ClaimsPrincipal actor, string? ticket) =>
+        ReadFor(actor, actor.FindFirstValue("sub"), ticket);
+
+    private HostedAdminAction? ReadFor(ClaimsPrincipal principal, string? subject, string? ticket)
     {
         if (configuration["IdentityWorkspace:ActionChannelSecret"] is not { Length: >= 43 and <= 128 }
-            || browser.Identity?.IsAuthenticated != true || ticket is not { Length: > 0 and <= 16384 }
-            || LoginSession(browser) is not { } login)
+            || principal.Identity?.IsAuthenticated != true || ticket is not { Length: > 0 and <= 16384 }
+            || LoginSession(principal) is not { } login)
             return null;
 
         try
         {
             var action = JsonSerializer.Deserialize<HostedAdminAction>(protector.Unprotect(ticket));
-            return action is not null && action.LoginSession == login
-                && action.Actor == browser.FindFirstValue(ClaimTypes.NameIdentifier) ? action : null;
+            return action is not null && action.Id != Guid.Empty && action.LoginSession == login
+                && action.Actor == subject ? action : null;
         }
         catch (Exception error) when (error is CryptographicException or JsonException)
         {
