@@ -80,5 +80,21 @@ ENV Auth__PasswordWorkLimitEnabled=true \
     DOTNET_TieredCompilation=0
 LABEL cc.pandalabs.auth.runtime-budget="fleet-256m-v1"
 
+# The platform issuer serves the hosted page from its own image. The UI build
+# uses the same reviewed source as the transitional public Me page.
+FROM node@sha256:5cbc7caba8c2c0f0bca675d1b61b9f2857e1cf1853c6164ee9dd409501a936e7 AS hosted-security-build
+WORKDIR /src/panda-auth-me/frontend
+COPY panda-auth-me/frontend/package.json panda-auth-me/frontend/pnpm-lock.yaml ./
+RUN --mount=type=cache,id=panda-auth-me-pnpm12-store,target=/pnpm/store,sharing=locked \
+    --mount=type=cache,id=panda-auth-me-pnpm12-metadata,target=/pnpm/metadata,sharing=locked \
+    PNPM_CONFIG_STORE_DIR=/pnpm/store PNPM_CONFIG_CACHE_DIR=/pnpm/metadata \
+    npm exec --yes --package=pnpm@12.21.0 -- pnpm install --frozen-lockfile --network-concurrency=8 --child-concurrency=1
+COPY panda-auth-me/frontend/ .
+RUN ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build --mode hosted-security
+
+FROM runtime AS platform-hosted-security
+COPY --from=hosted-security-build /src/panda-auth-me/frontend/dist/hosted-security /app/hosted-security
+ENV Profile__HostedSecurityBundle=/app/hosted-security
+
 # The ordinary build retains the runtime stage's defaults.
 FROM runtime AS standard
