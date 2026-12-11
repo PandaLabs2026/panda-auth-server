@@ -1,0 +1,11 @@
+@{
+    ViewData["Title"] = "领取新客户端密钥";
+}
+
+<p id="rotation-status" role="status" aria-live="polite">正在核对领取请求。</p>
+<p id="rotation-client" hidden></p>
+<button type="button" id="rotation-reveal" hidden>显示新密钥</button>
+<label for="rotation-secret" id="rotation-secret-label" hidden>新客户端密钥</label>
+<input type="text" id="rotation-secret" readonly autocomplete="off" spellcheck="false" hidden />
+<p class="footnote"><a href="https://account.pandacloud.cc/admin/identity/clients">返回客户端列表</a></p>
+<script src="/account/hosted-admin-rotation.js" defer></script>

@@ -45,7 +45,7 @@ internal sealed class IdentityTickets(IMemoryCache cache) : ITicketStore
             cache.Set(("revoked", instance), true, TicketLifetime);
             if (cache.Get<string>(("shell", instance)) is { } handle) cache.Remove(handle);
             cache.Remove(("shell", instance));
-            cache.Remove(HostedRoleChanges.PendingKey(instance));
+            cache.Remove(HostedIdentityActions.PendingKey(instance));
         }
     }
 

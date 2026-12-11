@@ -9,10 +9,11 @@ using Microsoft.Extensions.Caching.Memory;
 
 namespace PandaAuth.IdentityWorkspace;
 
-internal sealed class HostedRoleChanges(WorkspaceSettings settings, AccountShell shell,
+internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountShell shell,
     IMemoryCache pending, IHttpClientFactory clients)
 {
-    private const string Operation = "admin.users.update-roles";
+    private const string UpdateRoles = "admin.users.update-roles";
+    private const string RotateSecret = "admin.clients.rotate-secret";
     private const string PreparePath = "/admin-api/hosted-actions";
 
     public async Task<IResult> CsrfAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
@@ -48,15 +49,32 @@ internal sealed class HostedRoleChanges(WorkspaceSettings settings, AccountShell
             return Results.BadRequest();
 
         var ordered = roles.Order(StringComparer.Ordinal).ToArray();
+        return await BeginAsync(context, identity, binding, UpdateRoles, target, ordered);
+    }
+
+    public async Task<IResult> PrepareRotationAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
+    {
+        if (!await ValidPostAsync(context, csrf)) return Results.StatusCode(403);
+        var current = await ActiveAsync(context, identity);
+        if (current.Binding is not { } binding) return Results.StatusCode(current.Status);
+        var input = await ReadAsync<RotationRequest>(context.Request, context.RequestAborted);
+        if (input?.TargetId is not { Length: > 0 and <= 450 } target || target.Trim() != target || target.Any(char.IsControl))
+            return Results.BadRequest();
+        return await BeginAsync(context, identity, binding, RotateSecret, target, null);
+    }
+
+    private async Task<IResult> BeginAsync(HttpContext context, AuthenticateResult identity, ShellBinding binding,
+        string operation, string target, string[]? roles)
+    {
         var state = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
         using var response = await SendAsync(context, HttpMethod.Post, PreparePath, identity,
-            new { Operation, TargetId = target, Roles = ordered, ShellSession = binding.Session, ReturnState = state });
+            new { Operation = operation, TargetId = target, Roles = roles, ShellSession = binding.Session, ReturnState = state });
         if (response.StatusCode != HttpStatusCode.OK) return BackendStatus(response);
         var prepared = await ReadAsync<Prepared>(response.Content, context.RequestAborted);
         if (prepared?.Ticket is not { Length: > 0 and <= 16384 } ticket || !ticket.All(IsUrlCharacter))
             return Results.StatusCode(503);
 
-        pending.Set(PendingKey(binding.Session), new Pending(state, ticket, target, ordered),
+        pending.Set(PendingKey(binding.Session), new Pending(state, ticket, operation, target, roles),
             TimeSpan.FromMinutes(5));
         var location = new Uri(settings.Issuer, "/account/security/admin-action#ticket=" + ticket);
         return Results.Ok(new { location = location.AbsoluteUri });
@@ -78,16 +96,33 @@ internal sealed class HostedRoleChanges(WorkspaceSettings settings, AccountShell
             new { prepared.Ticket, input.Confirmation, ShellSession = binding.Session });
         if (response.StatusCode != HttpStatusCode.OK) return BackendStatus(response);
         var redeemed = await ReadAsync<Redeemed>(response.Content, context.RequestAborted);
-        if (redeemed is not { GrantId: var grant, ActionId: var audit } || grant == Guid.Empty || audit == Guid.Empty
-            || redeemed.Operation != Operation || redeemed.TargetId != prepared.TargetId
-            || redeemed.Roles is null || !redeemed.Roles.SequenceEqual(prepared.Roles, StringComparer.Ordinal))
+        if (redeemed is null || redeemed.ActionId == Guid.Empty || redeemed.Operation != prepared.Operation
+            || redeemed.TargetId != prepared.TargetId)
             return Results.StatusCode(503);
 
         var confirmed = await ActiveAsync(context, identity);
         if (confirmed.Binding is null) return Results.StatusCode(confirmed.Status);
+        if (prepared.Operation == RotateSecret) return await RotateAsync(context, identity, binding, prepared, redeemed);
+        if (redeemed.GrantId == Guid.Empty || redeemed.Roles is null || prepared.Roles is null
+            || !redeemed.Roles.SequenceEqual(prepared.Roles, StringComparer.Ordinal)) return Results.StatusCode(503);
         using var applied = await SendAsync(context, HttpMethod.Put, "/admin-api/users/" + prepared.TargetId + "/roles",
-            identity, new { prepared.Roles }, grant);
-        return applied.StatusCode == HttpStatusCode.OK ? Results.Ok(new { auditReference = audit }) : BackendStatus(applied);
+            identity, new { prepared.Roles }, redeemed.GrantId);
+        return applied.StatusCode == HttpStatusCode.OK ? Results.Ok(new { auditReference = redeemed.ActionId }) : BackendStatus(applied);
+    }
+
+    private async Task<IResult> RotateAsync(HttpContext context, AuthenticateResult identity, ShellBinding binding,
+        Pending prepared, Redeemed redeemed)
+    {
+        if (redeemed.Rotation is not { Length: > 0 and <= 1024 } rotation) return Results.StatusCode(503);
+        using var response = await SendAsync(context, HttpMethod.Post, PreparePath + "/rotate", identity,
+            new { prepared.Ticket, Rotation = rotation, ShellSession = binding.Session });
+        if (response.StatusCode != HttpStatusCode.OK) return BackendStatus(response);
+        var reply = await ReadAsync<RotationReply>(response.Content, context.RequestAborted);
+        var prefix = new Uri(settings.Issuer, "/account/security/admin-action/rotation").AbsoluteUri + "#result=";
+        if (reply?.Location is not { } location || !location.StartsWith(prefix, StringComparison.Ordinal)
+            || location[prefix.Length..] is not { Length: > 0 and <= 16384 } result || !result.All(IsUrlCharacter))
+            return Results.StatusCode(503);
+        return Results.Ok(new { auditReference = redeemed.ActionId, location });
     }
 
     private async Task<ShellLookup> ActiveAsync(HttpContext context, AuthenticateResult identity)
@@ -142,12 +177,14 @@ internal sealed class HostedRoleChanges(WorkspaceSettings settings, AccountShell
     });
 
     private static bool IsUrlCharacter(char value) => char.IsAsciiLetterOrDigit(value) || value is '-' or '_';
-    internal static (Type, string) PendingKey(string instance) => (typeof(HostedRoleChanges), instance);
+    internal static (Type, string) PendingKey(string instance) => (typeof(HostedIdentityActions), instance);
     private static bool ValidTarget(string target) => target.Length is > 0 and <= 450 && target.All(IsUrlCharacter);
     private sealed record RoleDetail(string Id, string[] Roles);
     private sealed record RoleChange(string TargetId, string[] Roles);
-    private sealed record Pending(string State, string Ticket, string TargetId, string[] Roles);
+    private sealed record RotationRequest(string TargetId);
+    private sealed record RotationReply(string Location);
+    private sealed record Pending(string State, string Ticket, string Operation, string TargetId, string[]? Roles);
     private sealed record Prepared(string Ticket);
     private sealed record ConfirmationReturn(string State, Guid Confirmation);
-    private sealed record Redeemed(Guid GrantId, Guid ActionId, string Operation, string TargetId, string[] Roles);
+    private sealed record Redeemed(Guid GrantId, Guid ActionId, string Operation, string TargetId, string[]? Roles, string? Rotation);
 }

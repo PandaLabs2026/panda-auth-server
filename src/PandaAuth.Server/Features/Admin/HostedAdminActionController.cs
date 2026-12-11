@@ -3,8 +3,11 @@ using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using OpenIddict.Abstractions;
 using OpenIddict.Validation.AspNetCore;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.Tokens;
+using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
 using PandaAuth.Shared;
@@ -13,6 +16,7 @@ namespace PandaAuth.Server.Features.Admin;
 
 public sealed record HostedAdminConfirmation(string TotpCode, string? CurrentPassword);
 public sealed record HostedAdminRedemption(string Ticket, Guid Confirmation, string ShellSession);
+public sealed record HostedAdminRotation(string Ticket, string Rotation, string ShellSession);
 
 public sealed class HostedAdminActionController(HostedAdminActionTickets tickets, MfaChallengeStore challenges,
     MfaOperationGrantService grants, UserService users, LoginRateLimiter rateLimiter,
@@ -20,6 +24,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
 {
     private const string Prepared = "admin.hosted.prepared";
     private static string Confirmed(Guid id) => "admin.hosted.confirmed." + id.ToString("N");
+    private static string RotationResult(Guid id) => "admin.hosted.rotation." + id.ToString("N");
 
     [AllowAnonymous]
     [HttpGet("~/account/security/admin-action")]
@@ -69,10 +74,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             { TotpCode.Length: 6 } || !input.TotpCode.All(char.IsAsciiDigit) || input.CurrentPassword?.Length > 1024)
             return BadRequest();
 
-        var user = await users.FindByIdAsync(action.Actor);
-        if (user is not { Audience: AccountAudience.Platform, Status: UserStatus.Active, EmailConfirmed: true }
-            || !(await users.GetRolesAsync(user)).Contains(PandaAuthRoles.Admin, StringComparer.OrdinalIgnoreCase))
-            return StatusCode(403);
+        if (!await IsEligibleAdminAsync(action.Actor)) return StatusCode(403);
         using var ipLease = rateLimiter.AttemptMfaChallengeByIp(HttpContext.Connection.RemoteIpAddress?.ToString());
         using var userLease = rateLimiter.AttemptMfaChallengeByUser(action.Actor);
         if (!ipLease.IsAcquired || !userLease.IsAcquired) return StatusCode(429);
@@ -108,9 +110,86 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             return StatusCode(403);
 
         var confirmed = await challenges.ConsumeAsync(request.Confirmation, Confirmed(action.Id), action.Actor, ct);
-        return confirmed is not null && Guid.TryParseExact(Encoding.ASCII.GetString(confirmed.Value), "N", out var grant)
-            ? Ok(new { grantId = grant, actionId = action.Id, action.Operation, action.TargetId, action.Roles })
-            : StatusCode(409);
+        if (confirmed is null || !Guid.TryParseExact(Encoding.ASCII.GetString(confirmed.Value), "N", out var grant))
+            return StatusCode(409);
+        return action.Operation == MfaOperations.AdminRotateSecret
+            ? Ok(new { rotation = tickets.SealRotationGrant(action, grant), actionId = action.Id, action.Operation, action.TargetId })
+            : Ok(new { grantId = grant, actionId = action.Id, action.Operation, action.TargetId, action.Roles });
+    }
+
+    [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme,
+        Policy = AdminApiAuthorization.PolicyName)]
+    [HttpPost("~/admin-api/hosted-actions/rotate")]
+    [RequestSizeLimit(20000)]
+    public async Task<IActionResult> Rotate([FromBody] HostedAdminRotation? request,
+        [FromServices] PandaAuthDbContext db, [FromServices] IOpenIddictApplicationManager applications,
+        [FromServices] AdminAuditWriter adminAudit, [FromServices] ILogger<AdminClientsController> logger,
+        [FromServices] ITokenRevoker tokenRevoker, CancellationToken ct)
+    {
+        Response.Headers.CacheControl = "no-store";
+        if (!tickets.AdmitWorkspace(HttpContext)) return NotFound();
+        if (request is null || tickets.ReadForWorkspace(User, request.Ticket) is not { Operation: MfaOperations.AdminRotateSecret } action
+            || action.ShellSession != request.ShellSession || !tickets.ReadRotationGrant(action, request.Rotation, out var grant)
+            || !await IsEligibleAdminAsync(action.Actor)) return StatusCode(403);
+        if (!await grants.ConsumeAsync(action.Actor, grant, action.Operation, action.TargetId, null, ct)) return StatusCode(409);
+
+        await using var change = await AccountSecurityTransaction.BeginAsync(db, ct);
+        var response = await AdminClientsController.RotateAuthorizedAsync(this, applications, adminAudit, audit, logger,
+            tokenRevoker, action.TargetId, ct);
+        if (response is not OkObjectResult { Value: AdminRotateSecretResponse rotated }) return response;
+        var id = await challenges.CreateAsync(RotationResult(action.Id), action.Actor,
+            tickets.ProtectRotationSecret(action, rotated.ClientSecret), TimeSpan.FromMinutes(2), ct);
+        var handle = tickets.SealRotationResult(action, id);
+        await change.CommitAsync(ct);
+        return Ok(new { location = "https://auth.pandacloud.cc/account/security/admin-action/rotation#result=" + handle });
+    }
+
+    [AllowAnonymous]
+    [HttpGet("~/account/security/admin-action/rotation")]
+    public IActionResult RotationPage()
+    {
+        Response.Headers.CacheControl = "no-store";
+        Response.Headers["Referrer-Policy"] = "no-referrer";
+        return View("Rotation");
+    }
+
+    [AllowAnonymous]
+    [HttpGet("~/account/security/admin-action/rotation/details")]
+    public async Task<IActionResult> RotationDetails()
+    {
+        if (await BrowserRotationAsync() is not { } result) return Unauthorized();
+        return Ok(new { result.Action.TargetId, csrf = antiforgery.GetAndStoreTokens(HttpContext).RequestToken });
+    }
+
+    [AllowAnonymous]
+    [HttpPost("~/account/security/admin-action/rotation/reveal")]
+    public async Task<IActionResult> RevealRotation(CancellationToken ct)
+    {
+        if (await BrowserRotationAsync() is not { } result) return Unauthorized();
+        if (!await antiforgery.IsRequestValidAsync(HttpContext)) return BadRequest();
+        var stored = await challenges.ConsumeAsync(result.ResultId, RotationResult(result.Action.Id), result.Action.Actor, ct);
+        if (stored is null) return StatusCode(409);
+        return Ok(new { clientSecret = tickets.ReadRotationSecret(result.Action, stored.Value) });
+    }
+
+    private async Task<HostedRotationResult?> BrowserRotationAsync()
+    {
+        Response.Headers.CacheControl = "no-store";
+        Response.Headers["Referrer-Policy"] = "no-referrer";
+        var values = Request.Headers["X-Panda-Admin-Rotation"];
+        if (values.Count != 1) return null;
+        var browser = await HttpContext.AuthenticateAsync(LoginSessionService.Scheme);
+        if (!browser.Succeeded || browser.Principal is null || tickets.ReadRotationResult(browser.Principal, values[0]) is not { } result
+            || !await IsEligibleAdminAsync(result.Action.Actor)) return null;
+        HttpContext.User = browser.Principal;
+        return result;
+    }
+
+    private async Task<bool> IsEligibleAdminAsync(string actor)
+    {
+        var user = await users.FindByIdAsync(actor);
+        return user is { Audience: AccountAudience.Platform, Status: UserStatus.Active, EmailConfirmed: true }
+            && (await users.GetRolesAsync(user)).Contains(PandaAuthRoles.Admin, StringComparer.OrdinalIgnoreCase);
     }
 
     private async Task<HostedAdminAction?> BrowserActionAsync()

@@ -18,10 +18,13 @@ internal sealed record HostedAdminAction(Guid Id, string Operation, string Targe
         ? null : new() { ["roles"] = string.Join(",", Roles) };
 }
 
+internal sealed record HostedRotationResult(HostedAdminAction Action, Guid ResultId);
+
 public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, IConfiguration configuration)
 {
     private readonly ITimeLimitedDataProtector protector = provider
         .CreateProtector("PandaAuth.HostedAdminAction.v1").ToTimeLimitedDataProtector();
+    private readonly IDataProtector rotation = provider.CreateProtector("PandaAuth.HostedAdminRotation.v1");
 
     internal bool AdmitWorkspace(HttpContext context)
     {
@@ -71,6 +74,44 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
 
     internal HostedAdminAction? ReadForWorkspace(ClaimsPrincipal actor, string? ticket) =>
         ReadFor(actor, actor.FindFirstValue("sub"), ticket);
+
+    internal string SealRotationGrant(HostedAdminAction action, Guid grant) => RotationProtector("grant", action)
+        .ToTimeLimitedDataProtector().Protect(grant.ToString("N"), TimeSpan.FromMinutes(2));
+
+    internal bool ReadRotationGrant(HostedAdminAction action, string? handle, out Guid grant)
+    {
+        grant = default;
+        if (handle is not { Length: > 0 and <= 1024 }) return false;
+        try { return Guid.TryParseExact(RotationProtector("grant", action).ToTimeLimitedDataProtector().Unprotect(handle), "N", out grant); }
+        catch (CryptographicException) { return false; }
+    }
+
+    internal string SealRotationResult(HostedAdminAction action, Guid result) => rotation.CreateProtector("result")
+        .ToTimeLimitedDataProtector().Protect(JsonSerializer.Serialize(new HostedRotationResult(action, result)), TimeSpan.FromMinutes(2));
+
+    internal HostedRotationResult? ReadRotationResult(ClaimsPrincipal browser, string? handle)
+    {
+        if (configuration["IdentityWorkspace:ActionChannelSecret"] is not { Length: >= 43 and <= 128 }
+            || browser.Identity?.IsAuthenticated != true || handle is not { Length: > 0 and <= 16384 }) return null;
+        try
+        {
+            var result = JsonSerializer.Deserialize<HostedRotationResult>(rotation.CreateProtector("result")
+                .ToTimeLimitedDataProtector().Unprotect(handle));
+            return result is { ResultId: var id, Action.Operation: MfaOperations.AdminRotateSecret } && id != Guid.Empty
+                && result.Action.LoginSession == LoginSession(browser)
+                && result.Action.Actor == browser.FindFirstValue(ClaimTypes.NameIdentifier) ? result : null;
+        }
+        catch (Exception error) when (error is CryptographicException or JsonException) { return null; }
+    }
+
+    internal byte[] ProtectRotationSecret(HostedAdminAction action, string secret) =>
+        Encoding.ASCII.GetBytes(RotationProtector("secret", action).Protect(secret));
+
+    internal string ReadRotationSecret(HostedAdminAction action, byte[] secret) =>
+        RotationProtector("secret", action).Unprotect(Encoding.ASCII.GetString(secret));
+
+    private IDataProtector RotationProtector(string purpose, HostedAdminAction action) =>
+        rotation.CreateProtector(purpose, action.Id.ToString("N"));
 
     private HostedAdminAction? ReadFor(ClaimsPrincipal principal, string? subject, string? ticket)
     {

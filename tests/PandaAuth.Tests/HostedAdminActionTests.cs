@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using OpenIddict.Abstractions;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Admin;
 using PandaAuth.Server.Infrastructure.Persistence;
@@ -91,8 +92,10 @@ public sealed class HostedAdminActionTests
         Assert.Equal(409, Assert.IsType<StatusCodeResult>(await controller.Redeem(request, CancellationToken.None)).StatusCode);
     }
 
-    [PostgresFact]
-    public async Task IssuerLoginAndMfaAuthorizeOneAuditedRoleChange()
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IssuerLoginAndMfaAuthorizeOneAuditedChange(bool rotation)
     {
         var clock = new ProtocolClock();
         await using var fixture = await SecurityProtocolFixture.CreateAsync(
@@ -107,6 +110,7 @@ public sealed class HostedAdminActionTests
             });
         await fixture.EnableTotpAsync();
         await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience);
+        const string clientId = "hosted-rotation-target";
         var target = new PandaUser { UserName = "hosted-role-target", Email = "hosted-role-target@example.test" };
         using (var setup = fixture.Host.Services.CreateScope())
         {
@@ -115,6 +119,9 @@ public sealed class HostedAdminActionTests
             Assert.True((await roles.CreateAsync(new PandaRole { Name = "reader" })).Succeeded);
             Assert.True((await users.CreateAsync(target, fixture.AdminPassword)).Succeeded);
         }
+        if (rotation) await fixture.RegisterClientAsync(clientId);
+        var operation = rotation ? MfaOperations.AdminRotateSecret : MfaOperations.AdminUpdateRoles;
+        var targetId = rotation ? clientId : target.Id;
         using var browser = fixture.Browser();
         var credentials = await fixture.IssueAsync(browser, PandaAuthAdminApi.ClientId, "openid roles " + PandaAuthAdminApi.Scope);
         // The sign-in consumed the first TOTP. Confirm using a later authenticator step.
@@ -125,14 +132,14 @@ public sealed class HostedAdminActionTests
         var shell = new string('A', 64);
         var state = new string('b', 43);
         using var prepared = await workspace.PostAsJsonAsync("/admin-api/hosted-actions",
-            new HostedAdminActionRequest(MfaOperations.AdminUpdateRoles, target.Id, ["reader"], shell, state));
+            new HostedAdminActionRequest(operation, targetId, rotation ? null : ["reader"], shell, state));
         Assert.Equal(HttpStatusCode.OK, prepared.StatusCode);
         var ticket = (await prepared.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("ticket").GetString()!;
         browser.DefaultRequestHeaders.Add("X-Panda-Admin-Action", ticket);
         using var details = await browser.GetAsync("/account/security/admin-action/details");
         Assert.Equal(HttpStatusCode.OK, details.StatusCode);
         var action = await details.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Equal(target.Id, action.GetProperty("targetId").GetString());
+        Assert.Equal(targetId, action.GetProperty("targetId").GetString());
         browser.DefaultRequestHeaders.Add("RequestVerificationToken", action.GetProperty("csrf").GetString());
         using var confirmed = await browser.PostAsJsonAsync("/account/security/admin-action/confirm",
             new HostedAdminConfirmation(fixture.CurrentTotpCode(clock.GetUtcNow()), fixture.AdminPassword));
@@ -146,6 +153,11 @@ public sealed class HostedAdminActionTests
         Assert.Equal(HttpStatusCode.OK, redeemed.StatusCode);
         var authorization = await redeemed.Content.ReadFromJsonAsync<JsonElement>();
         var audit = authorization.GetProperty("actionId").GetGuid();
+        if (rotation)
+        {
+            await VerifyHostedRotationAsync(fixture, workspace, browser, authorization, ticket, shell, clientId);
+            return;
+        }
         var grant = authorization.GetProperty("grantId").GetGuid();
         workspace.DefaultRequestHeaders.Add(MfaOperationGrantGate.GrantHeader, grant.ToString("N"));
         using var updated = await workspace.PutAsJsonAsync($"/admin-api/users/{target.Id}/roles", new { roles = new[] { "reader" } });
@@ -158,6 +170,43 @@ public sealed class HostedAdminActionTests
         var confirmation = await db.SecurityEvents.SingleAsync(row => row.TargetId == target.Id && row.EventType == "admin.hosted_action_confirmed");
         Assert.Equal(fixture.UserId, confirmation.ActorUserId);
         Assert.Contains(audit.ToString(), confirmation.Metadata);
+    }
+
+    private static async Task VerifyHostedRotationAsync(SecurityProtocolFixture fixture, HttpClient workspace, HttpClient browser,
+        JsonElement authorization, string ticket, string shell, string target)
+    {
+        Assert.False(authorization.TryGetProperty("grantId", out _));
+        var request = new HostedAdminRotation(ticket, authorization.GetProperty("rotation").GetString()!, shell);
+        using var rotated = await workspace.PostAsJsonAsync("/admin-api/hosted-actions/rotate", request);
+        Assert.Equal(HttpStatusCode.OK, rotated.StatusCode);
+        var output = await rotated.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(output.TryGetProperty("clientSecret", out _));
+        var location = new Uri(output.GetProperty("location").GetString()!);
+        Assert.Equal("https://auth.pandacloud.cc/account/security/admin-action/rotation", location.GetLeftPart(UriPartial.Path));
+        var fragment = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(location.Fragment.TrimStart('#'));
+        browser.DefaultRequestHeaders.Add("X-Panda-Admin-Rotation", fragment["result"].ToString());
+        using var unauthorized = await workspace.GetAsync("/account/security/admin-action/rotation/details");
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
+        using var details = await browser.GetAsync("/account/security/admin-action/rotation/details");
+        Assert.Equal(HttpStatusCode.OK, details.StatusCode);
+        browser.DefaultRequestHeaders.Remove("RequestVerificationToken");
+        var reveal = await details.Content.ReadFromJsonAsync<JsonElement>();
+        browser.DefaultRequestHeaders.Add("RequestVerificationToken", reveal.GetProperty("csrf").GetString());
+        using var revealed = await browser.PostAsync("/account/security/admin-action/rotation/reveal", null);
+        Assert.Equal(HttpStatusCode.OK, revealed.StatusCode);
+        var secret = (await revealed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("clientSecret").GetString()!;
+        using var replay = await browser.PostAsync("/account/security/admin-action/rotation/reveal", null);
+        Assert.Equal(HttpStatusCode.Conflict, replay.StatusCode);
+        using var rerotation = await workspace.PostAsJsonAsync("/admin-api/hosted-actions/rotate", request);
+        Assert.Equal(HttpStatusCode.Conflict, rerotation.StatusCode);
+
+        using var scope = fixture.Host.Services.CreateScope();
+        var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        var client = (await applications.FindByClientIdAsync(target))!;
+        Assert.True(await applications.ValidateClientSecretAsync(client, secret));
+        Assert.False(await applications.ValidateClientSecretAsync(client, SecurityProtocolFixture.Secret));
+        await using var db = fixture.Context();
+        Assert.Equal(1, await db.AdminAuditLogs.CountAsync(row => row.TargetId == target && row.Action == AdminAuditAction.ClientRotateSecret));
     }
 
     private sealed class LoopbackPeer : IStartupFilter
