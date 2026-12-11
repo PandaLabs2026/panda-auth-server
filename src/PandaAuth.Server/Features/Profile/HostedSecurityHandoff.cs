@@ -20,7 +20,7 @@ public sealed class HostedSecurityHandoff(IDataProtectionProvider protection, IO
     internal async Task BindBrowserAsync(HttpContext context, RequestDelegate next)
     {
         context.Response.Headers.CacheControl = "no-store";
-        context.Response.Headers.ReferrerPolicy = "no-referrer";
+        context.Response.Headers["Referrer-Policy"] = "no-referrer";
         var values = context.Request.Headers[PandaAuthProfileApi.HostedSecurityTicketHeader];
         if (values.Count == 1)
         {
