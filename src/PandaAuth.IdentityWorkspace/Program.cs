@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -14,9 +16,11 @@ const string cookieScheme = "AccountIdentityWorkspace";
 const string oidcScheme = "AccountIdentityWorkspaceOidc";
 const string root = "/admin/identity";
 const string api = "/admin/api/identity";
+const string cleanup = "/internal/identity/shell-revocations";
 
 var builder = WebApplication.CreateBuilder(args);
 var settings = WorkspaceSettings.Read(builder.Configuration);
+var cleanupAuthorization = Encoding.ASCII.GetBytes("Bearer " + settings.ShellSecret);
 builder.Services.AddSingleton(settings);
 builder.Services.AddSingleton<AccountShell>();
 builder.Services.AddSingleton<IdentityTickets>();
@@ -116,6 +120,17 @@ app.Use(async (context, next) =>
     context.Response.Headers.CacheControl = "no-store";
     context.Response.Headers["Referrer-Policy"] = "no-referrer";
     context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    if (context.Request.Path.StartsWithSegments(cleanup))
+    {
+        var authorization = context.Request.Headers.Authorization;
+        if (context.Connection.RemoteIpAddress is { } peer && IPAddress.IsLoopback(peer)
+            && authorization.Count == 1 && authorization[0] is { } value && value.Length == cleanupAuthorization.Length
+            && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(value), cleanupAuthorization))
+            await next(context);
+        else
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+        return;
+    }
     if (!context.Request.IsHttps
         || !Uri.TryCreate($"https://{context.Request.Host}/", UriKind.Absolute, out var origin)
         || origin != settings.PublicOrigin)
@@ -126,6 +141,12 @@ app.Use(async (context, next) =>
     await next(context);
 });
 app.UseAuthentication();
+app.MapPost(cleanup + "/{instance}", (string instance, IdentityTickets tickets) =>
+{
+    if (instance.Length != 64 || !instance.All(char.IsAsciiHexDigitUpper)) return Results.BadRequest();
+    tickets.RevokeShell(instance);
+    return Results.NoContent();
+});
 
 var reads = new Dictionary<string, string>(StringComparer.Ordinal)
 {

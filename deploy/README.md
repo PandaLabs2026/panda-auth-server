@@ -10,6 +10,8 @@
 
 当前接入范围是用户、角色、客户端和管理审计的只读列表。身份管理凭据按配置拥有方流程交付。发布前需独立批准精确回调、回源和运行配置，并联调账号匹配、角色边界、会话撤回及回退。敏感写入和退役各按统一账户中心验收条件办理。
 
+工作区在私有回环接收 `POST /internal/identity/shell-revocations/{instance}`。端点要求现有外壳专用凭据，不能通过浏览器访问。处理时清除同一次外壳登录关联的工作区票据和挂起的角色确认，拒绝重新存入已撤销外壳的票据。Account 持久化待确认记录并负责重试；签发方共享退出继续由现有 `/connect/logout` 处理。
+
 敏感操作的候选交接从回环端点 `POST /admin-api/hosted-actions` 发起。它要求现有管理授权和专用 `IdentityWorkspace:ActionChannelSecret`，封存动作、目标、角色集合、操作者、签发方会话、Account 外壳会话及回程状态。签发方在 `/account/security/admin-action` 显示封存的动作与目标，从同一登录会话复核 MFA 并记录审计。浏览器回程只携带回程状态和一次性确认编号，管理授权由同一身份与外壳会话经回环接口领取。
 
 在签发方和工作区均供应专用凭据后，候选工作区提供 `/admin/api/identity/actions/csrf`、`/admin/api/identity/actions/user-roles` 和 `/admin/api/identity/actions/complete`。两个 POST 检查精确 Origin 和防伪令牌。工作区收到授权后重查外壳会话，并通过 PandaAuth 既有角色接口提交确认过的角色集合。浏览器获得完成状态与确认审计引用。挂起的确认最多保存五分钟，重启后需重新发起。管理台界面接入和客户端密钥轮换仍需完成各自的验收。

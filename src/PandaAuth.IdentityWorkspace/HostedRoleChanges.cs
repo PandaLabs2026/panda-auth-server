@@ -56,7 +56,7 @@ internal sealed class HostedRoleChanges(WorkspaceSettings settings, AccountShell
         if (prepared?.Ticket is not { Length: > 0 and <= 16384 } ticket || !ticket.All(IsUrlCharacter))
             return Results.StatusCode(503);
 
-        pending.Set((typeof(HostedRoleChanges), binding.Session), new Pending(state, ticket, target, ordered),
+        pending.Set(PendingKey(binding.Session), new Pending(state, ticket, target, ordered),
             TimeSpan.FromMinutes(5));
         var location = new Uri(settings.Issuer, "/account/security/admin-action#ticket=" + ticket);
         return Results.Ok(new { location = location.AbsoluteUri });
@@ -70,7 +70,7 @@ internal sealed class HostedRoleChanges(WorkspaceSettings settings, AccountShell
         var input = await ReadAsync<ConfirmationReturn>(context.Request, context.RequestAborted);
         if (input?.State is not { Length: 43 } state || input.Confirmation == Guid.Empty)
             return Results.BadRequest();
-        if (!pending.TryGetValue<Pending>((typeof(HostedRoleChanges), binding.Session), out var prepared)
+        if (!pending.TryGetValue<Pending>(PendingKey(binding.Session), out var prepared)
             || prepared is null || prepared.State != state)
             return Results.Conflict();
 
@@ -142,6 +142,7 @@ internal sealed class HostedRoleChanges(WorkspaceSettings settings, AccountShell
     });
 
     private static bool IsUrlCharacter(char value) => char.IsAsciiLetterOrDigit(value) || value is '-' or '_';
+    internal static (Type, string) PendingKey(string instance) => (typeof(HostedRoleChanges), instance);
     private static bool ValidTarget(string target) => target.Length is > 0 and <= 450 && target.All(IsUrlCharacter);
     private sealed record RoleDetail(string Id, string[] Roles);
     private sealed record RoleChange(string TargetId, string[] Roles);
