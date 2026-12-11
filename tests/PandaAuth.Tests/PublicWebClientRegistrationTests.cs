@@ -1,8 +1,10 @@
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Npgsql;
 using OpenIddict.Abstractions;
+using OpenIddict.EntityFrameworkCore.Models;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
@@ -211,13 +213,29 @@ public sealed class PublicWebClientRegistrationTests
         configuration[section + "EnableCanonicalCallbacks"] = "true";
         if (standalone)
         {
+            await using var db = fixture.Context();
+            Task<OpenIddictEntityFrameworkCoreApplication> ReadClient() =>
+                db.Set<OpenIddictEntityFrameworkCoreApplication>().AsNoTracking().SingleAsync(client => client.ClientId == id);
+            var original = await ReadClient();
             Assert.Equal(0, await SetCallbacks());
             Assert.Equal(0, await SetCallbacks());
             Assert.Equal(0, await Run());
+            var enabled = await ReadClient();
+            Assert.Contains(login, enabled.RedirectUris);
+            Assert.Contains(logout, enabled.PostLogoutRedirectUris);
+            Assert.Contains("https://account.pandalabs.cc/me/callback/login/pandaauth", enabled.RedirectUris);
+            Assert.Contains("https://account.pandalabs.cc/me/callback/logout/pandaauth", enabled.PostLogoutRedirectUris);
+            Assert.Equal(original.Properties, enabled.Properties);
+            Assert.Equal(original.Permissions, enabled.Permissions);
+            Assert.Equal(original.ClientSecret, enabled.ClientSecret);
+
             configuration[section + "EnableCanonicalCallbacks"] = "false";
             Assert.Equal(0, await SetCallbacks());
             Assert.Equal(0, await SetCallbacks());
             Assert.Equal(0, await Run());
+            var disabled = await ReadClient();
+            Assert.Equal(original.RedirectUris, disabled.RedirectUris);
+            Assert.Equal(original.PostLogoutRedirectUris, disabled.PostLogoutRedirectUris);
         }
         else
         {
