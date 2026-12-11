@@ -16,6 +16,7 @@ internal static class PublicWebClientRegistrationCommand
 {
     internal const string Argument = "--register-public-web-client-only";
     internal const string SetAccountCenterRegistrationArgument = "--set-account-center-registration-only";
+    internal const string SetAccountCenterCallbacksArgument = "--set-account-center-canonical-callbacks-only";
     private const string Section = "Auth:PublicWebClientRegistration";
     private const string Issuer = "https://auth.pandacloud.cc/";
 
@@ -24,6 +25,8 @@ internal static class PublicWebClientRegistrationCommand
     private const string AccountWebClient = "panda-account-web";
     private const string AccountAdminClient = "panda-account-admin-web";
     private static readonly Uri AccountOrigin = new("https://account.pandacloud.cc/");
+    private static readonly Uri AccountCanonicalLogin = new("https://account.pandalabs.cc/me/callback/login/pandaauth");
+    private static readonly Uri AccountCanonicalLogout = new("https://account.pandalabs.cc/me/callback/logout/pandaauth");
     private const string DriveSection = "Auth:PublicDriveClientRegistration";
     private const string DriveClient = "panda-drive-desktop";
     private const string DriveScope = "drive.team.sync";
@@ -33,7 +36,8 @@ internal static class PublicWebClientRegistrationCommand
     internal static bool IsRequested(string[] args) =>
         args.Any(arg => arg.StartsWith("--register-public-web-client", StringComparison.Ordinal) ||
             arg.StartsWith("--register-public-drive-client", StringComparison.Ordinal) ||
-            arg.StartsWith("--set-account-center-registration", StringComparison.Ordinal));
+            arg.StartsWith("--set-account-center-registration", StringComparison.Ordinal) ||
+            arg.StartsWith("--set-account-center-canonical-callbacks", StringComparison.Ordinal));
 
     internal static async Task<int> RunAsync(string[] args, IConfiguration configuration,
         IHostEnvironment environment, TextWriter output)
@@ -43,7 +47,8 @@ internal static class PublicWebClientRegistrationCommand
 
         var section = configuration.GetSection(Section);
         var setEligibility = args is [SetAccountCenterRegistrationArgument];
-        if ((!setEligibility && args is not [Argument]) || !section.GetValue<bool>("Enabled") || configuration["Auth:Issuer"] != Issuer)
+        var setCallbacks = args is [SetAccountCenterCallbacksArgument];
+        if ((!setEligibility && !setCallbacks && args is not [Argument]) || !section.GetValue<bool>("Enabled") || configuration["Auth:Issuer"] != Issuer)
             return Reject(output, "public_client_registration_closed");
 
         var clientId = section["ClientId"];
@@ -52,11 +57,14 @@ internal static class PublicWebClientRegistrationCommand
         var accountAdmin = section["Kind"] == "account-admin";
         var invitationOnly = section["Kind"] == "invitation-only-product";
         var standaloneAccount = clientId == AccountWebClient;
+        var hasCanonicalSetting = bool.TryParse(section["EnableCanonicalCallbacks"], out var enableCanonicalCallbacks);
+        if (setCallbacks && (!standaloneAccount || !hasCanonicalSetting))
+            return Reject(output, "account_center_canonical_callback_input_invalid");
         var centerOrigin = standaloneAccount ? AccountOrigin : new Uri(Issuer);
         var centerRoot = standaloneAccount ? "me" : "public/me";
         var configuredRegistration = section["AllowAccountCenterRegistration"];
         var hasRegistration = bool.TryParse(configuredRegistration, out var allowAccountCenterRegistration);
-        if ((configuredRegistration is not null && !hasRegistration) || (setEligibility && (!accountCenter || !hasRegistration)) ||
+        if ((configuredRegistration is not null && !hasRegistration) || ((setEligibility || setCallbacks) && (!accountCenter || !hasRegistration)) ||
             (allowAccountCenterRegistration && !accountCenter) || (standaloneAccount && !accountCenter) ||
             accountAdmin != string.Equals(clientId, AccountAdminClient, StringComparison.Ordinal))
             return Reject(output, "public_client_registration_input_invalid");
@@ -145,16 +153,18 @@ internal static class PublicWebClientRegistrationCommand
                     Permissions = { Permissions.Endpoints.Token, Permissions.GrantTypes.ClientCredentials,
                         Permissions.Prefixes.Scope + PandaAuthSessionApi.Scope },
                 };
-                if (!await CreateOrMatchAsync(applications, sessionClient, requireExisting: setEligibility))
+                if (!await CreateOrMatchAsync(applications, sessionClient, requireExisting: setEligibility || setCallbacks))
                     return Reject(output, "public_account_center_session_client_conflict");
             }
 
-            if (!await CreateOrMatchAsync(applications, descriptor, updateRegistration: setEligibility))
+            if (!await CreateOrMatchAsync(applications, descriptor, requireExisting: setCallbacks,
+                    updateRegistration: setEligibility, canonicalCallbacks: setCallbacks ? enableCanonicalCallbacks : null))
                 return Reject(output, "public_client_registration_conflict");
 
             await transaction.CommitAsync();
             OperationalCommand.Write(output, new { Schema = 1, Valid = true,
-                Operation = setEligibility ? "account-center-registration-eligibility-v1" : "public-web-client-registration-v1" });
+                Operation = setCallbacks ? "account-center-canonical-callbacks-v1" :
+                    setEligibility ? "account-center-registration-eligibility-v1" : "public-web-client-registration-v1" });
             return 0;
         }
         catch (Exception)
@@ -243,7 +253,7 @@ internal static class PublicWebClientRegistrationCommand
     }
 
     private static async Task<bool> CreateOrMatchAsync(IOpenIddictApplicationManager applications,
-        OpenIddictApplicationDescriptor expected, bool requireExisting = false, bool updateRegistration = false)
+        OpenIddictApplicationDescriptor expected, bool requireExisting = false, bool updateRegistration = false, bool? canonicalCallbacks = null)
     {
         var existing = await applications.FindByClientIdAsync(expected.ClientId!);
         if (existing is null)
@@ -266,6 +276,19 @@ internal static class PublicWebClientRegistrationCommand
             needsUpdate = !JsonElement.DeepEquals(previous, desired);
             current.Properties[AccountAdmission.RegistrationProperty] = desired;
         }
+        var hasCanonicalCallbacks = false;
+        if (expected.ClientId == AccountWebClient)
+        {
+            hasCanonicalCallbacks = current.RedirectUris.Contains(AccountCanonicalLogin);
+            if (hasCanonicalCallbacks != current.PostLogoutRedirectUris.Contains(AccountCanonicalLogout))
+                return false;
+            if (hasCanonicalCallbacks)
+            {
+                expected.RedirectUris.Add(AccountCanonicalLogin);
+                expected.PostLogoutRedirectUris.Add(AccountCanonicalLogout);
+            }
+        }
+
         var matches = current.ApplicationType == expected.ApplicationType && current.ClientType == expected.ClientType &&
             current.ConsentType == expected.ConsentType && current.Permissions.SetEquals(expected.Permissions) &&
             current.Requirements.SetEquals(expected.Requirements) && current.RedirectUris.SetEquals(expected.RedirectUris) &&
@@ -274,9 +297,27 @@ internal static class PublicWebClientRegistrationCommand
             expected.Properties.All(pair => current.Properties.TryGetValue(pair.Key, out var value) && JsonElement.DeepEquals(pair.Value, value)) &&
             (expected.ClientSecret is null ? string.IsNullOrEmpty(current.ClientSecret) :
                 await applications.ValidateClientSecretAsync(existing, expected.ClientSecret));
-        if (matches && needsUpdate)
+        if (!matches)
+            return false;
+
+        if (canonicalCallbacks is { } enable && enable != hasCanonicalCallbacks)
+        {
+            if (enable)
+            {
+                current.RedirectUris.Add(AccountCanonicalLogin);
+                current.PostLogoutRedirectUris.Add(AccountCanonicalLogout);
+            }
+            else
+            {
+                current.RedirectUris.Remove(AccountCanonicalLogin);
+                current.PostLogoutRedirectUris.Remove(AccountCanonicalLogout);
+            }
+            needsUpdate = true;
+        }
+
+        if (needsUpdate)
             await applications.UpdateAsync(existing, current);
-        return matches;
+        return true;
     }
 
     private static bool ValidSecret(string? secret) => secret is { Length: >= 32 and <= 256 } &&
