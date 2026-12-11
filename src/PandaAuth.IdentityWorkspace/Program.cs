@@ -64,6 +64,7 @@ builder.Services.AddAuthentication()
         options.SaveTokens = true;
         options.Scope.Clear();
         options.Scope.Add("openid");
+        options.Scope.Add("roles");
         options.Scope.Add(PandaAuthAdminApi.Scope);
         options.Events = new OpenIdConnectEvents
         {
@@ -239,3 +240,5 @@ static async Task<(int Status, byte[]? Body)> QueryAuthAsync(HttpContext context
     catch (OperationCanceledException) when (!context.RequestAborted.IsCancellationRequested)
     { return (StatusCodes.Status503ServiceUnavailable, null); }
 }
+
+public partial class Program;

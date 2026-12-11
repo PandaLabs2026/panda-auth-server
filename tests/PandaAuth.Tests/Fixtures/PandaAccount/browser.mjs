@@ -15,10 +15,11 @@ assert(chrome && /^\d+$/.test(gatewayPort) && pin, 'Supply isolated Chromium, ga
 const fixture = await mkdtemp(join(tmpdir(), 'account-browser-joint-'));
 const browser = spawn(chrome, [
   '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run', '--disable-background-networking',
-  '--no-proxy-server', `--user-data-dir=${fixture}`, '--remote-debugging-port=0',
+  '--no-proxy-server', '--proxy-server=direct://', `--user-data-dir=${fixture}`, '--remote-debugging-port=0',
   `--host-resolver-rules=MAP auth.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP account.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP * ~NOTFOUND`,
   `--ignore-certificate-errors-spki-list=${pin}`, 'about:blank',
-], { stdio: 'ignore' });
+], { stdio: 'ignore', env: Object.fromEntries(Object.entries(process.env)
+  .filter(([name]) => !/^(?:https?_proxy|all_proxy|no_proxy)$/i.test(name))) });
 let socket;
 let sequence = 0;
 const network = [];
@@ -118,7 +119,11 @@ try {
   });
   await command('Network.enable');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
-  if (platformSubject) {
+  if (journeyMode === 'identity-admin') {
+    // The identity assertions use text and controls, not the appearance of web fonts.
+    await command('Network.setBlockedURLs', { urls: ['*.woff2'] });
+    await identityAdmin();
+  } else if (platformSubject) {
     const hostedSecurity = journeyMode === 'hosted-security';
     const destination = hostedSecurity ? '/me/security' : '/me/my-apps';
     await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=' + encodeURIComponent(destination) });
@@ -163,6 +168,55 @@ try {
     else { browser.once('exit', resolve); browser.kill(); }
   });
   await rm(fixture, { recursive: true, force: true, maxRetries: 4 });
+}
+
+async function identityAdmin() {
+  const users = '/admin/identity/users';
+  await command('Page.navigate', { url: origin + '/admin/challenge?returnUrl=' + encodeURIComponent(users) });
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/login'`), 'issuer login');
+  const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
+  await login(operatorLogin, password);
+  await visible('input[name=Code]');
+  await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
+  await submit('input[name=Code]');
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(users)}`), 'Account shell return');
+  await waitFor(() => evaluate(`(() => {
+    const link = [...document.querySelectorAll('a')].find(x => x.textContent.trim() === '验证身份管理权限');
+    if (!link) return false;
+    link.click(); return true;
+  })()`), 'identity authorization');
+  await rendered('browser-role-target@example.test');
+  await waitFor(() => evaluate(`(() => {
+    const row = [...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'));
+    const button = row?.querySelector('button');
+    if (!button) return false;
+    button.click(); return true;
+  })()`), 'open target roles');
+  await visible('input[type=checkbox]');
+  await waitFor(() => evaluate(`(() => {
+    const label = [...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'reader');
+    if (!label) return false;
+    label.querySelector('input').click(); return true;
+  })()`), 'select role');
+  await clickLabel('前往安全确认');
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/security/admin-action' &&
+    !document.querySelector('#action-confirm')?.hidden && document.querySelector('#action-confirm') !== null`), 'issuer action confirmation');
+  await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
+  await fill('#action-password', password);
+  await submit('#action-totp');
+  await rendered('角色变更已提交。');
+  assert.equal(await evaluate('location.hash'), '');
+  assert.match(await evaluate('document.querySelector("main code")?.textContent ?? document.querySelector("code").textContent'), /^[a-f\d-]{36}$/i);
+
+  await evaluate(`(async () => {
+    const session = await fetch('/admin/api/session').then(r => r.json());
+    const form = document.createElement('form'); form.method = 'post'; form.action = '/admin/logout';
+    const input = document.createElement('input'); input.type = 'hidden'; input.name = session.csrfName; input.value = session.csrfToken;
+    form.append(input); document.body.append(form); form.submit();
+  })()`);
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/admin/login'`), 'shared logout return');
+  assert.equal(await evaluate(`fetch('/admin/api/identity/users').then(r => r.status)`), 401);
+  console.log('Real issuer, Account shell, identity work area, confirmed role change and logout passed in Chromium.');
 }
 
 async function registerAndSubscribe() {
