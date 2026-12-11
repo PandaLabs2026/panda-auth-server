@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.StaticFiles;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
@@ -55,10 +56,16 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
     [InlineData(true)]
     public Task PlatformAccountOpensPublicAccountCenterWithTheSameSubject(bool emailOnly) => RunJointAsync(unified: true, emailOnly);
 
-    private async Task RunJointAsync(bool unified, bool emailOnly)
+    [PostgresFact]
+    public Task AccountSecurityReturnsToTheOriginalBrowserSession() =>
+        RunJointAsync(unified: true, emailOnly: false, hostedSecurity: true);
+
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false)
     {
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
-        var billing = new Uri(Required("ACCOUNT_TEST_URL"));
+        var billing = new Uri(hostedSecurity ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
+        var hostedAssets = hostedSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
+        if (hostedAssets is not null) Assert.True(File.Exists(Path.Combine(hostedAssets, "index.html")));
         Assert.True(billing.IsLoopback);
         Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
         var mail = new PublicRegistrationProtocolTests.RegistrationMail();
@@ -78,6 +85,8 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             [PublicRegistrationController.EnabledConfiguration] = "true",
             ["Auth:PublicRegistration:ClientAllowlist"] = Client,
             ["Profile:Enabled"] = "true", ["Profile:AllowedClients:0"] = Client,
+            ["Profile:HostedSecurityClientId"] = hostedSecurity ? Client : "",
+            ["Profile:HostedSecurityReturnUri"] = hostedSecurity ? AccountOrigin + "me/security" : "",
         }, userId: OperatorSubject);
         await RegisterClientAsync(auth);
 
@@ -97,12 +106,17 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             builder.UseSetting("AccountCenter:PublicOrigin", AccountOrigin);
             builder.UseSetting("AccountCenter:UseStandaloneRoutes", "true");
             builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
-            builder.UseSetting("AccountCenter:CatalogueUrl", billing.AbsoluteUri);
-            builder.UseSetting("AccountCenter:CatalogueToken", Required("ACCOUNT_TEST_TOKEN"));
-            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PANDA_ACCOUNT_TEST_STATUS_CONTROL")))
-                builder.UseSetting("AccountCenter:CatalogueStatusToken", Required("ACCOUNT_TEST_STATUS_TOKEN"));
-            builder.UseSetting("AccountCenter:BillingUrl", billing.AbsoluteUri);
-            builder.UseSetting("AccountCenter:BillingToken", Required("ACCOUNT_TEST_BILLING_TOKEN"));
+            if (hostedSecurity)
+                builder.UseSetting("AccountCenter:HostedSecurityEnabled", "true");
+            else
+            {
+                builder.UseSetting("AccountCenter:CatalogueUrl", billing.AbsoluteUri);
+                builder.UseSetting("AccountCenter:CatalogueToken", Required("ACCOUNT_TEST_TOKEN"));
+                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PANDA_ACCOUNT_TEST_STATUS_CONTROL")))
+                    builder.UseSetting("AccountCenter:CatalogueStatusToken", Required("ACCOUNT_TEST_STATUS_TOKEN"));
+                builder.UseSetting("AccountCenter:BillingUrl", billing.AbsoluteUri);
+                builder.UseSetting("AccountCenter:BillingToken", Required("ACCOUNT_TEST_BILLING_TOKEN"));
+            }
             builder.ConfigureLogging(logging => logging.ClearProviders());
             builder.ConfigureServices(services =>
             {
@@ -122,7 +136,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             builder.UseEnvironment(Environments.Development).UseContentRoot(Required("PANDA_ACCOUNT_ADMIN_ROOT"));
             builder.UseSetting("Admin:PublicOrigin", AccountOrigin);
             builder.UseSetting("Admin:OperationsOrigin", billing.AbsoluteUri);
-            builder.UseSetting("Admin:OperationsToken", Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
+            builder.UseSetting("Admin:OperationsToken", hostedSecurity ? new string('f', 64) : Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
             builder.UseSetting("Auth:ClientId", OperatorClient);
             builder.UseSetting("Auth:ClientSecret", SecurityProtocolFixture.Secret);
             builder.UseSetting("Auth:DataProtectionKeyPath", adminKeys.Path);
@@ -155,6 +169,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.UseHttps(certificate)));
         await using var gateway = builder.Build();
         var journey = new ConcurrentQueue<string>();
+        var contentTypes = new FileExtensionContentTypeProvider();
         gateway.Run(async context =>
         {
             var host = context.Request.Host.Host;
@@ -167,6 +182,27 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             {
                 await context.Response.WriteAsJsonAsync(new { password = auth.AdminPassword });
                 return;
+            }
+            if (hostedAssets is not null && host == "auth.pandacloud.cc" &&
+                context.Request.Method == HttpMethods.Get)
+            {
+                // Same public build as Auth Me. Serve only the hosted entry and its built assets.
+                var path = context.Request.Path.Value;
+                const string assetPrefix = "/public/me/assets/";
+                var name = path == PandaAuthProfileApi.HostedSecurityPage ? "index.html"
+                    : path is not null && path.StartsWith(assetPrefix, StringComparison.Ordinal)
+                        ? path[assetPrefix.Length..] : null;
+                if (name is not null && name == Path.GetFileName(name)
+                    && contentTypes.TryGetContentType(name, out var contentType))
+                {
+                    var file = Path.Combine(hostedAssets, name == "index.html" ? name : "assets/" + name);
+                    if (File.Exists(file))
+                    {
+                        context.Response.ContentType = contentType;
+                        await context.Response.SendFileAsync(file, context.RequestAborted);
+                        return;
+                    }
+                }
             }
             var transport = host switch
             {
@@ -193,7 +229,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -273,7 +309,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity)
     {
         using var process = new Process
         {
@@ -286,6 +322,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
                     port.ToString(System.Globalization.CultureInfo.InvariantCulture), certificatePin,
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
+                    hostedSecurity ? "hosted-security" : string.Empty,
                 },
             },
         };
