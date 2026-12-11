@@ -4,9 +4,11 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.Profile;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
+using PandaAuth.Shared;
 
 namespace PandaAuth.Server.Features.Account;
 
@@ -75,6 +77,7 @@ public sealed class MfaController(
     }
 
     [HttpGet("user/status")]
+    [HttpGet("~" + PandaAuthProfileApi.HostedSecurityMfa + "/status")]
     public async Task<IActionResult> UserStatus(CancellationToken cancellationToken)
     {
         var user = await CurrentAsync();
@@ -83,6 +86,7 @@ public sealed class MfaController(
     }
 
     [HttpGet("user/factors")]
+    [HttpGet("~" + PandaAuthProfileApi.HostedSecurityMfa + "/factors")]
     public async Task<IActionResult> UserFactors(CancellationToken cancellationToken)
     {
         var user = await CurrentAsync();
@@ -92,6 +96,7 @@ public sealed class MfaController(
 
     /// <summary>给同源 SPA 发放 antiforgery 请求令牌（IDP 未配置自定义 header，前端用默认 RequestVerificationToken 头回传）。</summary>
     [HttpGet("user/antiforgery")]
+    [HttpGet("~" + PandaAuthProfileApi.HostedSecurityMfa + "/antiforgery")]
     public IActionResult UserAntiforgeryToken([FromServices] IAntiforgery antiforgery)
     {
         var tokens = antiforgery.GetAndStoreTokens(HttpContext);
@@ -104,6 +109,7 @@ public sealed class MfaController(
     /// （首因子解锁/近期认证）以同一验证事实通过，不要求二次输入。
     /// </summary>
     [HttpPost("user/grants")]
+    [HttpPost("~" + PandaAuthProfileApi.HostedSecurityMfa + "/grants")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> IssueUserGrant([FromBody] UserGrantRequest? request, CancellationToken cancellationToken)
     {
@@ -128,6 +134,7 @@ public sealed class MfaController(
     /// 操作授权；无可验证因子（迁移期）沿用服务端首因子解锁策略。
     /// </summary>
     [HttpPost("user/recovery-codes")]
+    [HttpPost("~" + PandaAuthProfileApi.HostedSecurityMfa + "/recovery-codes")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> GenerateUserRecoveryCodes(CancellationToken cancellationToken)
     {
@@ -150,6 +157,7 @@ public sealed class MfaController(
     }
 
     [HttpPost("user/totp/options")]
+    [HttpPost("~" + PandaAuthProfileApi.HostedSecurityMfa + "/totp/options")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> BeginUserTotp(CancellationToken cancellationToken)
     {
@@ -175,6 +183,7 @@ public sealed class MfaController(
     }
 
     [HttpPost("user/totp/confirm")]
+    [HttpPost("~" + PandaAuthProfileApi.HostedSecurityMfa + "/totp/confirm")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ConfirmUserTotp([FromBody] ConfirmTotpRequest? request, CancellationToken cancellationToken)
     {
@@ -189,6 +198,7 @@ public sealed class MfaController(
     }
 
     [HttpPost("user/totp/assert")]
+    [HttpPost("~" + PandaAuthProfileApi.HostedSecurityMfa + "/totp/assert")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> AssertUserTotp([FromBody] ConfirmTotpRequest? request, CancellationToken cancellationToken)
     {
@@ -210,6 +220,7 @@ public sealed class MfaController(
     /// 操作授权；撤销退役 passkey 存量行是迁移动作，走服务端既有策略（首因子解锁/近期认证）。
     /// </summary>
     [HttpPost("user/factors/revoke")]
+    [HttpPost("~" + PandaAuthProfileApi.HostedSecurityMfa + "/factors/revoke")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> RevokeUserFactor([FromBody] RevokeMfaFactorRequest? request, CancellationToken cancellationToken)
     {
@@ -238,6 +249,7 @@ public sealed class MfaController(
     }
 
     [HttpPost("user/recovery-codes/consume")]
+    [HttpPost("~" + PandaAuthProfileApi.HostedSecurityMfa + "/recovery-codes/consume")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ConsumeUserRecoveryCode([FromBody] ConsumeRecoveryCodeRequest? request, CancellationToken cancellationToken)
     {
@@ -358,6 +370,13 @@ public sealed class MfaController(
         return ipLease.IsAcquired && userLease.IsAcquired
             ? null
             : StatusCode(StatusCodes.Status429TooManyRequests, new { error = "尝试过于频繁，请稍后再试。" });
+    }
+
+    [HttpGet("~" + PandaAuthProfileApi.HostedSecurityMfa + "/session")]
+    public IActionResult HostedSecuritySession()
+    {
+        var session = HostedSecurityHandoff.Current(HttpContext);
+        return Ok(new { session.Subject, session.Location, PublicAccounts = session.Scheme == LoginSessionService.PublicScheme });
     }
 
     private Task<PandaUser?> CurrentAsync() => users.GetUserAsync(User);

@@ -546,6 +546,16 @@ static async Task RunServerAsync(string[] args)
 
     app.UseMiddleware<SecurityHeadersMiddleware>();
 
+    app.Use(async (context, next) =>
+    {
+        if (context.Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityMfa))
+        {
+            await context.RequestServices.GetRequiredService<HostedSecurityHandoff>().BindBrowserAsync(context, next);
+            return;
+        }
+        await next(context);
+    });
+
     // 品牌静态资源（wwwroot/brand/：登录页 favicon 与 mark），安全头之后挂载使 CSP 等头部同样覆盖静态响应。
     app.UseStaticFiles();
 

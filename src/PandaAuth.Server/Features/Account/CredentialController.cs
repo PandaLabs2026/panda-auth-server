@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.Profile;
 using PandaAuth.Server.Features.Tokens;
 using PandaAuth.Shared;
 using PandaAuth.Server.Infrastructure.Messaging;
@@ -293,6 +294,22 @@ public sealed class CredentialController(
             ? CompleteEmailChangeAsync(model, LoginSessionService.PublicScheme, cancellationToken)
             : Task.FromResult<IActionResult>(Conflict());
 
+    [Authorize]
+    [HttpGet("~" + PandaAuthProfileApi.HostedSecurityMfa + "/credentials/change-email")]
+    public IActionResult HostedChangeEmail([FromServices] IAntiforgery antiforgery) => ChangeEmail(antiforgery);
+
+    [Authorize]
+    [HttpPost("~" + PandaAuthProfileApi.HostedSecurityMfa + "/credentials/change-email")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> HostedChangeEmail(ChangeEmailViewModel model, CancellationToken ct) =>
+        BeginEmailChangeAsync(model, HostedSecurityHandoff.Current(HttpContext).Scheme, ct);
+
+    [Authorize]
+    [HttpPost("~" + PandaAuthProfileApi.HostedSecurityMfa + "/credentials/confirm-email-change")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> HostedConfirmEmailChange(ConfirmEmailChangeViewModel model, CancellationToken ct) =>
+        CompleteEmailChangeAsync(model, HostedSecurityHandoff.Current(HttpContext).Scheme, ct);
+
     private bool MatchesPublicCredentialSubject(string? subject)
         => !string.IsNullOrEmpty(subject)
             && string.Equals(User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, subject, StringComparison.Ordinal);
@@ -424,6 +441,7 @@ public sealed class CredentialController(
     /// <summary>自助改密（已登录，IDP Cookie）：旧密码验证 + 新密码；成功后吊销全部令牌并登出。</summary>
     [Authorize]
     [HttpGet("change-password")]
+    [HttpGet("~" + PandaAuthProfileApi.HostedSecurityMfa + "/credentials/change-password")]
     public IActionResult ChangePassword([FromServices] IAntiforgery antiforgery, string? returnUrl = null)
     {
         Response.Headers.CacheControl = "no-store";
@@ -434,6 +452,7 @@ public sealed class CredentialController(
 
     [Authorize]
     [HttpPost("change-password")]
+    [HttpPost("~" + PandaAuthProfileApi.HostedSecurityMfa + "/credentials/change-password")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ChangePassword(ChangePasswordViewModel model, CancellationToken cancellationToken)
     {
