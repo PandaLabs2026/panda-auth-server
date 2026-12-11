@@ -1,6 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Security.Claims;
+using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
@@ -12,8 +12,6 @@ using PandaAuth.Shared;
 
 const string cookieScheme = "AccountIdentityWorkspace";
 const string oidcScheme = "AccountIdentityWorkspaceOidc";
-const string shellProperty = "account.shell.session";
-const string shellSubjectProperty = "account.shell.subject";
 const string root = "/admin/identity";
 const string api = "/admin/api/identity";
 
@@ -22,7 +20,16 @@ var settings = WorkspaceSettings.Read(builder.Configuration);
 builder.Services.AddSingleton(settings);
 builder.Services.AddSingleton<AccountShell>();
 builder.Services.AddSingleton<IdentityTickets>();
+builder.Services.AddSingleton<HostedRoleChanges>();
 builder.Services.AddMemoryCache();
+builder.Services.AddAntiforgery(options =>
+{
+    options.Cookie.Name = "__Host-PandaAccountIdentityCsrf";
+    options.Cookie.Path = "/";
+    options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
+    options.Cookie.HttpOnly = true;
+    options.Cookie.SameSite = SameSiteMode.Strict;
+});
 AddBackend("account-shell", settings.ShellOrigin);
 AddBackend("auth-admin", settings.AuthApiOrigin);
 builder.Services.AddDataProtection().SetApplicationName("PandaAuth.AccountIdentityWorkspace.v1")
@@ -60,7 +67,7 @@ builder.Services.AddAuthentication()
             {
                 var shell = context.HttpContext.RequestServices.GetRequiredService<AccountShell>();
                 var current = await shell.ReadAsync(context.HttpContext);
-                if (!Matches(context.Properties, context.Principal, current.Binding))
+                if (!AccountShell.Matches(context.Properties, context.Principal, current.Binding))
                 {
                     context.HandleResponse();
                     context.Response.StatusCode = current.Status == StatusCodes.Status503ServiceUnavailable
@@ -79,7 +86,7 @@ builder.Services.AddAuthentication()
 
                 // Recheck after the upstream call so a concurrently withdrawn shell cannot bind.
                 var confirmed = await shell.ReadAsync(context.HttpContext);
-                if (!Matches(context.Properties, context.Principal, confirmed.Binding))
+                if (!AccountShell.Matches(context.Properties, context.Principal, confirmed.Binding))
                 {
                     context.HandleResponse();
                     context.Response.StatusCode = confirmed.Status == StatusCodes.Status503ServiceUnavailable
@@ -137,8 +144,8 @@ app.MapGet(root + "/challenge", async (HttpContext context, AccountShell shell) 
     var landing = section.Count == 1 && section[0] is "users" or "roles" or "clients" or "audit"
         ? section[0] : "users";
     var state = new AuthenticationProperties { RedirectUri = root + "/" + landing + PageQuery(context.Request, landing) };
-    state.Items[shellProperty] = binding.Session;
-    state.Items[shellSubjectProperty] = binding.Subject;
+    state.Items[AccountShell.SessionProperty] = binding.Session;
+    state.Items[AccountShell.SubjectProperty] = binding.Subject;
     return Results.Challenge(state, [oidcScheme]);
 });
 
@@ -149,15 +156,26 @@ app.MapGet(api + "/{section}", async (string section, HttpContext context, Accou
     if (!ticket.Succeeded) return Results.Unauthorized();
     var lookup = await shell.ReadAsync(context);
     if (lookup.Binding is null) return Results.StatusCode(lookup.Status);
-    if (!Matches(ticket.Properties, ticket.Principal, lookup.Binding)) return Results.StatusCode(403);
+    if (!AccountShell.Matches(ticket.Properties, ticket.Principal, lookup.Binding)) return Results.StatusCode(403);
     var response = await QueryAuthAsync(context, upstream + PageQuery(context.Request, section),
         ticket.Properties?.GetTokenValue("access_token"));
     if (response.Status != StatusCodes.Status200OK) return Results.StatusCode(response.Status);
     var confirmed = await shell.ReadAsync(context);
     if (confirmed.Binding is null) return Results.StatusCode(confirmed.Status);
-    if (!Matches(ticket.Properties, ticket.Principal, confirmed.Binding)) return Results.StatusCode(403);
+    if (!AccountShell.Matches(ticket.Properties, ticket.Principal, confirmed.Binding)) return Results.StatusCode(403);
     return Results.Bytes(response.Body!, "application/json");
 });
+if (settings.ActionChannelSecret is not null)
+{
+    app.MapGet(api + "/actions/csrf", async (HttpContext context, HostedRoleChanges actions, IAntiforgery csrf) =>
+        await actions.CsrfAsync(context, await context.AuthenticateAsync(cookieScheme), csrf));
+    app.MapPost(api + "/actions/user-roles", async (HttpContext context, HostedRoleChanges actions, IAntiforgery csrf) =>
+        await actions.PrepareAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
+        .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(8192));
+    app.MapPost(api + "/actions/complete", async (HttpContext context, HostedRoleChanges actions, IAntiforgery csrf) =>
+        await actions.CompleteAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
+        .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(1024));
+}
 app.MapGet(root + "/healthz", () => Results.Ok());
 app.Run();
 
@@ -170,10 +188,6 @@ void AddBackend(string name, Uri origin)
         client.MaxResponseContentBufferSize = 1024 * 1024;
     }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
 }
-
-static bool Matches(AuthenticationProperties? state, ClaimsPrincipal? principal, ShellBinding? shell) =>
-    shell is not null && shell.Session == state?.GetString(shellProperty)
-        && shell.Subject == state.GetString(shellSubjectProperty) && shell.Subject == principal?.FindFirstValue("sub");
 
 static string PageQuery(HttpRequest request, string? section) =>
     section is "users" or "clients" or "audit" && request.Query["page"] is { Count: 1 } index

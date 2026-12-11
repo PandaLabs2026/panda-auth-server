@@ -109,7 +109,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
 
         var confirmed = await challenges.ConsumeAsync(request.Confirmation, Confirmed(action.Id), action.Actor, ct);
         return confirmed is not null && Guid.TryParseExact(Encoding.ASCII.GetString(confirmed.Value), "N", out var grant)
-            ? Ok(new { grantId = grant, action.Operation, action.TargetId, action.Roles })
+            ? Ok(new { grantId = grant, actionId = action.Id, action.Operation, action.TargetId, action.Roles })
             : StatusCode(409);
     }
 

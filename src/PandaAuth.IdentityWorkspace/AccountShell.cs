@@ -1,12 +1,20 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Claims;
 using System.Text.Json;
+using Microsoft.AspNetCore.Authentication;
 
 namespace PandaAuth.IdentityWorkspace;
 
 internal sealed class AccountShell(IHttpClientFactory clients, WorkspaceSettings settings)
 {
     private const string ShellCookie = "__Host-PandaAccountAdmin";
+    internal const string SessionProperty = "account.shell.session";
+    internal const string SubjectProperty = "account.shell.subject";
+
+    internal static bool Matches(AuthenticationProperties? state, ClaimsPrincipal? principal, ShellBinding? shell) =>
+        shell is not null && shell.Session == state?.GetString(SessionProperty)
+        && shell.Subject == state.GetString(SubjectProperty) && shell.Subject == principal?.FindFirstValue("sub");
 
     public async Task<ShellLookup> ReadAsync(HttpContext context)
     {

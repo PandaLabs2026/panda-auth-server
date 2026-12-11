@@ -10,7 +10,9 @@
 
 当前接入范围是用户、角色、客户端和管理审计的只读列表。身份管理凭据按配置拥有方流程交付。发布前需独立批准精确回调、回源和运行配置，并联调账号匹配、角色边界、会话撤回及回退。敏感写入和退役各按统一账户中心验收条件办理。
 
-敏感操作的候选交接从回环端点 `POST /admin-api/hosted-actions` 发起。它要求现有管理授权和专用 `IdentityWorkspace:ActionChannelSecret`，封存动作、目标、角色集合、操作者、签发方会话、Account 外壳会话及回程状态。签发方在 `/account/security/admin-action` 显示封存的动作与目标，从同一登录会话复核 MFA 并记录审计。浏览器回程只携带回程状态和一次性确认编号，管理授权由同一身份与外壳会话经回环接口领取。工作区仍需接入外壳会话复核和实际操作提交。
+敏感操作的候选交接从回环端点 `POST /admin-api/hosted-actions` 发起。它要求现有管理授权和专用 `IdentityWorkspace:ActionChannelSecret`，封存动作、目标、角色集合、操作者、签发方会话、Account 外壳会话及回程状态。签发方在 `/account/security/admin-action` 显示封存的动作与目标，从同一登录会话复核 MFA 并记录审计。浏览器回程只携带回程状态和一次性确认编号，管理授权由同一身份与外壳会话经回环接口领取。
+
+在签发方和工作区均供应专用凭据后，候选工作区提供 `/admin/api/identity/actions/csrf`、`/admin/api/identity/actions/user-roles` 和 `/admin/api/identity/actions/complete`。两个 POST 检查精确 Origin 和防伪令牌。工作区收到授权后重查外壳会话，并通过 PandaAuth 既有角色接口提交确认过的角色集合。浏览器获得完成状态与确认审计引用。挂起的确认最多保存五分钟，重启后需重新发起。管理台界面接入和客户端密钥轮换仍需完成各自的验收。
 
 > MVC 注册、迁移时 OpenIddict Core 注册、Seed.Enabled 语义和首次签名密钥装配已在一次性 PostgreSQL 18 实例上验证：空库迁移、运行账号启动、健康检查和登录视图均可复现。**注意**：下面「数据库与权限」一节里 `signing_keys` 的权限收紧，要在**已迁移的库**上重跑一次本脚本才生效。
 

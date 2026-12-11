@@ -1,7 +1,7 @@
 namespace PandaAuth.IdentityWorkspace;
 
 internal sealed record WorkspaceSettings(Uri PublicOrigin, Uri Issuer, Uri ShellOrigin, Uri AuthApiOrigin,
-    string ShellSecret, string ClientSecret, string KeyDirectory)
+    string ShellSecret, string ClientSecret, string KeyDirectory, string? ActionChannelSecret)
 {
     public static WorkspaceSettings Read(IConfiguration config)
     {
@@ -15,11 +15,16 @@ internal sealed record WorkspaceSettings(Uri PublicOrigin, Uri Issuer, Uri Shell
         var keys = Required("KeyDirectory");
         var shellSecret = Required("ShellSecret");
         var clientSecret = Required("ClientSecret");
+        var actionSecret = config["IdentityWorkspace:ActionChannelSecret"];
         if (!Path.IsPathFullyQualified(keys) || !Directory.Exists(keys)
             || shellSecret.Length < 43 || shellSecret.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_')
             || clientSecret == shellSecret)
             throw new InvalidOperationException("Identity workspace needs dedicated keys and credentials.");
-        return new(origin, issuer, shell, api, shellSecret, clientSecret, keys);
+        if (actionSecret is not null && (actionSecret.Length is < 43 or > 128
+            || actionSecret.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_')
+            || actionSecret == shellSecret || actionSecret == clientSecret))
+            throw new InvalidOperationException("Identity actions need a dedicated credential.");
+        return new(origin, issuer, shell, api, shellSecret, clientSecret, keys, actionSecret);
     }
 
     private static Uri Origin(string value, bool loopback = false)
