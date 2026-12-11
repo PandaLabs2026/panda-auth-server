@@ -562,6 +562,7 @@ static async Task RunServerAsync(string[] args)
 
     // 品牌静态资源（wwwroot/brand/：登录页 favicon 与 mark），安全头之后挂载使 CSP 等头部同样覆盖静态响应。
     app.UseStaticFiles();
+    HostedSecurityPage.Map(app);
 
     // 公网形态（反向代理同域分流）只把 /connect/*、/account/*、/.well-known/*、
     // /healthz 分给 IDP：登录视图引用的 /brand/* 在公网会落到门户 catch-all 而 404（曾实测
