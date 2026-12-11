@@ -213,6 +213,7 @@ static async Task RunServerAsync(string[] args)
     var mgmtApiEnabled = builder.Configuration.GetValue("Auth:Mgmt:Enabled", false);
     var profileEnabled = builder.Configuration.GetValue("Profile:Enabled", false);
     builder.Services.AddSelfProfiles(builder.Configuration);
+    builder.Services.AddSingleton<HostedAdminActionTickets>();
     builder.Services.AddControllersWithViews(o =>
         {
             if (!mgmtApiEnabled)
