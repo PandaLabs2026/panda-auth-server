@@ -2,6 +2,14 @@
 
 生产编排不属于本公开产品仓；本目录只保存 Server 专属脚本和迁移说明。生产发布、反向代理和宿主机探活由各自的运维流程另行提供，不能从本文件推断社区用户拥有生产权限。
 
+## Account 身份工作区
+
+`platform-hosted-security` 镜像包含独立进程 `dotnet /app/identity-workspace/PandaAuth.IdentityWorkspace.dll`。它由新增的受保护回环运行配置启用。PandaAuth Server 的默认入口继续运行签发方。
+
+精确路由是 `/admin/identity/challenge`、`/admin/identity/callback/login/pandaauth`、`/admin/identity/healthz` 和 `/admin/api/identity/{section}`。其余 `/admin/identity` 页面由 Account Admin 提供。工作区使用独立密钥目录和会话 Cookie，经回环读取 Account 外壳会话，并使用 `admin-web` 取得自己的管理授权。服务端响应受 PandaAuth 既有管理资源权限约束。
+
+当前接入范围是用户、角色、客户端和管理审计的只读列表。身份管理凭据按配置拥有方流程交付。发布前需独立批准精确回调、回源和运行配置，并联调账号匹配、角色边界、会话撤回及回退。敏感写入和退役各按统一账户中心验收条件办理。
+
 > MVC 注册、迁移时 OpenIddict Core 注册、Seed.Enabled 语义和首次签名密钥装配已在一次性 PostgreSQL 18 实例上验证：空库迁移、运行账号启动、健康检查和登录视图均可复现。**注意**：下面「数据库与权限」一节里 `signing_keys` 的权限收紧，要在**已迁移的库**上重跑一次本脚本才生效。
 
 ## 数据库与权限

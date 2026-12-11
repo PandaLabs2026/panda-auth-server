@@ -1,0 +1,198 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
+using PandaAuth.IdentityWorkspace;
+using PandaAuth.Shared;
+
+const string cookieScheme = "AccountIdentityWorkspace";
+const string oidcScheme = "AccountIdentityWorkspaceOidc";
+const string shellProperty = "account.shell.session";
+const string shellSubjectProperty = "account.shell.subject";
+const string root = "/admin/identity";
+const string api = "/admin/api/identity";
+
+var builder = WebApplication.CreateBuilder(args);
+var settings = WorkspaceSettings.Read(builder.Configuration);
+builder.Services.AddSingleton(settings);
+builder.Services.AddSingleton<AccountShell>();
+builder.Services.AddSingleton<IdentityTickets>();
+builder.Services.AddMemoryCache();
+AddBackend("account-shell", settings.ShellOrigin);
+AddBackend("auth-admin", settings.AuthApiOrigin);
+builder.Services.AddDataProtection().SetApplicationName("PandaAuth.AccountIdentityWorkspace.v1")
+    .PersistKeysToFileSystem(new DirectoryInfo(settings.KeyDirectory));
+builder.Services.AddAuthentication()
+    .AddCookie(cookieScheme, options =>
+    {
+        options.Cookie.Name = "__Host-PandaAccountIdentity";
+        options.Cookie.Path = "/";
+        options.Cookie.HttpOnly = true;
+        options.Cookie.SecurePolicy = CookieSecurePolicy.Always;
+        options.Cookie.SameSite = SameSiteMode.Lax;
+        options.SlidingExpiration = false;
+        options.ExpireTimeSpan = TimeSpan.FromMinutes(15);
+    })
+    .AddOpenIdConnect(oidcScheme, options =>
+    {
+        options.Authority = settings.Issuer.AbsoluteUri;
+        options.ClientId = PandaAuthAdminApi.ClientId;
+        options.ClientSecret = settings.ClientSecret;
+        options.SignInScheme = cookieScheme;
+        options.CallbackPath = root + "/callback/login/pandaauth";
+        options.UsePkce = true;
+        options.ResponseType = OpenIdConnectResponseType.Code;
+        options.ResponseMode = OpenIdConnectResponseMode.Query;
+        options.PushedAuthorizationBehavior = PushedAuthorizationBehavior.Disable;
+        options.MapInboundClaims = false;
+        options.SaveTokens = true;
+        options.Scope.Clear();
+        options.Scope.Add("openid");
+        options.Scope.Add(PandaAuthAdminApi.Scope);
+        options.Events = new OpenIdConnectEvents
+        {
+            OnTicketReceived = async context =>
+            {
+                var shell = context.HttpContext.RequestServices.GetRequiredService<AccountShell>();
+                var current = await shell.ReadAsync(context.HttpContext);
+                if (!Matches(context.Properties, context.Principal, current.Binding))
+                {
+                    context.HandleResponse();
+                    context.Response.StatusCode = current.Status == StatusCodes.Status503ServiceUnavailable
+                        ? current.Status : StatusCodes.Status403Forbidden;
+                    return;
+                }
+
+                var token = context.Properties?.GetTokenValue("access_token");
+                var capability = await QueryAuthAsync(context.HttpContext, PandaAuthAdminApi.Session, token);
+                if (capability.Status != StatusCodes.Status200OK)
+                {
+                    context.HandleResponse();
+                    context.Response.StatusCode = capability.Status;
+                    return;
+                }
+
+                // Recheck after the upstream call so a concurrently withdrawn shell cannot bind.
+                var confirmed = await shell.ReadAsync(context.HttpContext);
+                if (!Matches(context.Properties, context.Principal, confirmed.Binding))
+                {
+                    context.HandleResponse();
+                    context.Response.StatusCode = confirmed.Status == StatusCodes.Status503ServiceUnavailable
+                        ? confirmed.Status : StatusCodes.Status403Forbidden;
+                }
+            },
+            OnRemoteFailure = context =>
+            {
+                context.HandleResponse();
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return Task.CompletedTask;
+            },
+        };
+    });
+builder.Services.AddOptions<CookieAuthenticationOptions>(cookieScheme)
+    .Configure<IdentityTickets>((options, tickets) => options.SessionStore = tickets);
+
+var app = builder.Build();
+var forwarded = new ForwardedHeadersOptions { ForwardedHeaders = ForwardedHeaders.XForwardedProto, ForwardLimit = 1 };
+forwarded.KnownIPNetworks.Clear();
+forwarded.KnownProxies.Clear();
+forwarded.KnownProxies.Add(IPAddress.Loopback);
+forwarded.KnownProxies.Add(IPAddress.IPv6Loopback);
+app.UseForwardedHeaders(forwarded);
+app.Use(async (context, next) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    context.Response.Headers["Referrer-Policy"] = "no-referrer";
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    if (!context.Request.IsHttps
+        || !Uri.TryCreate($"https://{context.Request.Host}/", UriKind.Absolute, out var origin)
+        || origin != settings.PublicOrigin)
+    {
+        context.Response.StatusCode = StatusCodes.Status421MisdirectedRequest;
+        return;
+    }
+    await next(context);
+});
+app.UseAuthentication();
+
+var reads = new Dictionary<string, string>(StringComparer.Ordinal)
+{
+    ["session"] = PandaAuthAdminApi.Session,
+    ["users"] = PandaAuthAdminApi.UsersV2,
+    ["roles"] = PandaAuthAdminApi.Roles,
+    ["clients"] = PandaAuthAdminApi.Clients,
+    ["audit"] = PandaAuthAdminApi.AuditAdmin,
+};
+
+app.MapGet(root + "/challenge", async (HttpContext context, AccountShell shell) =>
+{
+    var lookup = await shell.ReadAsync(context);
+    if (lookup.Binding is not { } binding) return Results.StatusCode(lookup.Status);
+    var section = context.Request.Query["section"];
+    var landing = section.Count == 1 && section[0] is "users" or "roles" or "clients" or "audit"
+        ? section[0] : "users";
+    var state = new AuthenticationProperties { RedirectUri = root + "/" + landing };
+    state.Items[shellProperty] = binding.Session;
+    state.Items[shellSubjectProperty] = binding.Subject;
+    return Results.Challenge(state, [oidcScheme]);
+});
+
+app.MapGet(api + "/{section}", async (string section, HttpContext context, AccountShell shell) =>
+{
+    if (!reads.TryGetValue(section, out var upstream)) return Results.NotFound();
+    var ticket = await context.AuthenticateAsync(cookieScheme);
+    if (!ticket.Succeeded) return Results.Unauthorized();
+    var lookup = await shell.ReadAsync(context);
+    if (lookup.Binding is null) return Results.StatusCode(lookup.Status);
+    if (!Matches(ticket.Properties, ticket.Principal, lookup.Binding)) return Results.StatusCode(403);
+    if (section is "users" or "clients" or "audit" && context.Request.Query["page"] is { Count: 1 } index
+        && int.TryParse(index[0], out var page) && page is >= 1 and <= 10000)
+        upstream += $"?page={page}";
+    var response = await QueryAuthAsync(context, upstream, ticket.Properties?.GetTokenValue("access_token"));
+    if (response.Status != StatusCodes.Status200OK) return Results.StatusCode(response.Status);
+    var confirmed = await shell.ReadAsync(context);
+    if (confirmed.Binding is null) return Results.StatusCode(confirmed.Status);
+    if (!Matches(ticket.Properties, ticket.Principal, confirmed.Binding)) return Results.StatusCode(403);
+    return Results.Bytes(response.Body!, "application/json");
+});
+app.MapGet(root + "/healthz", () => Results.Ok());
+app.Run();
+
+void AddBackend(string name, Uri origin)
+{
+    builder.Services.AddHttpClient(name, client =>
+    {
+        client.BaseAddress = origin;
+        client.Timeout = TimeSpan.FromSeconds(5);
+        client.MaxResponseContentBufferSize = 1024 * 1024;
+    }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+}
+
+static bool Matches(AuthenticationProperties? state, ClaimsPrincipal? principal, ShellBinding? shell) =>
+    shell is not null && shell.Session == state?.GetString(shellProperty)
+        && shell.Subject == state.GetString(shellSubjectProperty) && shell.Subject == principal?.FindFirstValue("sub");
+
+static async Task<(int Status, byte[]? Body)> QueryAuthAsync(HttpContext context, string path, string? token)
+{
+    if (string.IsNullOrEmpty(token)) return (StatusCodes.Status401Unauthorized, null);
+    using var request = new HttpRequestMessage(HttpMethod.Get, path);
+    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+    try
+    {
+        using var client = context.RequestServices.GetRequiredService<IHttpClientFactory>().CreateClient("auth-admin");
+        using var response = await client.SendAsync(request, context.RequestAborted);
+        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            return ((int)response.StatusCode, null);
+        if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentType?.MediaType != "application/json")
+            return (StatusCodes.Status503ServiceUnavailable, null);
+        return (StatusCodes.Status200OK, await response.Content.ReadAsByteArrayAsync(context.RequestAborted));
+    }
+    catch (HttpRequestException) { return (StatusCodes.Status503ServiceUnavailable, null); }
+    catch (OperationCanceledException) when (!context.RequestAborted.IsCancellationRequested)
+    { return (StatusCodes.Status503ServiceUnavailable, null); }
+}
