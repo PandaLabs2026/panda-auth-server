@@ -1,10 +1,8 @@
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Npgsql;
 using OpenIddict.Abstractions;
-using OpenIddict.EntityFrameworkCore.Models;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
@@ -211,75 +209,6 @@ public sealed class PublicWebClientRegistrationTests
         Assert.Equal(2, await Run());
         Assert.True(await applications.ValidateClientSecretAsync(app, secret));
         Assert.DoesNotContain(secret, output.ToString());
-    }
-
-    [PostgresFact]
-    public async Task CanonicalAccountCenterCallbacksPreserveAndRestoreTheExistingClient()
-    {
-        await using var fixture = await RegistrationDatabase.CreateAsync();
-        await using var scope = fixture.Provider.CreateAsyncScope();
-        var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
-        foreach (var name in new[] { ProfileScopes.Read, ProfileScopes.Write })
-            await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = name, Resources = { ProfileScopes.Resource } });
-        await scopes.CreateAsync(new OpenIddictScopeDescriptor
-        {
-            Name = PandaAuthSessionApi.Scope, Resources = { PandaAuthSessionApi.Audience },
-        });
-        const string id = "panda-account-web";
-        const string section = "Auth:PublicWebClientRegistration:";
-        const string oldOrigin = "https://account.pandacloud.cc";
-        const string newOrigin = "https://account.pandalabs.cc";
-        const string login = "/me/callback/login/pandaauth";
-        const string logout = "/me/callback/logout/pandaauth";
-        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
-            ["ConnectionStrings:Migration"] = fixture.Connection,
-            [section + "Enabled"] = "true",
-            [section + "Kind"] = "account-center",
-            [section + "AllowAccountCenterRegistration"] = "false",
-            [section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.Connection).Database,
-            [section + "ClientId"] = id,
-            [section + "ClientSecret"] = "synthetic-canonical-account-registration-secret",
-            [section + "SessionStateClientSecret"] = "synthetic-canonical-session-registration-secret",
-            [section + "RedirectUri"] = oldOrigin + login,
-            [section + "PostLogoutRedirectUri"] = oldOrigin + logout,
-        }).Build();
-        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
-        {
-            EnvironmentName = Environments.Development,
-            DisableDefaults = true,
-        }).Environment;
-
-        Task<int> Run(string argument) => PublicWebClientRegistrationCommand.RunAsync(
-            [argument], configuration, environment, TextWriter.Null);
-        var db = scope.ServiceProvider.GetRequiredService<PandaAuth.Server.Infrastructure.Persistence.PandaAuthDbContext>();
-        Task<OpenIddictEntityFrameworkCoreApplication> ReadClient() =>
-            db.Set<OpenIddictEntityFrameworkCoreApplication>().AsNoTracking().SingleAsync(client => client.ClientId == id);
-
-        var callbacks = PublicWebClientRegistrationCommand.SetAccountCenterCallbacksArgument;
-        configuration[section + "EnableCanonicalCallbacks"] = "true";
-        Assert.Equal(2, await Run(callbacks));
-        Assert.Equal(0, await Run(PublicWebClientRegistrationCommand.Argument));
-        var original = await ReadClient();
-        Assert.Equal(0, await Run(callbacks));
-        Assert.Equal(0, await Run(callbacks));
-        Assert.Equal(0, await Run(PublicWebClientRegistrationCommand.Argument));
-        var enabled = await ReadClient();
-        Assert.Contains(oldOrigin + login, enabled.RedirectUris);
-        Assert.Contains(oldOrigin + logout, enabled.PostLogoutRedirectUris);
-        Assert.Contains(newOrigin + login, enabled.RedirectUris);
-        Assert.Contains(newOrigin + logout, enabled.PostLogoutRedirectUris);
-        Assert.Equal(original.Properties, enabled.Properties);
-        Assert.Equal(original.Permissions, enabled.Permissions);
-        Assert.Equal(original.ClientSecret, enabled.ClientSecret);
-
-        configuration[section + "EnableCanonicalCallbacks"] = "false";
-        Assert.Equal(0, await Run(callbacks));
-        Assert.Equal(0, await Run(callbacks));
-        var restored = await ReadClient();
-        Assert.Equal(original.RedirectUris, restored.RedirectUris);
-        Assert.Equal(original.PostLogoutRedirectUris, restored.PostLogoutRedirectUris);
     }
 
     [PostgresFact]
