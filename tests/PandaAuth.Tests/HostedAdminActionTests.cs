@@ -1,13 +1,21 @@
 using System.Security.Claims;
 using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Admin;
 using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
 using PandaAuth.Shared;
 using Xunit;
@@ -81,5 +89,95 @@ public sealed class HostedAdminActionTests
             request with { ShellSession = new string('B', 64) }, CancellationToken.None)).StatusCode);
         Assert.IsType<OkObjectResult>(await controller.Redeem(request, CancellationToken.None));
         Assert.Equal(409, Assert.IsType<StatusCodeResult>(await controller.Redeem(request, CancellationToken.None)).StatusCode);
+    }
+
+    [PostgresFact]
+    public async Task IssuerLoginAndMfaAuthorizeOneAuditedRoleChange()
+    {
+        var clock = new ProtocolClock();
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(
+            services =>
+            {
+                services.AddSingleton<IStartupFilter>(new LoopbackPeer());
+                services.AddSingleton<TimeProvider>(clock);
+            },
+            new Dictionary<string, string>
+            {
+                ["IdentityWorkspace:ActionChannelSecret"] = Secret,
+            });
+        await fixture.EnableTotpAsync();
+        await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience);
+        var target = new PandaUser { UserName = "hosted-role-target", Email = "hosted-role-target@example.test" };
+        using (var setup = fixture.Host.Services.CreateScope())
+        {
+            var users = setup.ServiceProvider.GetRequiredService<UserService>();
+            var roles = setup.ServiceProvider.GetRequiredService<RoleService>();
+            Assert.True((await roles.CreateAsync(new PandaRole { Name = "reader" })).Succeeded);
+            Assert.True((await users.CreateAsync(target, fixture.AdminPassword)).Succeeded);
+        }
+        using var browser = fixture.Browser();
+        var credentials = await fixture.IssueAsync(browser, PandaAuthAdminApi.ClientId, "openid roles " + PandaAuthAdminApi.Scope);
+        // The sign-in consumed the first TOTP. Confirm using a later authenticator step.
+        clock.Advance();
+        using var workspace = fixture.Browser();
+        workspace.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", credentials.GetProperty("access_token").GetString());
+        workspace.DefaultRequestHeaders.Add("X-Panda-Identity-Workspace", Secret);
+        var shell = new string('A', 64);
+        var state = new string('b', 43);
+        using var prepared = await workspace.PostAsJsonAsync("/admin-api/hosted-actions",
+            new HostedAdminActionRequest(MfaOperations.AdminUpdateRoles, target.Id, ["reader"], shell, state));
+        Assert.Equal(HttpStatusCode.OK, prepared.StatusCode);
+        var ticket = (await prepared.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("ticket").GetString()!;
+        browser.DefaultRequestHeaders.Add("X-Panda-Admin-Action", ticket);
+        using var details = await browser.GetAsync("/account/security/admin-action/details");
+        Assert.Equal(HttpStatusCode.OK, details.StatusCode);
+        var action = await details.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(target.Id, action.GetProperty("targetId").GetString());
+        browser.DefaultRequestHeaders.Add("RequestVerificationToken", action.GetProperty("csrf").GetString());
+        using var confirmed = await browser.PostAsJsonAsync("/account/security/admin-action/confirm",
+            new HostedAdminConfirmation(fixture.CurrentTotpCode(clock.GetUtcNow()), fixture.AdminPassword));
+        Assert.True(confirmed.IsSuccessStatusCode, $"Confirmation returned {(int)confirmed.StatusCode}: {await confirmed.Content.ReadAsStringAsync()}");
+        var location = new Uri((await confirmed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("location").GetString()!);
+        Assert.Equal("https://account.pandacloud.cc/admin/identity/confirm", location.GetLeftPart(UriPartial.Path));
+        var fragment = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(location.Fragment.TrimStart('#'));
+        Assert.Equal(state, fragment["state"].ToString());
+        var redemption = new HostedAdminRedemption(ticket, Guid.ParseExact(fragment["confirmation"].ToString(), "N"), shell);
+        using var redeemed = await workspace.PostAsJsonAsync("/admin-api/hosted-actions/redeem", redemption);
+        Assert.Equal(HttpStatusCode.OK, redeemed.StatusCode);
+        var authorization = await redeemed.Content.ReadFromJsonAsync<JsonElement>();
+        var audit = authorization.GetProperty("actionId").GetGuid();
+        var grant = authorization.GetProperty("grantId").GetGuid();
+        workspace.DefaultRequestHeaders.Add(MfaOperationGrantGate.GrantHeader, grant.ToString("N"));
+        using var updated = await workspace.PutAsJsonAsync($"/admin-api/users/{target.Id}/roles", new { roles = new[] { "reader" } });
+        Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
+        using var replayed = await workspace.PostAsJsonAsync("/admin-api/hosted-actions/redeem", redemption);
+        Assert.Equal(HttpStatusCode.Conflict, replayed.StatusCode);
+
+        await using var db = fixture.Context();
+        Assert.Equal(1, await db.AdminAuditLogs.CountAsync(row => row.TargetId == target.Id && row.Action == AdminAuditAction.UserUpdateRoles));
+        var confirmation = await db.SecurityEvents.SingleAsync(row => row.TargetId == target.Id && row.EventType == "admin.hosted_action_confirmed");
+        Assert.Equal(fixture.UserId, confirmation.ActorUserId);
+        Assert.Contains(audit.ToString(), confirmation.Metadata);
+    }
+
+    private sealed class LoopbackPeer : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            // TestServer has no real TCP peer. The synthetic backend enters over loopback.
+            app.Use((context, downstream) =>
+            {
+                context.Connection.RemoteIpAddress = IPAddress.Loopback;
+                return downstream(context);
+            });
+            next(app);
+        };
+    }
+
+    private sealed class ProtocolClock : TimeProvider
+    {
+        private int offsetSeconds;
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddSeconds(Volatile.Read(ref offsetSeconds));
+        public void Advance() => Interlocked.Add(ref offsetSeconds, 60);
     }
 }

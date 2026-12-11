@@ -218,11 +218,11 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         return authorization.Headers.Location!;
     }
 
-    internal string CurrentTotpCode()
+    internal string CurrentTotpCode(DateTimeOffset? at = null)
     {
         if (mfaSecret is null) throw new InvalidOperationException("TOTP fixture is not initialized.");
         var counter = new byte[8];
-        System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(counter, DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(counter, (at ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds() / 30);
         var hash = HMACSHA1.HashData(mfaSecret, counter);
         var offset = hash[^1] & 15;
         return ((System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(hash.AsSpan(offset, 4)) & int.MaxValue) % 1_000_000).ToString("D6");
