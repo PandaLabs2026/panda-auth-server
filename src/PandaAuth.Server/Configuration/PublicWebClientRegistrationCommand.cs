@@ -23,6 +23,8 @@ internal static class PublicWebClientRegistrationCommand
     internal const string AccountSessionClient = "panda-account-session-api";
     private const string AccountWebClient = "panda-account-web";
     private const string AccountAdminClient = "panda-account-admin-web";
+    private const string OasisOpsClient = "oasis-shared-ops-web";
+    private const string OasisOpsOrigin = "https://oasis.pandacloud.cc/";
     private static readonly Uri AccountOrigin = new("https://account.pandacloud.cc/");
     private const string DriveSection = "Auth:PublicDriveClientRegistration";
     private const string DriveClient = "panda-drive-desktop";
@@ -50,6 +52,8 @@ internal static class PublicWebClientRegistrationCommand
         var secret = section["ClientSecret"];
         var accountCenter = section["Kind"] == "account-center";
         var accountAdmin = section["Kind"] == "account-admin";
+        var oasisOps = section["Kind"] == "oasis-ops";
+        var platform = accountAdmin || oasisOps;
         var invitationOnly = section["Kind"] == "invitation-only-product";
         var standaloneAccount = clientId == AccountWebClient;
         var centerOrigin = standaloneAccount ? AccountOrigin : new Uri(Issuer);
@@ -58,21 +62,24 @@ internal static class PublicWebClientRegistrationCommand
         var hasRegistration = bool.TryParse(configuredRegistration, out var allowAccountCenterRegistration);
         if ((configuredRegistration is not null && !hasRegistration) || (setEligibility && (!accountCenter || !hasRegistration)) ||
             (allowAccountCenterRegistration && !accountCenter) || (standaloneAccount && !accountCenter) ||
-            accountAdmin != string.Equals(clientId, AccountAdminClient, StringComparison.Ordinal))
+            accountAdmin != string.Equals(clientId, AccountAdminClient, StringComparison.Ordinal) ||
+            oasisOps != string.Equals(clientId, OasisOpsClient, StringComparison.Ordinal))
             return Reject(output, "public_client_registration_input_invalid");
 
         var sessionSecret = section["SessionStateClientSecret"];
-        if (section["Kind"] is not ("account-center" or "account-admin" or "product" or "invitation-only-product") ||
+        if (section["Kind"] is not ("account-center" or "account-admin" or "product" or "invitation-only-product" or "oasis-ops") ||
             clientId is null || !Regex.IsMatch(clientId, @"\A[a-z][a-z0-9-]{2,95}\z") || FirstPartyClients.All.Contains(clientId) ||
             clientId is PandaAuthSessionApi.PublicMeClientId or AccountSessionClient ||
             !ValidSecret(secret) || (accountCenter && (!ValidSecret(sessionSecret) || sessionSecret == secret)) ||
             !ExactHttps(section["RedirectUri"], out var callback) ||
-            !ExactHttps(section["PostLogoutRedirectUri"], out var logout, allowRoot: invitationOnly) ||
+            !ExactHttps(section["PostLogoutRedirectUri"], out var logout, allowRoot: invitationOnly || oasisOps) ||
             logout.Origin() != callback.Origin() || logout == callback ||
             (accountCenter && (callback.AbsoluteUri != new Uri(centerOrigin, centerRoot + "/callback/login/pandaauth").AbsoluteUri ||
                 logout.AbsoluteUri != new Uri(centerOrigin, centerRoot + "/callback/logout/pandaauth").AbsoluteUri)) ||
             (accountAdmin && (callback.AbsoluteUri != new Uri(AccountOrigin, "admin/callback/pandaauth").AbsoluteUri ||
-                logout.AbsoluteUri != new Uri(AccountOrigin, "admin/callback/logout/pandaauth").AbsoluteUri)))
+                logout.AbsoluteUri != new Uri(AccountOrigin, "admin/callback/logout/pandaauth").AbsoluteUri)) ||
+            (oasisOps && (callback.AbsoluteUri != OasisOpsOrigin + "ops/signin-oidc" ||
+                logout.AbsoluteUri != OasisOpsOrigin)))
             return Reject(output, "public_client_registration_input_invalid");
 
         var report = StartupConfiguration.Validate(configuration, environment, migrate: true);
@@ -112,12 +119,13 @@ internal static class PublicWebClientRegistrationCommand
                 ConsentType = ConsentTypes.Implicit,
                 RedirectUris = { callback }, PostLogoutRedirectUris = { logout },
                 Permissions = { Permissions.Endpoints.Authorization, Permissions.Endpoints.Token,
-                    Permissions.Endpoints.EndSession, Permissions.GrantTypes.AuthorizationCode, Permissions.ResponseTypes.Code,
-                    Permissions.Scopes.Email },
+                    Permissions.Endpoints.EndSession, Permissions.GrantTypes.AuthorizationCode, Permissions.ResponseTypes.Code },
                 Requirements = { Requirements.Features.ProofKeyForCodeExchange },
-                Properties = { [AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement(accountAdmin ? "platform" : "public"),
-                    [AccountAdmission.RegistrationProperty] = JsonSerializer.SerializeToElement(!accountAdmin && !invitationOnly && (!accountCenter || allowAccountCenterRegistration)) },
+                Properties = { [AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement(platform ? "platform" : "public"),
+                    [AccountAdmission.RegistrationProperty] = JsonSerializer.SerializeToElement(!platform && !invitationOnly && (!accountCenter || allowAccountCenterRegistration)) },
             };
+            if (!oasisOps)
+                descriptor.Permissions.Add(Permissions.Scopes.Email);
             if (accountAdmin || invitationOnly)
                 descriptor.Permissions.UnionWith([Permissions.GrantTypes.RefreshToken, Permissions.Scopes.Profile]);
 
