@@ -512,8 +512,10 @@ public sealed class CredentialController(
             null, HttpContext.Connection.RemoteIpAddress?.ToString(), Request.Headers.UserAgent.ToString(),
             HttpContext.TraceIdentifier), cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        await signInManager.SignOutAsync(HttpContext,
-            Request.Path.StartsWithSegments("/account/public") ? LoginSessionService.PublicScheme : LoginSessionService.Scheme);
+        var browserScheme = Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityMfa)
+            ? HostedSecurityHandoff.Current(HttpContext).Scheme
+            : Request.Path.StartsWithSegments("/account/public") ? LoginSessionService.PublicScheme : LoginSessionService.Scheme;
+        await signInManager.SignOutAsync(HttpContext, browserScheme);
         logger.LogInformation("用户自助修改密码 userId={UserId}（已吊销全部令牌并登出）", user.Id);
 
         if (CredentialPanelRequest) return NoContent();
