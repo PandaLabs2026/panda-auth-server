@@ -169,6 +169,8 @@ if (settings.ActionChannelSecret is not null)
 {
     app.MapGet(api + "/actions/csrf", async (HttpContext context, HostedRoleChanges actions, IAntiforgery csrf) =>
         await actions.CsrfAsync(context, await context.AuthenticateAsync(cookieScheme), csrf));
+    app.MapGet(api + "/actions/user-roles/{targetId}", async (string targetId, HttpContext context, HostedRoleChanges actions) =>
+        await actions.ReadRolesAsync(targetId, context, await context.AuthenticateAsync(cookieScheme)));
     app.MapPost(api + "/actions/user-roles", async (HttpContext context, HostedRoleChanges actions, IAntiforgery csrf) =>
         await actions.PrepareAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
         .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(8192));
@@ -190,7 +192,7 @@ void AddBackend(string name, Uri origin)
 }
 
 static string PageQuery(HttpRequest request, string? section) =>
-    section is "users" or "clients" or "audit" && request.Query["page"] is { Count: 1 } index
+    section is "users" or "roles" or "clients" or "audit" && request.Query["page"] is { Count: 1 } index
         && int.TryParse(index[0], out var page) && page is >= 1 and <= 10000
         ? "?page=" + page.ToString(System.Globalization.CultureInfo.InvariantCulture) : "";
 

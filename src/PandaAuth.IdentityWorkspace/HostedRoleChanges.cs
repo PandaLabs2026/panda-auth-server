@@ -22,13 +22,26 @@ internal sealed class HostedRoleChanges(WorkspaceSettings settings, AccountShell
             : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken });
     }
 
+    public async Task<IResult> ReadRolesAsync(string targetId, HttpContext context, AuthenticateResult identity)
+    {
+        if (!ValidTarget(targetId)) return Results.BadRequest();
+        var current = await ActiveAsync(context, identity);
+        if (current.Binding is null) return Results.StatusCode(current.Status);
+        using var response = await SendAsync(context, HttpMethod.Get, "/admin-api/v2/users/" + targetId, identity);
+        if (response.StatusCode != HttpStatusCode.OK) return BackendStatus(response);
+        var detail = await ReadAsync<RoleDetail>(response.Content, context.RequestAborted);
+        if (detail is not { Roles: not null } || detail.Id != targetId) return Results.StatusCode(503);
+        var confirmed = await ActiveAsync(context, identity);
+        return confirmed.Binding is null ? Results.StatusCode(confirmed.Status) : Results.Ok(new { detail.Roles });
+    }
+
     public async Task<IResult> PrepareAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
     {
         if (!await ValidPostAsync(context, csrf)) return Results.StatusCode(403);
         var current = await ActiveAsync(context, identity);
         if (current.Binding is not { } binding) return Results.StatusCode(current.Status);
         var change = await ReadAsync<RoleChange>(context.Request, context.RequestAborted);
-        if (change?.TargetId is not { Length: > 0 and <= 450 } target || !target.All(IsUrlCharacter)
+        if (change?.TargetId is not { } target || !ValidTarget(target)
             || change.Roles is not { Length: <= 32 } roles || roles.Any(role => role is not { Length: > 0 and <= 120 }
                 || role != role.Trim() || role.Contains(',') || role.Any(char.IsControl))
             || roles.Distinct(StringComparer.OrdinalIgnoreCase).Count() != roles.Length)
@@ -92,12 +105,13 @@ internal sealed class HostedRoleChanges(WorkspaceSettings settings, AccountShell
         && context.Request.HasJsonContentType() && await csrf.IsRequestValidAsync(context);
 
     private async Task<HttpResponseMessage> SendAsync(HttpContext context, HttpMethod method, string path,
-        AuthenticateResult identity, object body, Guid? grant = null)
+        AuthenticateResult identity, object? body = null, Guid? grant = null)
     {
-        using var request = new HttpRequestMessage(method, path) { Content = JsonContent.Create(body) };
+        using var request = new HttpRequestMessage(method, path);
+        if (body is not null) request.Content = JsonContent.Create(body);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", identity.Properties!.GetTokenValue("access_token"));
         if (grant is { } grantId) request.Headers.Add("X-Panda-Mfa-Grant", grantId.ToString("N"));
-        else request.Headers.Add("X-Panda-Identity-Workspace", settings.ActionChannelSecret!);
+        else if (method == HttpMethod.Post) request.Headers.Add("X-Panda-Identity-Workspace", settings.ActionChannelSecret!);
         try
         {
             using var client = clients.CreateClient("auth-admin");
@@ -128,6 +142,8 @@ internal sealed class HostedRoleChanges(WorkspaceSettings settings, AccountShell
     });
 
     private static bool IsUrlCharacter(char value) => char.IsAsciiLetterOrDigit(value) || value is '-' or '_';
+    private static bool ValidTarget(string target) => target.Length is > 0 and <= 450 && target.All(IsUrlCharacter);
+    private sealed record RoleDetail(string Id, string[] Roles);
     private sealed record RoleChange(string TargetId, string[] Roles);
     private sealed record Pending(string State, string Ticket, string TargetId, string[] Roles);
     private sealed record Prepared(string Ticket);
