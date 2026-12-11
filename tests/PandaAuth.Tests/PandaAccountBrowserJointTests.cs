@@ -155,7 +155,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
                 });
             });
         });
-        using var adminTransport = new HttpMessageInvoker(admin.Server.CreateHandler());
+        using var adminTransport = hostedSecurity ? null : new HttpMessageInvoker(admin.Server.CreateHandler());
         using var key = RSA.Create(2048);
         var certificateRequest = new CertificateRequest("CN=auth.pandacloud.cc", key, HashAlgorithmName.SHA256,
             RSASignaturePadding.Pkcs1);
