@@ -75,7 +75,9 @@ public static class DbSeeder
             await SeedFirstPartyWebApplicationAsync(
                 applications, reconciliation, logger, db, FirstPartyClients.AdminWeb, "PandaAuth 管理后台", "Auth:Seed:AdminWeb", options.Seed.AdminWeb, options.TenantRouting, "admin",
                 permissions: [.. FirstPartyWebPermissions(), Permissions.Prefixes.Scope + PandaAuthAdminApi.Scope],
-                postLogoutSuffix: "callback/logout/pandaauth");
+                postLogoutSuffix: "callback/logout/pandaauth",
+                preserveLoginCallback: options.Issuer == AccountIdentityCallbackRegistrationCommand.InternetIssuer
+                    ? AccountIdentityCallbackRegistrationCommand.LoginCallback : null);
         }
 
         // Oasis 不挂在 PandaAuth 租户路由下（独立产品域），不参与租户回调展开；
@@ -659,7 +661,8 @@ public static class DbSeeder
         string? callbackArea = null,
         string[]? permissions = null,
         TenantProduct tenantHostProduct = TenantProduct.PandaAuth,
-        string postLogoutSuffix = "")
+        string postLogoutSuffix = "",
+        string? preserveLoginCallback = null)
     {
         permissions ??= FirstPartyWebPermissions();
         var redirectUris = ExpandTenantRedirectUris(seed.RedirectUris, tenantRouting, callbackArea, "callback/login/pandaauth", tenantHostProduct);
@@ -742,7 +745,10 @@ public static class DbSeeder
 
             if (replaceRedirectUris)
             {
+                var retained = updated.RedirectUris.FirstOrDefault(uri => uri.OriginalString == preserveLoginCallback);
                 updated.RedirectUris.Clear();
+                if (retained is not null)
+                    updated.RedirectUris.Add(retained);
                 foreach (var uri in redirectUris)
                 {
                     updated.RedirectUris.Add(new Uri(uri, UriKind.Absolute));
