@@ -15,6 +15,8 @@ public sealed class ProfileOptions
 {
     public bool Enabled { get; set; }
     public bool MeClientEnabled { get; set; }
+    public string? HostedSecurityClientId { get; set; }
+    public string? HostedSecurityReturnUri { get; set; }
     public bool OrganizationsEnabled { get; set; }
     public string[] AllowedClients { get; set; } = [];
 }
@@ -107,6 +109,7 @@ internal static class ProfileRegistration
             provider.GetRequiredService<SecurityEventWriter>(), provider.GetRequiredService<IOptions<ProfileOptions>>(),
             provider.GetRequiredService<Oasis.OasisProfileOptions>(), provider.GetRequiredService<TimeProvider>(),
             provider.GetRequiredService<Oasis.OasisProfileAccessClient>()));
+        services.AddSingleton<HostedSecurityHandoff>();
         services.AddScoped<SelfProfileService>();
         services.AddScoped<ProfileContactService>();
         services.AddSingleton<ProfileAvatarDecoder>();

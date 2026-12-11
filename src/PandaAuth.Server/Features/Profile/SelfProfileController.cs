@@ -22,6 +22,12 @@ public sealed class SelfProfileController(SelfProfileService profiles, SecurityE
         catch (ProfileOperationException e) { return Error(e.Code, e.StatusCode); }
     }
 
+    [HttpPost("~" + PandaAuthProfileApi.HostedSecurity), Authorize(Policy = ProfileAccess.ReadPolicy)]
+    [RequestSizeLimit(2048)]
+    public IActionResult BeginHostedSecurity([FromBody] HostedSecurityRequest? request,
+        [FromServices] HostedSecurityHandoff handoff) =>
+        handoff.Issue(User, request?.State) is { } ticket ? Ok(ticket) : Forbid();
+
     [HttpPatch, Authorize(Policy = ProfileAccess.WritePolicy)]
     public async Task<IActionResult> Patch(CancellationToken ct)
     {

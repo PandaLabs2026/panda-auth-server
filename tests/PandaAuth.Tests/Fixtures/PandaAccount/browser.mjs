@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const [gatewayPort, pin, platformSubject, loginMode] = process.argv.slice(2);
+const [gatewayPort, pin, platformSubject, loginMode, journeyMode] = process.argv.slice(2);
 const emailOnly = loginMode === 'email';
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
@@ -119,17 +119,34 @@ try {
   await command('Network.enable');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
   if (platformSubject) {
-    await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=%2Fme%2Fmy-apps' });
+    const hostedSecurity = journeyMode === 'hosted-security';
+    const destination = hostedSecurity ? '/me/security' : '/me/my-apps';
+    await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=' + encodeURIComponent(destination) });
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
       location.pathname === "/account/login" && new URLSearchParams(location.search).has("continuation")`), 'unified public sign-in');
     const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
     assert(password, 'Platform fixture credentials are missing');
     await login(operatorLogin, password);
-    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === "/me/my-apps" &&
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(destination)} &&
       fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
       'PandaAccount session with the original platform subject');
-    const catalogue = await evaluate('fetch("/me/api/my-apps").then(r => r.ok && r.json())');
-    assert(catalogue?.apps?.some(app => app.id === 'bamboo'), 'Authenticated account catalogue did not include Bamboo');
+    if (hostedSecurity) {
+      await clickLabel('Open security settings');
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
+        location.pathname === "/public/me/hosted-security" && location.hash === ""`), 'issuer-hosted security page');
+      assert.equal(await evaluate('fetch("/account/security/mfa/user/session").then(r => r.status)'), 401);
+      await rendered('Change password');
+      await clickLabel('Return to account center');
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === "/me/security" &&
+        fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
+        'return to the original account session');
+      await rendered('Returned to the account center.');
+      assert.equal(await evaluate('location.hash'), '');
+      console.log('Hosted security accepted the live Auth session and returned to the original Account session.');
+    } else {
+      const catalogue = await evaluate('fetch("/me/api/my-apps").then(r => r.ok && r.json())');
+      assert(catalogue?.apps?.some(app => app.id === 'bamboo'), 'Authenticated account catalogue did not include Bamboo');
+    }
     const { cookies } = await command('Network.getCookies', { urls: [issuer + '/connect/authorize'] });
     assert(cookies.some(cookie => cookie.name === 'PandaAuth.PublicLogin.v1'));
     assert(!cookies.some(cookie => cookie.name === 'PandaAuth.Login.v2'));
