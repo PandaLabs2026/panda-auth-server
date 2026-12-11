@@ -205,6 +205,25 @@ public sealed class PublicWebClientRegistrationTests
             configuration[section + "ClientSecret"] = secret;
             Assert.Equal(0, await Run());
         }
+        Task<int> SetCallbacks() => PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.SetAccountCenterCallbacksArgument], configuration, environment, output);
+        Assert.Equal(2, await SetCallbacks());
+        configuration[section + "EnableCanonicalCallbacks"] = "true";
+        if (standalone)
+        {
+            Assert.Equal(0, await SetCallbacks());
+            Assert.Equal(0, await SetCallbacks());
+            Assert.Equal(0, await Run());
+            configuration[section + "EnableCanonicalCallbacks"] = "false";
+            Assert.Equal(0, await SetCallbacks());
+            Assert.Equal(0, await SetCallbacks());
+            Assert.Equal(0, await Run());
+        }
+        else
+        {
+            Assert.Equal(2, await SetCallbacks());
+        }
+
         configuration[section + "ClientSecret"] = secret + "-conflict";
         Assert.Equal(2, await Run());
         Assert.True(await applications.ValidateClientSecretAsync(app, secret));
