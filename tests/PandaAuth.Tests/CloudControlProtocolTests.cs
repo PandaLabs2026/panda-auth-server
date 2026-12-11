@@ -95,6 +95,35 @@ public sealed class CloudControlProtocolTests
         Assert.Null(retiredCallback.Headers.Location);
     }
 
+    [PostgresFact]
+    public async Task Console_profile_issues_real_read_and_check_grants_without_expanding_other_clients()
+    {
+        await using var fixture = await Fixture.CreateAsync(consoleBrowser:true, consoleOnly:true);
+        using var browser = fixture.Browser();
+        var console = FirstPartyClients.CloudConsoleWeb;
+        var baseline = await fixture.TokenAsync(browser, console, []);
+        Assert.False(string.IsNullOrWhiteSpace(baseline.Access));
+        var allowed = new[] {CloudControlScopes.ResourcesRead, CloudControlScopes.HealthCheck};
+        var token = await fixture.TokenAsync(browser, console, allowed);
+        Assert.Equal(5, token.Access.Split('.').Length);
+        foreach (var name in allowed)
+            Assert.Contains(name, (token.Scope ?? "").Split(' '));
+        AssertIdentity(await fixture.InspectAsync(browser, token.Access), console, fixture.Subject, allowed);
+
+        foreach (var (client, denied) in new[]
+        {
+            (console, new[] {CloudControlScopes.ResourcesManage, CloudControlScopes.SummaryRead, PandaAuthScopes.FleetApprove}),
+            (FirstPartyClients.FleetAdminWeb, allowed),
+            (FirstPartyClients.CloudOperationWeb, allowed),
+        })
+        foreach (var name in denied)
+        {
+            using var response = await browser.GetAsync(Fixture.AuthorizationRequest(client, [name]));
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Null(response.Headers.Location);
+        }
+    }
+
     private static void AssertIdentity(JsonElement claims,string client,string subject,string[] allowed)
     {
         Assert.True(claims.GetProperty("active").GetBoolean());
@@ -117,9 +146,10 @@ public sealed class CloudControlProtocolTests
         private readonly AuthQualityPostgresFixture database;
         private readonly Factory factory;
         internal string Subject {get;}
-        private Fixture(AuthQualityPostgresFixture database,string connection,string subject)
-        {this.database=database;Subject=subject;factory=new(connection);}
-        internal static async Task<Fixture> CreateAsync(bool consoleBrowser=false, Func<string,Task>? registration=null)
+        private Fixture(AuthQualityPostgresFixture database,string connection,string subject,bool consoleOnly)
+        {this.database=database;Subject=subject;factory=new(connection,consoleOnly);}
+        internal static async Task<Fixture> CreateAsync(bool consoleBrowser=false, Func<string,Task>? registration=null,
+            bool consoleOnly=false)
         {
             var database=await AuthQualityPostgresFixture.CreateAsync();
             try
@@ -128,7 +158,7 @@ public sealed class CloudControlProtocolTests
                 await CloudControlRegistrationTests.PrepareAsync(scope.ServiceProvider);
                 var db=scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();var connection=db.Database.GetConnectionString()!;
                 await CloudControlRegistration.ApplyOnlyAsync(scope.ServiceProvider,new AuthOptions
-                    {Issuer=PandaMadeScopes.CloudIssuer,CloudControl=new(){Enabled=true}});
+                    {Issuer=PandaMadeScopes.CloudIssuer,CloudControl=new(){Enabled=true,ConsoleReadAndCheckOnly=consoleOnly}});
                 if(registration is not null)await registration(connection);
                 var users=new ServiceCollection().AddLogging();users.AddSingleton(Options.Create(new AuthOptions()));
                 users.AddDbContext<PandaAuthDbContext>(options=>options.UseNpgsql(connection).UseOpenIddict());users.AddUserStore();
@@ -142,7 +172,7 @@ public sealed class CloudControlProtocolTests
                     Assert.True((await roles.CreateAsync(new PandaRole{Name="cloud-admin"})).Succeeded);
                     Assert.True((await userStore.AddToRoleAsync(user,"cloud-admin")).Succeeded);
                 }
-                return new(database,connection,user.Id);
+                return new(database,connection,user.Id,consoleOnly);
             }
             catch {await database.DisposeAsync();throw;}
         }
@@ -160,7 +190,7 @@ public sealed class CloudControlProtocolTests
             "&response_type=code&scope="+Uri.EscapeDataString("openid profile offline_access "+string.Join(' ',scopes))+
             "&state=cloud-control-state&nonce=cloud-control-nonce&code_challenge_method=S256&code_challenge="+
             Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(SHA256.HashData(Encoding.ASCII.GetBytes(Verifier)));
-        internal async Task<(string Access,string Refresh)> TokenAsync(HttpClient browser,string client,IEnumerable<string> scopes)
+        internal async Task<(string Access,string Refresh,string? Scope)> TokenAsync(HttpClient browser,string client,IEnumerable<string> scopes)
         {
             var authorize=AuthorizationRequest(client,scopes);
             using var redirect=await browser.GetAsync(authorize);
@@ -190,7 +220,9 @@ public sealed class CloudControlProtocolTests
             }));
             Assert.Equal(HttpStatusCode.OK,exchange.StatusCode);
             using var json=JsonDocument.Parse(await exchange.Content.ReadAsStringAsync());
-            return (json.RootElement.GetProperty("access_token").GetString()!,json.RootElement.GetProperty("refresh_token").GetString()!);
+            return (json.RootElement.GetProperty("access_token").GetString()!,
+                json.RootElement.GetProperty("refresh_token").GetString()!,
+                json.RootElement.TryGetProperty("scope",out var scope) ? scope.GetString() : null);
         }
         internal async Task<JsonElement> InspectAsync(HttpClient browser,string token,string clientId="fleet-api")
         {
@@ -201,12 +233,13 @@ public sealed class CloudControlProtocolTests
         }
         public async ValueTask DisposeAsync(){await factory.DisposeAsync();await database.DisposeAsync();}
     }
-    private sealed class Factory(string connection) : WebApplicationFactory<Program>
+    private sealed class Factory(string connection,bool consoleOnly) : WebApplicationFactory<Program>
     {
         private readonly ProtocolHostContentRoot root=new(connection,new Dictionary<string,string>
         {
             ["Auth:Issuer"]=PandaMadeScopes.CloudIssuer,["Auth:HttpsRequired"]="false",["Auth:Seed:Enabled"]="false",
-            ["Auth:CloudControl:Enabled"]="true"
+            ["Auth:CloudControl:Enabled"]="true",
+            ["Auth:CloudControl:ConsoleReadAndCheckOnly"]=consoleOnly.ToString()
         });
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {

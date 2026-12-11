@@ -359,7 +359,7 @@ static async Task RunServerAsync(string[] args)
             options.RegisterScopes([.. PandaAuthScopes.FleetAll]);
             CloudControlRegistration.Validate(authOptions);
             if (authOptions.CloudControl.Enabled)
-                options.RegisterScopes([.. CloudControlScopes.All]);
+                options.RegisterScopes([.. CloudControlRegistration.ScopeNames(authOptions.CloudControl)]);
             if (authOptions.Seed.CloudConfig.Enabled)
                 options.RegisterScopes([.. CloudConfigScopes.All]);
 

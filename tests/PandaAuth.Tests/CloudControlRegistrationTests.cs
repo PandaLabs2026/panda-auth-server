@@ -16,16 +16,19 @@ public sealed class CloudControlRegistrationTests
 {
     private static IHostEnvironment Environment() => new HostApplicationBuilder(new HostApplicationBuilderSettings
         { EnvironmentName=Environments.Development, DisableDefaults=true }).Environment;
-    private static IConfiguration Config(string connection, bool? enabled=true, string issuer=PandaMadeScopes.CloudIssuer) =>
+    private static IConfiguration Config(string connection, bool? enabled=true, string issuer=PandaMadeScopes.CloudIssuer,
+        bool consoleOnly=false) =>
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>
         {
             ["ConnectionStrings:Migration"]=connection, ["Auth:Issuer"]=issuer,
-            ["Auth:CloudControl:Enabled"]=enabled?.ToString(), ["Auth:Seed:Enabled"]="false"
+            ["Auth:CloudControl:Enabled"]=enabled?.ToString(), ["Auth:Seed:Enabled"]="false",
+            ["Auth:CloudControl:ConsoleReadAndCheckOnly"]=consoleOnly.ToString()
         }).Build();
 
     [Theory]
     [InlineData("--register-cloud-control-only", "--migrate")]
     [InlineData("--register-cloud-control-unknown")]
+    [InlineData(CloudControlRegistrationCommand.ConsoleArgument, CloudControlRegistrationCommand.Argument)]
     public async Task Malformed_command_refuses_before_starting_or_connecting(params string[] args)
     {
         using var output=new StringWriter();
@@ -45,6 +48,114 @@ public sealed class CloudControlRegistrationTests
         Assert.Equal(2,await CloudControlRegistrationCommand.RunAsync(["--register-cloud-control-only"],Config(sensitive,enabled,issuer),Environment(),output));
         Assert.Contains("cloud_control_registration_closed",output.ToString());
         Assert.DoesNotContain(sensitive,output.ToString());Assert.DoesNotContain("must-not-appear",output.ToString());
+    }
+
+    [Theory]
+    [InlineData(CloudControlRegistrationCommand.ConsoleArgument, false, true, PandaMadeScopes.CloudIssuer)]
+    [InlineData(CloudControlRegistrationCommand.ConsoleArgument, true, false, PandaMadeScopes.CloudIssuer)]
+    [InlineData(CloudControlRegistrationCommand.Argument, true, true, PandaMadeScopes.CloudIssuer)]
+    [InlineData(CloudControlRegistrationCommand.ConsoleArgument, true, true, PandaMadeScopes.RetiredCloudIssuer)]
+    public async Task Console_command_requires_the_explicit_profile_and_exact_issuer(
+        string argument, bool enabled, bool consoleOnly, string issuer)
+    {
+        using var output = new StringWriter();
+        var configuration = Config("Host=disabled.invalid;Password=fixture", enabled, issuer, consoleOnly);
+        Assert.Equal(2, await CloudControlRegistrationCommand.RunAsync([argument], configuration, Environment(), output));
+        Assert.Contains("cloud_control_registration_closed", output.ToString());
+        Assert.DoesNotContain("disabled.invalid", output.ToString());
+    }
+
+    [PostgresFact]
+    public async Task Console_profile_writes_only_its_two_scopes_and_is_idempotent()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var services = scope.ServiceProvider;
+        await PrepareAsync(services);
+        var db = services.GetRequiredService<PandaAuthDbContext>();
+        var baseline = await SnapshotAsync(db);
+        var scopes = services.GetRequiredService<IOpenIddictScopeManager>();
+        var baselineScopeCount = await db.Set<OpenIddictEntityFrameworkCoreScope>().CountAsync();
+        var configuration = Config(db.Database.GetConnectionString()!, consoleOnly:true);
+        using var output = new StringWriter();
+
+        Assert.Equal(0, await CloudControlRegistrationCommand.RunAsync(
+            [CloudControlRegistrationCommand.ConsoleArgument], configuration, Environment(), output));
+        Assert.Contains("cloud-control-console-read-and-check-registration-v1", output.ToString());
+        var first = await SnapshotAsync(db);
+        Assert.Equal(baseline.Keys.Order(), first.Keys.Order());
+        var console = FirstPartyClients.CloudConsoleWeb;
+        foreach (var pair in baseline)
+        {
+            var prior = pair.Value;
+            var current = first[pair.Key];
+            Assert.Equal(prior.Id, current.Id);
+            Assert.True(prior.ClientSecret == current.ClientSecret, "Stored credential changed.");
+            Assert.Equal(prior.RedirectUris, current.RedirectUris);
+            Assert.Equal(prior.PostLogoutRedirectUris, current.PostLogoutRedirectUris);
+            Assert.Equal(prior.Requirements, current.Requirements);
+            Assert.Equal(prior.Properties, current.Properties);
+            if (pair.Key != console)
+            {
+                Assert.Equal(prior.Permissions, current.Permissions);
+                Assert.Equal(prior.ConcurrencyToken, current.ConcurrencyToken);
+            }
+        }
+
+        var additions = new[] {CloudControlScopes.ResourcesRead, CloudControlScopes.HealthCheck};
+        var beforePermissions = System.Text.Json.JsonSerializer.Deserialize<string[]>(baseline[console].Permissions!)!;
+        var afterPermissions = System.Text.Json.JsonSerializer.Deserialize<string[]>(first[console].Permissions!)!;
+        Assert.Equal(beforePermissions.Concat(additions.Select(name => Permissions.Prefixes.Scope + name)).Order(),
+            afterPermissions.Order());
+        Assert.Equal(baselineScopeCount + 2, await db.Set<OpenIddictEntityFrameworkCoreScope>().CountAsync());
+        foreach (var name in additions)
+        {
+            var resource = await scopes.FindByNameAsync(name);
+            Assert.NotNull(resource);
+            Assert.Equal(CloudControlScopes.Audience, Assert.Single(await scopes.GetResourcesAsync(resource)));
+        }
+        Assert.Empty(await db.Users.ToListAsync());
+        Assert.Empty(await db.Roles.ToListAsync());
+
+        Assert.Equal(0, await CloudControlRegistrationCommand.RunAsync(
+            [CloudControlRegistrationCommand.ConsoleArgument], configuration, Environment(), output));
+        foreach (var pair in await SnapshotAsync(db))
+            Assert.Equal(first[pair.Key].ConcurrencyToken, pair.Value.ConcurrencyToken);
+    }
+
+    [PostgresFact]
+    public async Task Console_profile_refuses_an_existing_cross_client_scope_or_a_wrong_audience()
+    {
+        foreach (var scopeDrift in new[] {false, true})
+        {
+            await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+            await using var scope = fixture.Services.CreateAsyncScope();
+            var services = scope.ServiceProvider;
+            await PrepareAsync(services);
+            var db = services.GetRequiredService<PandaAuthDbContext>();
+            if (scopeDrift)
+                await services.GetRequiredService<IOpenIddictScopeManager>().CreateAsync(new OpenIddictScopeDescriptor
+                    { Name = CloudControlScopes.HealthCheck, Resources = {"fixture-wrong-audience"} });
+            else
+            {
+                var apps = services.GetRequiredService<IOpenIddictApplicationManager>();
+                var app = (await apps.FindByClientIdAsync(FirstPartyClients.FleetAdminWeb))!;
+                var descriptor = new OpenIddictApplicationDescriptor();
+                await apps.PopulateAsync(descriptor, app);
+                descriptor.Permissions.Add(Permissions.Prefixes.Scope + CloudControlScopes.HealthCheck);
+                await apps.PopulateAsync(app, descriptor);
+                await apps.UpdateAsync(app);
+            }
+            var baseline = await SnapshotAsync(db);
+            var scopeCount = await db.Set<OpenIddictEntityFrameworkCoreScope>().CountAsync();
+            var configuration = Config(db.Database.GetConnectionString()!, consoleOnly:true);
+            using var output = new StringWriter();
+            Assert.Equal(2, await CloudControlRegistrationCommand.RunAsync(
+                [CloudControlRegistrationCommand.ConsoleArgument], configuration, Environment(), output));
+            Assert.Equal(scopeCount, await db.Set<OpenIddictEntityFrameworkCoreScope>().CountAsync());
+            foreach (var pair in await SnapshotAsync(db))
+                Assert.Equal(baseline[pair.Key].ConcurrencyToken, pair.Value.ConcurrencyToken);
+        }
     }
 
     [PostgresFact]

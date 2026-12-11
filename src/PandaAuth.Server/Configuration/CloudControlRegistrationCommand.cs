@@ -7,15 +7,18 @@ namespace PandaAuth.Server.Configuration;
 public static class CloudControlRegistrationCommand
 {
     public const string Argument="--register-cloud-control-only";
+    public const string ConsoleArgument="--register-cloud-control-console-read-and-check-only";
     public static bool IsRequested(string[] args)=>args.Any(value=>value.StartsWith("--register-cloud-control",StringComparison.Ordinal));
     public static async Task<int> RunAsync(string[] args,IConfiguration configuration,IHostEnvironment environment,TextWriter output)
     {
-        if(args is not [Argument])
+        var consoleOnly = args is [ConsoleArgument];
+        if(!consoleOnly && args is not [Argument])
         {OperationalCommand.Write(output,new ConfigurationReport(1,false,[new("command","command_invalid")]));return 2;}
         try
         {
             var options=configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>()??new();
-            if(!options.CloudControl.Enabled||options.Issuer!=CloudConfigScopes.Issuer)
+            if(!options.CloudControl.Enabled || options.Issuer!=CloudConfigScopes.Issuer
+                || options.CloudControl.ConsoleReadAndCheckOnly!=consoleOnly)
             {OperationalCommand.Write(output,new ConfigurationReport(1,false,[new("Auth:CloudControl","cloud_control_registration_closed")]));return 2;}
             var report=StartupConfiguration.Validate(configuration,environment,migrate:true);
             if(!report.Valid){OperationalCommand.Write(output,report);return 2;}
@@ -28,7 +31,8 @@ public static class CloudControlRegistrationCommand
             if((await scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>().Database.GetPendingMigrationsAsync()).Any())
                 throw new InvalidOperationException("CLOUD_CONTROL_SCHEMA_NOT_READY");
             await CloudControlRegistration.ApplyOnlyAsync(scope.ServiceProvider,options);
-            OperationalCommand.Write(output,new {Schema=1,Valid=true,Operation="cloud-control-registration-only-v1"});return 0;
+            var operation = consoleOnly ? "cloud-control-console-read-and-check-registration-v1" : "cloud-control-registration-only-v1";
+            OperationalCommand.Write(output,new {Schema=1,Valid=true,Operation=operation});return 0;
         }
         catch(Exception)
         {
