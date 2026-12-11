@@ -399,6 +399,50 @@ public sealed class StartupConfigurationProcessTests
         Assert.False(target.Database.HasPendingModelChanges());
     }
 
+    [PostgresFact]
+    public async Task RestoredDatabaseSeedKeepsTheSameAdministratorAfterChangingEmail()
+    {
+        await using var source = await SecurityProtocolFixture.CreateAsync();
+        await using var destination = await AuthQualityPostgresFixture.CreateAsync(migrate: false);
+        await using var original = source.Context();
+        using var restoredScope = destination.Services.CreateScope();
+        var restored = restoredScope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var account = await original.Users.SingleAsync();
+        account.Email = "restored-login@example.test";
+        account.NormalizedEmail = account.Email.ToUpperInvariant();
+        account.UserName = "compatibility-value";
+        account.NormalizedUserName = account.UserName.ToUpperInvariant();
+        await original.SaveChangesAsync();
+        var roles = await original.UserRoles.Where(row => row.UserId == account.Id).Select(row => row.RoleId).ToListAsync();
+
+        await using var process = new ProcessFixture();
+        var archive = Path.Combine(process.Root, "administrator.dump");
+        await RunPostgresToolAsync("pg_dump", source.ConnectionString, process.Root,
+            ["--format=custom", "--no-owner", "--no-acl", "--file", archive]);
+        await RunPostgresToolAsync("pg_restore", restored.Database.GetConnectionString()!, process.Root,
+            ["--no-owner", "--no-acl", "--exit-on-error", "--dbname", restored.Database.GetDbConnection().Database, archive]);
+
+        process.Environment["ConnectionStrings__Migration"] = restored.Database.GetConnectionString()!;
+        process.Environment["Auth__Seed__Enabled"] = "true";
+        process.Environment["Auth__Seed__Me__Enabled"] = "false";
+        process.Environment["Auth__Seed__AdminWeb__Enabled"] = "false";
+        process.Environment["Auth__Seed__Admin__Email"] = "security-admin@example.test";
+        process.Environment["Auth__Seed__Admin__Password"] = "Synthetic!SeedPassword123";
+        process.Environment["Auth__Seed__Admin__ExistingAccountId"] = account.Id;
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var result = await process.RunAsync(["--migrate"]);
+            Assert.True(result.Code == 0, result.Error);
+            var current = await restored.Users.AsNoTracking().SingleAsync();
+            Assert.Equal(account.Id, current.Id);
+            Assert.Equal(account.Email, current.Email);
+            Assert.Equal(account.SecurityStamp, current.SecurityStamp);
+            Assert.Equal(account.PasswordHash, current.PasswordHash);
+            Assert.Equal(roles, await restored.UserRoles.Where(row => row.UserId == current.Id).Select(row => row.RoleId).ToListAsync());
+        }
+    }
+
     private static Task MigrateToPreSigningSchemaAsync(PandaAuthDbContext db)
     {
         var migrations = db.Database.GetMigrations().ToArray();

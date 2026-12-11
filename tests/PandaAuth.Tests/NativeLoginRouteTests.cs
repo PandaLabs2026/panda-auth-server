@@ -575,10 +575,16 @@ public sealed class NativeLoginRouteTests
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
 
-    [PostgresFact]
-    public async Task EnabledRoute_UsesNativeChallengeAndRealTokenEndpoint()
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EnabledRoute_UsesNativeChallengeAndRealTokenEndpoint(bool useEmail)
     {
-        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: Settings());
+        var settings = Settings();
+        if (useEmail) settings["Auth:EmailLogin:NativeClients"] = ClientId;
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: settings);
+        var identifierField = useEmail ? "email" : "username";
+        var login = useEmail ? "security-admin@example.test" : "security-admin";
         await RegisterAsync(fixture, ClientId);
         await RegisterAsync(fixture, OtherClientId);
         await fixture.EnableTotpAsync();
@@ -599,11 +605,13 @@ public sealed class NativeLoginRouteTests
         await PostAsync(insecure, HttpStatusCode.BadRequest, ("step", "password"));
         await PostAsync(client, HttpStatusCode.BadRequest, ("step", "password"), ("client_id", OtherClientId));
         await PostAsync(client, HttpStatusCode.BadRequest, ("step", "password"), ("redirect_uri", Callback));
+        await PostAsync(client, HttpStatusCode.BadRequest, ("step", "password"),
+            (useEmail ? "username" : "email", login), ("password", fixture.AdminPassword));
         await PostAsync(client, HttpStatusCode.Unauthorized, ("step", "password"),
-            ("username", "security-admin"), ("password", "invalid"));
+            (identifierField, login), ("password", "invalid"));
 
         var initial = await PostAsync(client, HttpStatusCode.Accepted, ("step", "password"),
-            ("username", "security-admin"), ("password", fixture.AdminPassword));
+            (identifierField, login), ("password", fixture.AdminPassword));
         var cancelledHandle = Assert.IsType<string>(initial.GetProperty("challenge").GetString());
         var cancelled = await PostAsync(client, HttpStatusCode.OK, ("step", "cancel"), ("challenge", cancelledHandle));
         Assert.Equal("cancelled", cancelled.GetProperty("status").GetString());
@@ -611,7 +619,7 @@ public sealed class NativeLoginRouteTests
         await PostAsync(client, HttpStatusCode.Conflict, ("step", "totp"), ("challenge", cancelledHandle), ("otp", fixture.CurrentTotpCode()));
 
         var pending = await PostAsync(client, HttpStatusCode.Accepted, ("step", "password"),
-            ("username", "security-admin"), ("password", fixture.AdminPassword));
+            (identifierField, login), ("password", fixture.AdminPassword));
         Assert.Equal("totp", pending.GetProperty("next_step").GetString());
         var handle = Assert.IsType<string>(pending.GetProperty("challenge").GetString());
         await PostAsync(client, HttpStatusCode.Conflict, ("step", "totp"), ("challenge", handle),

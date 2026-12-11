@@ -90,6 +90,50 @@ public sealed class PasswordResetAtomicityTests
         Assert.All(db.PasswordResetRequests.ToArray(), item => Assert.Null(item.ConsumedAt));
     }
 
+    [PostgresFact]
+    public async Task EmailChangeRevocationFailure_RollsBackAddressStampAndProof()
+    {
+        const string newEmail = "changed@example.test";
+        const string oldEmail = "security-admin@example.test";
+        var mail = new RecoveryMail();
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
+        {
+            services.RemoveAll<IEmailSender>();
+            services.AddSingleton<IEmailSender>(mail);
+        });
+
+        string? originalStamp;
+        using (var setup = fixture.Host.Services.CreateScope())
+        {
+            var users = setup.ServiceProvider.GetRequiredService<UserService>();
+            originalStamp = (await users.FindByIdAsync(fixture.UserId))!.SecurityStamp;
+            var verification = setup.ServiceProvider.GetRequiredService<AccountVerificationService>();
+            Assert.True((await verification.BeginEmailChangeAsync(fixture.UserId, newEmail)).Succeeded);
+        }
+
+        using (var request = fixture.Host.Services.CreateScope())
+        {
+            var verification = request.ServiceProvider.GetRequiredService<AccountVerificationService>();
+            await Assert.ThrowsAsync<InjectedRevocationFailure>(() => verification.ConsumeEmailChangeAsync(
+                fixture.UserId, newEmail, mail.Token!, beforeCommit: (_, _) => throw new InjectedRevocationFailure()));
+        }
+
+        await using (var db = fixture.Context())
+        {
+            var persisted = await db.Users.SingleAsync(user => user.Id == fixture.UserId);
+            Assert.Equal(oldEmail, persisted.Email);
+            Assert.Equal(originalStamp, persisted.SecurityStamp);
+            Assert.Null((await db.EmailVerifications.SingleAsync()).ConsumedAt);
+        }
+
+        using var retry = fixture.Host.Services.CreateScope();
+        var service = retry.ServiceProvider.GetRequiredService<AccountVerificationService>();
+        Assert.True((await service.ConsumeEmailChangeAsync(fixture.UserId, newEmail, mail.Token!)).Succeeded);
+        var updated = await retry.ServiceProvider.GetRequiredService<UserService>().FindByIdAsync(fixture.UserId);
+        Assert.Equal(newEmail, updated!.Email);
+        Assert.NotEqual(originalStamp, updated.SecurityStamp);
+    }
+
     private sealed class InjectedRevocationFailure : Exception;
     private sealed class FailingRevoker : ITokenRevoker
     {

@@ -187,7 +187,7 @@ internal static class NativeLoginRoute
         var ip = http.Connection.RemoteIpAddress?.ToString();
         var result = pending.Step switch
         {
-            "password" => await flow.StartAsync(pending.Binding, pending.UserName!, pending.Secret!, ip, http.Request.Headers.UserAgent.ToString(), ct, pending.AcceptPasswordOnly),
+            "password" => await flow.StartAsync(pending.Binding, pending.Identifier!, pending.Secret!, ip, http.Request.Headers.UserAgent.ToString(), ct, pending.AcceptPasswordOnly),
             "totp" => await flow.VerifyTotpAsync(pending.Binding, pending.Handle, pending.Secret!, ip, ct),
             _ => await flow.CancelAsync(pending.Binding, pending.Handle, ip, ct),
         };
@@ -357,8 +357,9 @@ internal static class NativeLoginRoute
             if (hasResource) scopes.Add(resource!.Scope);
             var scope = string.Join(' ', scopes);
             var callback = new Uri(expectedIssuer, Callback).AbsoluteUri;
+            var useEmail = AccountEmailLogin.UsesEmail(configuration, clientId);
             var binding = new NativeLoginBinding(tenant.TenantId, expectedIssuer, clientId,
-                form["code_challenge"].ToString(), scope, [], callback, form["nonce"].ToString(), dedicated?.Revision);
+                form["code_challenge"].ToString(), scope, [], callback, form["nonce"].ToString(), dedicated?.Revision, useEmail);
             if (ReadStep(form, binding) is not { } pending)
             {
                 context.Reject(Errors.InvalidRequest);
@@ -393,10 +394,10 @@ internal static class NativeLoginRoute
             var acceptPasswordOnly = form.Count == 8 && form["accept_password_only"].ToString() == "true";
             if (step == "password" && (form.Count == 7 && !form.ContainsKey("accept_password_only") || acceptPasswordOnly))
             {
-                var userName = form["username"].ToString().Trim();
+                var identifier = form[binding.UseEmail ? "email" : "username"].ToString().Trim();
                 var password = form["password"].ToString();
-                return userName.Length is > 0 and <= BusinessInputLimits.Name && password.Length is > 0 and <= BusinessInputLimits.NewPassword
-                    ? new PendingRequest(binding, step, Guid.Empty, userName, password, acceptPasswordOnly) : null;
+                return identifier.Length is > 0 and <= BusinessInputLimits.Name && password.Length is > 0 and <= BusinessInputLimits.NewPassword
+                    ? new PendingRequest(binding, step, Guid.Empty, identifier, password, acceptPasswordOnly) : null;
             }
             if (!Guid.TryParseExact(form["challenge"].ToString(), "N", out var handle)) return null;
             if (step == "cancel" && form.Count == 6) return new(binding, step, handle, null, null);
@@ -421,13 +422,13 @@ internal static class NativeLoginRoute
         }
     }
 
-    private sealed class PendingRequest(NativeLoginBinding binding, string step, Guid handle, string? userName, string? secret,
+    private sealed class PendingRequest(NativeLoginBinding binding, string step, Guid handle, string? identifier, string? secret,
         bool acceptPasswordOnly = false)
     {
         internal NativeLoginBinding Binding { get; } = binding;
         internal string Step { get; } = step;
         internal Guid Handle { get; } = handle;
-        internal string? UserName { get; } = userName;
+        internal string? Identifier { get; } = identifier;
         internal string? Secret { get; } = secret;
         internal bool AcceptPasswordOnly { get; } = acceptPasswordOnly;
     }

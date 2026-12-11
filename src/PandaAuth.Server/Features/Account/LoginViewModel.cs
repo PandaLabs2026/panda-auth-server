@@ -5,7 +5,7 @@ namespace PandaAuth.Server.Features.Account;
 
 public sealed class LoginViewModel
 {
-    [Required(ErrorMessage = "请输入用户名。")]
+    [Required(ErrorMessage = "请输入登录账号。")]
     public string UserName { get; init; } = string.Empty;
 
     [Required(ErrorMessage = "请输入密码。")]
@@ -79,6 +79,9 @@ public sealed class ChangeEmailViewModel
 
     [HiddenInput]
     public string? ReturnUrl { get; init; }
+
+    [HiddenInput]
+    public string? TargetSubject { get; init; }
 }
 
 public sealed class ConfirmEmailChangeViewModel
@@ -92,4 +95,19 @@ public sealed class ConfirmEmailChangeViewModel
 
     [HiddenInput]
     public string? ReturnUrl { get; init; }
+
+    [HiddenInput]
+    public string? TargetSubject { get; init; }
+}
+
+public sealed class AssistedEmailRecoveryViewModel
+{
+    [Required]
+    [EmailAddress]
+    [StringLength(256)]
+    public string NewEmail { get; init; } = string.Empty;
+
+    [Required]
+    [StringLength(76, MinimumLength = 76)]
+    public string Proof { get; init; } = string.Empty;
 }

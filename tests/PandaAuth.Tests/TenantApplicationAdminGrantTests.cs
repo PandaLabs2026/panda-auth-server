@@ -33,6 +33,7 @@ public sealed class TenantApplicationAdminGrantTests
             Assert.Single((await apps.Content.ReadFromJsonAsync<TenantApplicationAdminApp[]>())!));
         var path = PandaAuthAdminApi.TenantApplicationAdminAccount(Instance, target);
         var accountsPath = PandaAuthAdminApi.TenantApplicationAdminAccounts(Instance) + "?page=1&pageSize=1";
+        var accountsV2Path = PandaAuthAdminApi.TenantApplicationAdminAccountsV2(Instance);
         var operationsPath = PandaAuthAdminApi.TenantApplicationAdminOperations(Instance) + "?page=1&pageSize=1";
         Assert.Empty((await browser.GetFromJsonAsync<JsonElement>(accountsPath)).GetProperty("items").EnumerateArray());
         Assert.Equal(new(false, 0), await browser.GetFromJsonAsync<TenantApplicationAdminState>(path));
@@ -57,6 +58,17 @@ public sealed class TenantApplicationAdminGrantTests
         var admin = Assert.Single((await browser.GetFromJsonAsync<JsonElement>(accountsPath)).GetProperty("items").EnumerateArray());
         Assert.Equal(target, admin.GetProperty("subject").GetString());
         Assert.Equal(1, admin.GetProperty("revision").GetInt64());
+
+        await using (var profiles = fixture.Context())
+        {
+            profiles.UserProfiles.Add(new UserProfile { UserId = target, DisplayName = "App operator", Revision = new string('a', 32) });
+            await profiles.SaveChangesAsync();
+        }
+        var current = Assert.Single((await browser.GetFromJsonAsync<JsonElement>(accountsV2Path)).GetProperty("items").EnumerateArray());
+        Assert.Equal(target, current.GetProperty("subject").GetString());
+        Assert.Equal("App operator", current.GetProperty("displayName").GetString());
+        Assert.Equal(1, current.GetProperty("revision").GetInt64());
+        Assert.False(current.TryGetProperty("userName", out _));
 
         using var conflict = await ChangeAsync(browser, path, grant with { Active = false });
         Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);

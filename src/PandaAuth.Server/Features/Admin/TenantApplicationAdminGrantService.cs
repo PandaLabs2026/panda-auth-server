@@ -37,16 +37,40 @@ public sealed class TenantApplicationAdminGrantService(PandaAuthDbContext db, Ti
     internal async Task<AdminPageResult<TenantApplicationAdministrator>> ListAdministratorsAsync(
         TenantId tenant, string instanceKey, int page, int pageSize, CancellationToken ct)
     {
-        var history = ApplicationOperations(tenant, instanceKey);
-        var current = from row in history
+        var current = from row in CurrentAdministrators(tenant, instanceKey)
                       join user in db.Users.AsNoTracking() on row.Subject equals user.Id
-                      where row.Active && !history.Any(later => later.Subject == row.Subject && later.Revision > row.Revision)
                       select new { row.Subject, UserName = user.UserName ?? user.Id, row.Revision };
         var total = await current.CountAsync(ct);
         var items = await current.OrderBy(row => row.UserName).ThenBy(row => row.Subject)
             .Skip(PaginationOffset.Calculate(page, pageSize)).Take(pageSize)
             .Select(row => new TenantApplicationAdministrator(row.Subject, row.UserName, row.Revision)).ToListAsync(ct);
         return new(items, total, page, pageSize);
+    }
+
+    internal async Task<AdminPageResult<TenantApplicationAdministratorV2>> ListAdministratorsV2Async(
+        TenantId tenant, string instanceKey, int page, int pageSize, CancellationToken ct)
+    {
+        var current = from row in CurrentAdministrators(tenant, instanceKey)
+                      join user in db.Users.AsNoTracking() on row.Subject equals user.Id
+                      select new
+                      {
+                          row.Subject,
+                          DisplayName = db.UserProfiles.Where(profile => profile.UserId == user.Id)
+                              .Select(profile => profile.DisplayName).FirstOrDefault(),
+                          row.Revision,
+                      };
+        var total = await current.CountAsync(ct);
+        var items = await current.OrderBy(row => row.DisplayName).ThenBy(row => row.Subject)
+            .Skip(PaginationOffset.Calculate(page, pageSize)).Take(pageSize)
+            .Select(row => new TenantApplicationAdministratorV2(row.Subject, row.DisplayName, row.Revision)).ToListAsync(ct);
+        return new(items, total, page, pageSize);
+    }
+
+    private IQueryable<TenantApplicationAdminOperation> CurrentAdministrators(TenantId tenant, string instanceKey)
+    {
+        var history = ApplicationOperations(tenant, instanceKey);
+        return history.Where(row => row.Active &&
+            !history.Any(later => later.Subject == row.Subject && later.Revision > row.Revision));
     }
 
     internal async Task<AdminPageResult<TenantApplicationAdminAuditEntry>> ListOperationsAsync(

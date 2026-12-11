@@ -31,17 +31,17 @@ public sealed class AccountController(
     public async Task<IActionResult> Login(string? returnUrl = null, string? continuation = null)
     {
         if (continuation is null)
-            return LoginPage(returnUrl, User.Identity?.IsAuthenticated == true, "/me/");
+            return LoginPage(returnUrl, User.Identity?.IsAuthenticated == true, AccountAudience.Platform);
 
         if (ReadPublicContinuation(continuation) is not { } publicReturnUrl)
             return BadRequest();
         return LoginPage(publicReturnUrl,
-            (await HttpContext.AuthenticateAsync(LoginSessionService.PublicScheme)).Succeeded, "/public/me/", continuation);
+            (await HttpContext.AuthenticateAsync(LoginSessionService.PublicScheme)).Succeeded, AccountAudience.Public, continuation);
     }
 
     [HttpGet("public/login")]
     public async Task<IActionResult> PublicLogin(string? returnUrl = null) =>
-        LoginPage(returnUrl, (await HttpContext.AuthenticateAsync(LoginSessionService.PublicScheme)).Succeeded, "/public/me/");
+        LoginPage(returnUrl, (await HttpContext.AuthenticateAsync(LoginSessionService.PublicScheme)).Succeeded, AccountAudience.Public);
 
     private string? ReadPublicContinuation(string continuation)
     {
@@ -51,14 +51,15 @@ public sealed class AccountController(
         return Url.IsLocalUrl(returnUrl) ? returnUrl : null;
     }
 
-    private IActionResult LoginPage(string? returnUrl, bool authenticated, string home, string? continuation = null)
+    private IActionResult LoginPage(string? returnUrl, bool authenticated, AccountAudience audience, string? continuation = null)
     {
         // 已认证用户访问登录页：继续本地 returnUrl（SSO 授权续走）或落到账户中心 /me/。
         // auth 源根路径被 Caddy 指回 /account/login——无此重定向会让「登录成功」的用户
         // 落到 / 后又被弹回登录表单，形成死循环。
         if (authenticated)
         {
-            return LocalRedirect(Url.IsLocalUrl(returnUrl) ? returnUrl! : home);
+            return LocalRedirect(Url.IsLocalUrl(returnUrl) ? returnUrl!
+                : audience == AccountAudience.Public ? "/public/me/" : "/me/");
         }
 
         // 自助重置/改密（CredentialController）完成后跳转回来时带一次性提示。
@@ -67,10 +68,13 @@ public sealed class AccountController(
             ViewData["Notice"] = notice;
         }
 
+        ViewData["EmailLogin"] = UsesEmailLogin(audience);
         return View(nameof(Login), new LoginViewModel { ReturnUrl = returnUrl, Continuation = continuation });
     }
 
     [HttpPost("login")]
+    [HttpPost("login/email")]
+    [ActionName("LoginPost")]
     [ValidateAntiForgeryToken]
     public Task<IActionResult> Login(LoginViewModel model, CancellationToken cancellationToken)
     {
@@ -86,21 +90,33 @@ public sealed class AccountController(
     }
 
     [HttpPost("public/login")]
+    [HttpPost("public/login/email")]
+    [ActionName("PublicLoginPost")]
     [ValidateAntiForgeryToken]
     public Task<IActionResult> PublicLogin(LoginViewModel model, CancellationToken cancellationToken) =>
         SignInAccountAsync(model, AccountAudience.Public, cancellationToken);
 
+    private bool UsesEmailLogin(AccountAudience audience) =>
+        AccountEmailLogin.UsesEmail(HttpContext.RequestServices.GetService<IConfiguration>(), audience);
+
     private async Task<IActionResult> SignInAccountAsync(
         LoginViewModel model, AccountAudience audience, CancellationToken cancellationToken)
     {
+        var useEmail = UsesEmailLogin(audience);
+        var submittedAsEmail = Request.Path.Value?.EndsWith("/email", StringComparison.OrdinalIgnoreCase) == true;
+        if (submittedAsEmail != useEmail)
+            return BadRequest();
+
+        ViewData["EmailLogin"] = useEmail;
         if (!ModelState.IsValid)
         {
             return View(nameof(Login), model);
         }
 
+        var invalidCredentials = useEmail ? "邮箱或密码错误。" : "用户名或密码错误。";
         var ipAddress = HttpContext.Connection.RemoteIpAddress?.ToString();
         var userAgent = Request.Headers.UserAgent.ToString();
-        var normalizedUserName = model.UserName.Trim();
+        var identifier = model.UserName.Trim();
 
         using var ipLease = audience == AccountAudience.Public
             ? loginRateLimiter.AttemptPublicLoginByIp(ipAddress)
@@ -111,14 +127,16 @@ public sealed class AccountController(
         }
 
         using var accountLease = audience == AccountAudience.Public
-            ? loginRateLimiter.AttemptPublicLoginByAccount(normalizedUserName)
-            : loginRateLimiter.AttemptByAccount(normalizedUserName);
+            ? loginRateLimiter.AttemptPublicLoginByAccount(identifier)
+            : loginRateLimiter.AttemptByAccount(identifier);
         if (!accountLease.IsAcquired)
         {
             return ViewWithError("尝试过于频繁，请稍后再试。", StatusCodes.Status429TooManyRequests);
         }
 
-        var user = await userManager.FindByNameAsync(normalizedUserName);
+        var user = useEmail
+            ? await userManager.FindByVerifiedEmailAsync(identifier, cancellationToken)
+            : await userManager.FindByNameAsync(identifier);
         if (user is not null && !signInManager.Allows(user, audience)) user = null;
         var succeeded = false;
         PandaUser? signedInUser = null;
@@ -132,7 +150,7 @@ public sealed class AccountController(
             // 一样支付一次等价哈希代价，避免各分支形成可枚举的耗时指纹。
             await passwordHasher.VerifyAsync(dummyPasswordHash.Value, model.Password, cancellationToken);
             await loginAudit.RecordAsync(BuildLog(), cancellationToken);
-            return ViewWithError("用户名或密码错误。");
+            return ViewWithError(invalidCredentials);
         }
 
         if (user is not null)
@@ -175,7 +193,7 @@ public sealed class AccountController(
         if (!succeeded)
         {
             // 同冻结分支：锁定与口令错误的用户可见文案不区分，真实原因只落 login_logs。
-            return ViewWithError("用户名或密码错误。");
+            return ViewWithError(invalidCredentials);
         }
 
         await using var decision = tenantTotp is null ? null
@@ -230,7 +248,7 @@ public sealed class AccountController(
         LoginLog BuildLog() => new()
         {
             UserId = user?.Id,
-            UserName = normalizedUserName,
+            UserName = identifier,
             IpAddress = ipAddress,
             UserAgent = userAgent,
             Succeeded = succeeded,

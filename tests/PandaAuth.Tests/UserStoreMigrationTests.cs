@@ -31,6 +31,33 @@ public class UserStoreMigrationTests
     private const string UserStoreCutoverMigration = "20260920040410_SelfBuiltUserStore";
 
     [PostgresFact]
+    public async Task EmailActivationMigrationPreservesLegacyUnverifiedAccounts()
+    {
+        await using var fixture = await TestDatabase.CreateAsync();
+        await using var db = fixture.Context();
+        await db.GetService<IMigrator>().MigrateAsync("20261210144039_AddPlatformAccessVersion");
+        await db.Database.ExecuteSqlRawAsync("""
+            INSERT INTO panda_users
+              ("Id", "UserName", "NormalizedUserName", "Email", "NormalizedEmail", "EmailConfirmed",
+               "PasswordHash", "SecurityStamp", "TwoFactorEnabled", "LockoutEnabled", "AccessFailedCount",
+               "Status", "RegisterChannel", "CreatedAt", "UpdatedAt", "Audience", "PlatformAccessVersion")
+            VALUES ('legacy-activation-regression', 'original-user', 'ORIGINAL-USER', 'old@example.test',
+                    'OLD@EXAMPLE.TEST', false, 'preserved-hash', 'preserved-stamp', false, true, 0,
+                    0, 3, now(), now(), 0, 0)
+            """);
+
+        await db.Database.MigrateAsync();
+        var user = await db.Users.AsNoTracking().SingleAsync();
+        Assert.Equal("legacy-activation-regression", user.Id);
+        Assert.Equal("original-user", user.UserName);
+        Assert.Equal("old@example.test", user.Email);
+        Assert.Equal("preserved-hash", user.PasswordHash);
+        Assert.Equal("preserved-stamp", user.SecurityStamp);
+        Assert.False(user.EmailConfirmed);
+        Assert.False(user.EmailActivationPending);
+    }
+
+    [PostgresFact]
     public async Task TokenRevocation_RecordsSecurityEventWithoutTokenContent()
     {
         await using var fixture = await TestDatabase.CreateAsync();
@@ -255,7 +282,7 @@ public class UserStoreMigrationTests
         {
             SubjectId = user.Id,
             NormalizedTarget = "ATTEMPTS@EXAMPLE.COM",
-            TokenHash = VerificationHasher.TokenHash("correct-token"),
+            TokenHash = VerificationHasher.TokenHash($"correct-token:{user.SecurityStamp}"),
             CreatedAt = DateTimeOffset.UtcNow,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(AccountVerificationService.TokenTtlMinutes),
         };
@@ -299,7 +326,7 @@ public class UserStoreMigrationTests
         {
             SubjectId = user.Id,
             NormalizedTarget = "CONSUME@EXAMPLE.COM",
-            TokenHash = VerificationHasher.TokenHash("correct-token"),
+            TokenHash = VerificationHasher.TokenHash($"correct-token:{user.SecurityStamp}"),
             CreatedAt = DateTimeOffset.UtcNow,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(AccountVerificationService.TokenTtlMinutes),
         };
@@ -344,7 +371,7 @@ public class UserStoreMigrationTests
             Purpose = AccountVerificationPurpose.EmailChange,
             SubjectId = user.Id,
             NormalizedTarget = "TAKEN-EMAIL@EXAMPLE.COM",
-            TokenHash = VerificationHasher.TokenHash(token),
+            TokenHash = VerificationHasher.TokenHash($"{token}:{user.SecurityStamp}"),
             CreatedAt = DateTimeOffset.UtcNow,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(AccountVerificationService.TokenTtlMinutes),
         });
@@ -388,7 +415,7 @@ public class UserStoreMigrationTests
         {
             SubjectId = user.Id,
             NormalizedTarget = "ROLLBACK-PASSWORD@EXAMPLE.COM",
-            TokenHash = VerificationHasher.TokenHash(token),
+            TokenHash = VerificationHasher.TokenHash($"{token}:{user.SecurityStamp}"),
             CreatedAt = DateTimeOffset.UtcNow,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(AccountVerificationService.TokenTtlMinutes),
         });

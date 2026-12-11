@@ -62,6 +62,7 @@ public sealed class BusinessInputLimitsTests
 
     [Theory]
     [InlineData("query", 256)]
+    [InlineData("accountQuery", 450)]
     [InlineData("userId", 450)]
     [InlineData("id", 450)]
     [InlineData("roleId", 450)]
@@ -90,6 +91,16 @@ public sealed class BusinessInputLimitsTests
         Assert.NotEmpty(BusinessInputLimits.Validate("request", new AdminUserProfileRequest("a@b.test", new string('x', 129))));
         Assert.NotEmpty(BusinessInputLimits.Validate("request", new AdminCreateUserRequest(new string('x', 257), null, null, null, false)));
         Assert.NotEmpty(BusinessInputLimits.Validate("query", new string('\u0344', 256)));
+    }
+
+    [Fact]
+    public void Versioned_Account_Requests_Have_Explicit_Bounds()
+    {
+        var accountId = new string('x', 450);
+        Assert.Empty(BusinessInputLimits.Validate("request", new AdminDeactivateV2Request(accountId)));
+        Assert.Contains("ConfirmUserId", BusinessInputLimits.Validate("request", new AdminDeactivateV2Request(accountId + "x")));
+        var invitation = new AdminCreateUserV2Request(new string('x', 257), new string('y', 257));
+        Assert.Equal(new[] { "Email", "DisplayName" }, BusinessInputLimits.Validate("request", invitation));
     }
 
     [Fact]

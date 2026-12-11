@@ -19,6 +19,7 @@ public enum AccountVerificationError
     InvalidTarget,
     PasswordPolicy,
     ConcurrentUpdate,
+    DeliveryUnavailable,
 }
 
 public enum AccountSecurityEvent
@@ -26,6 +27,8 @@ public enum AccountSecurityEvent
     EmailConfirmed,
     EmailChanged,
     PasswordReset,
+    AdminActivation,
+    AdminEmailRecovery,
 }
 
 public sealed record AccountSecurityEventMetadata(
@@ -56,7 +59,8 @@ public sealed class AccountVerificationService(
     UserService users,
     IEmailSender emailSender,
     TimeProvider clock,
-    IConfiguration? configuration = null)
+    IConfiguration? configuration = null,
+    ILogger<AccountVerificationService>? logger = null)
 {
     private bool Allows(PandaUser user, AccountAudience audience) =>
         AccountAdmission.Allows(user, audience, configuration);
@@ -68,7 +72,7 @@ public sealed class AccountVerificationService(
         string userId, CancellationToken cancellationToken = default)
     {
         var user = await users.FindByIdAsync(userId);
-        if (user is null || user.Status != UserStatus.Active || string.IsNullOrWhiteSpace(user.Email))
+        if (user is null || user.Status != UserStatus.Active || user.EmailActivationPending || string.IsNullOrWhiteSpace(user.Email))
             return AccountVerificationResult.Fail(AccountVerificationError.AccountUnavailable);
         if (user.EmailConfirmed)
             return AccountVerificationResult.Success();
@@ -78,8 +82,8 @@ public sealed class AccountVerificationService(
                 users.NormalizeEmail(user.Email)!, cancellationToken))
             return AccountVerificationResult.Success();
 
-        var token = await IssueEmailVerificationAsync(
-            user.Id, AccountVerificationPurpose.EmailConfirmation, user.Email, cancellationToken);
+        var (_, token) = await IssueEmailVerificationAsync(
+            user, AccountVerificationPurpose.EmailConfirmation, user.Email, cancellationToken);
         await emailSender.SendEmailConfirmationAsync(user.Email, token, cancellationToken);
         return AccountVerificationResult.Success();
     }
@@ -88,45 +92,30 @@ public sealed class AccountVerificationService(
         string userId, string token, CancellationToken cancellationToken = default)
     {
         var user = await users.FindByIdAsync(userId);
-        if (user is null || user.Status != UserStatus.Active || string.IsNullOrWhiteSpace(user.Email))
+        if (user is null || user.Status != UserStatus.Active || user.EmailActivationPending || string.IsNullOrWhiteSpace(user.Email))
             return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
         var normalizedTarget = users.NormalizeEmail(user.Email)!;
         var candidate = await FindEmailVerificationAsync(
             user.Id, AccountVerificationPurpose.EmailConfirmation, normalizedTarget, cancellationToken);
-        var verification = await VerifyAsync(candidate, token, cancellationToken);
+        var securityStamp = user.SecurityStamp;
+        var verification = await VerifyAsync(candidate, token, securityStamp, cancellationToken);
         if (verification is not null)
             return verification;
 
-        var consumedAt = clock.GetUtcNow();
-        if (db.Database.IsRelational())
-        {
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-            if (!await TryConsumeEmailVerificationAsync(candidate!, consumedAt, cancellationToken))
-                return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
+        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
+        await AccountSecurityTransaction.LockUserAsync(db, userId, cancellationToken);
+        user = await users.FindByIdAsync(user.Id);
+        if (user is null || user.Status != UserStatus.Active ||
+            user.EmailActivationPending || user.SecurityStamp != securityStamp || user.NormalizedEmail != normalizedTarget ||
+            !await TryConsumeEmailVerificationAsync(candidate!, clock.GetUtcNow(), cancellationToken))
+            return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
-            user = await users.FindByIdAsync(user.Id);
-            if (user is null || user.Status != UserStatus.Active)
-                return AccountVerificationResult.Fail(AccountVerificationError.AccountUnavailable);
-            user.EmailConfirmed = true;
-            var update = await users.UpdateAsync(user);
-            if (!update.Succeeded)
-                return MapAccountFailure(update, candidate!);
-            await transaction.CommitAsync(cancellationToken);
-        }
-        else
-        {
-            if (!await TryConsumeEmailVerificationAsync(candidate!, consumedAt, cancellationToken))
-                return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
-
-            user = await users.FindByIdAsync(user.Id);
-            if (user is null || user.Status != UserStatus.Active)
-                return AccountVerificationResult.Fail(AccountVerificationError.AccountUnavailable);
-            user.EmailConfirmed = true;
-            var update = await users.UpdateAsync(user);
-            if (!update.Succeeded)
-                return MapAccountFailure(update, candidate!);
-        }
+        user.EmailConfirmed = true;
+        var update = await users.UpdateAsync(user);
+        if (!update.Succeeded)
+            return MapAccountFailure(update, candidate!);
+        await transaction.CommitAsync(cancellationToken);
 
         return AccountVerificationResult.Success(new(
             AccountSecurityEvent.EmailConfirmed, user.Id, normalizedTarget, clock.GetUtcNow()));
@@ -155,14 +144,15 @@ public sealed class AccountVerificationService(
                 user.Id, AccountVerificationPurpose.EmailChange, normalizedTarget, cancellationToken))
             return AccountVerificationResult.Success();
 
-        var token = await IssueEmailVerificationAsync(
-            user.Id, AccountVerificationPurpose.EmailChange, newEmail.Trim(), cancellationToken);
+        var (_, token) = await IssueEmailVerificationAsync(
+            user, AccountVerificationPurpose.EmailChange, newEmail, cancellationToken);
         await emailSender.SendEmailChangeConfirmationAsync(newEmail.Trim(), token, cancellationToken);
         return AccountVerificationResult.Success();
     }
 
     public async Task<AccountVerificationResult> ConsumeEmailChangeAsync(
-        string userId, string newEmail, string token, CancellationToken cancellationToken = default)
+        string userId, string newEmail, string token, CancellationToken cancellationToken = default,
+        Func<string, CancellationToken, Task>? beforeCommit = null)
     {
         var user = await users.FindByIdAsync(userId);
         if (user is null || user.Status != UserStatus.Active || !user.EmailConfirmed)
@@ -174,52 +164,134 @@ public sealed class AccountVerificationService(
             return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
         var candidate = await FindEmailVerificationAsync(
             user.Id, AccountVerificationPurpose.EmailChange, normalizedTarget, cancellationToken);
-        var verification = await VerifyAsync(candidate, token, cancellationToken);
+        return await ConsumeEmailChangeProofAsync(user, candidate, newEmail, token, beforeCommit, cancellationToken);
+    }
+
+    internal async Task<AccountVerificationResult> BeginAssistedEmailRecoveryAsync(
+        string userId, string newEmail, CancellationToken cancellationToken = default)
+    {
+        newEmail = newEmail.Trim();
+        if (newEmail.Length > BusinessInputLimits.Name || !new EmailAddressAttribute().IsValid(newEmail))
+            return AccountVerificationResult.Fail(AccountVerificationError.InvalidTarget);
+        var normalizedTarget = users.NormalizeEmail(newEmail)!;
+        if (normalizedTarget.Length > BusinessInputLimits.Name)
+            return AccountVerificationResult.Fail(AccountVerificationError.InvalidTarget);
+
+        string proof;
+        await using (var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken))
+        {
+            await AccountSecurityTransaction.LockUserAsync(db, userId, cancellationToken);
+            var user = await users.FindByIdAsync(userId);
+            if (user is not { Status: UserStatus.Active, EmailActivationPending: false } ||
+                string.IsNullOrEmpty(user.SecurityStamp))
+                return AccountVerificationResult.Fail(AccountVerificationError.AccountUnavailable);
+            if (await users.Users.AnyAsync(candidate => candidate.Id != userId &&
+                    candidate.NormalizedEmail == normalizedTarget, cancellationToken))
+                return AccountVerificationResult.Fail(AccountVerificationError.DuplicateEmail);
+            if (await IsEmailIssuanceLimitedAsync(userId, AccountVerificationPurpose.AdminEmailRecovery,
+                    normalizedTarget, cancellationToken))
+                return AccountVerificationResult.Success();
+
+            var (id, token) = await IssueEmailVerificationAsync(user, AccountVerificationPurpose.AdminEmailRecovery,
+                newEmail, cancellationToken);
+            proof = $"{id:N}.{token}";
+            await transaction.CommitAsync(cancellationToken);
+        }
+
+        var (subject, html) = EmailTemplates.AdminEmailRecovery(proof);
+        try
+        {
+            await emailSender.SendAsync(newEmail, subject, html, cancellationToken);
+            return AccountVerificationResult.Success();
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger?.LogWarning("Unable to deliver the assisted email recovery proof for {UserId}.", userId);
+            return AccountVerificationResult.Fail(AccountVerificationError.DeliveryUnavailable);
+        }
+    }
+
+    internal async Task<AccountVerificationResult> ConsumeAssistedEmailRecoveryAsync(
+        string newEmail, string proof, CancellationToken cancellationToken = default,
+        Func<string, CancellationToken, Task>? beforeCommit = null)
+    {
+        if (proof.Length != 76 || proof[32] != '.' || !Guid.TryParseExact(proof.AsSpan(0, 32), "N", out var id))
+            return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
+        newEmail = newEmail.Trim();
+        if (newEmail.Length > BusinessInputLimits.Name || !new EmailAddressAttribute().IsValid(newEmail))
+            return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
+
+        var normalizedTarget = users.NormalizeEmail(newEmail);
+        var candidate = await db.EmailVerifications.SingleOrDefaultAsync(item => item.Id == id &&
+            item.Purpose == AccountVerificationPurpose.AdminEmailRecovery && item.NormalizedTarget == normalizedTarget &&
+            item.ConsumedAt == null, cancellationToken);
+        var user = candidate is null ? null : await users.FindByIdAsync(candidate.SubjectId);
+        if (user is not { Status: UserStatus.Active, EmailActivationPending: false } ||
+            string.IsNullOrEmpty(user.SecurityStamp))
+            return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
+
+        return await ConsumeEmailChangeProofAsync(user, candidate, newEmail, proof[33..], beforeCommit, cancellationToken);
+    }
+
+    private async Task<AccountVerificationResult> ConsumeEmailChangeProofAsync(PandaUser user,
+        EmailVerification? candidate, string newEmail, string token, Func<string, CancellationToken, Task>? beforeCommit,
+        CancellationToken cancellationToken)
+    {
+        var securityStamp = user.SecurityStamp;
+        var verification = await VerifyAsync(candidate, token, securityStamp, cancellationToken);
         if (verification is not null)
             return verification;
 
-        var consumedAt = clock.GetUtcNow();
-        if (db.Database.IsRelational())
+        var assisted = candidate!.Purpose == AccountVerificationPurpose.AdminEmailRecovery;
+        var userId = user.Id;
+        string? oldEmail;
+        await using (var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken))
         {
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-            if (!await TryConsumeEmailVerificationAsync(candidate!, consumedAt, cancellationToken))
+            await AccountSecurityTransaction.LockUserAsync(db, userId, cancellationToken);
+            var current = await users.FindByIdAsync(userId);
+            if (current is not { Status: UserStatus.Active, EmailActivationPending: false } ||
+                (!assisted && !current.EmailConfirmed) || current.SecurityStamp != securityStamp ||
+                !await TryConsumeEmailVerificationAsync(candidate, clock.GetUtcNow(), cancellationToken))
                 return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
-            user = await users.FindByIdAsync(user.Id);
-            if (user is null || user.Status != UserStatus.Active || !user.EmailConfirmed)
-                return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
-            user.Email = newEmail.Trim();
-            user.EmailConfirmed = true;
-            user.SecurityStamp = Guid.NewGuid().ToString();
-            var update = await users.UpdateAsync(user);
+            oldEmail = current.Email;
+            current.Email = newEmail;
+            current.EmailConfirmed = true;
+            current.SecurityStamp = Guid.NewGuid().ToString();
+            var update = await users.UpdateAsync(current);
             if (!update.Succeeded)
-                return MapAccountFailure(update, candidate!);
+                return MapAccountFailure(update, candidate);
+            if (beforeCommit is not null) await beforeCommit(current.Id, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
         }
-        else
-        {
-            if (!await TryConsumeEmailVerificationAsync(candidate!, consumedAt, cancellationToken))
-                return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
-            user = await users.FindByIdAsync(user.Id);
-            if (user is null || user.Status != UserStatus.Active || !user.EmailConfirmed)
-                return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
-            user.Email = newEmail.Trim();
-            user.EmailConfirmed = true;
-            user.SecurityStamp = Guid.NewGuid().ToString();
-            var update = await users.UpdateAsync(user);
-            if (!update.Succeeded)
-                return MapAccountFailure(update, candidate!);
+        if (assisted && !string.IsNullOrEmpty(oldEmail) && !string.Equals(oldEmail, newEmail, StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                await emailSender.SendEmailChangeNoticeAsync(oldEmail, cancellationToken);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger?.LogWarning("Unable to deliver the assisted email recovery notice for {UserId}.", userId);
+            }
         }
 
         return AccountVerificationResult.Success(new(
-            AccountSecurityEvent.EmailChanged, user.Id, normalizedTarget, clock.GetUtcNow()));
+            assisted ? AccountSecurityEvent.AdminEmailRecovery : AccountSecurityEvent.EmailChanged, userId,
+            candidate.NormalizedTarget, clock.GetUtcNow()));
     }
 
-    public async Task<AccountVerificationResult> BeginPasswordResetAsync(
+    public Task<AccountVerificationResult> BeginPasswordResetAsync(
         string email, CancellationToken cancellationToken = default, AccountAudience audience = AccountAudience.Platform)
+        => BeginPasswordProofAsync(email, PasswordResetFor(audience), audience, cancellationToken);
+
+    internal Task<AccountVerificationResult> BeginActivationAsync(string email, CancellationToken cancellationToken = default)
+        => BeginPasswordProofAsync(email, PasswordResetPurpose.AdminActivation, AccountAudience.Platform, cancellationToken);
+
+    private async Task<AccountVerificationResult> BeginPasswordProofAsync(
+        string email, PasswordResetPurpose purpose, AccountAudience audience, CancellationToken cancellationToken)
     {
-        var purpose = audience == AccountAudience.Public ? PasswordResetPurpose.PublicPasswordReset : PasswordResetPurpose.PasswordReset;
         email = email.Trim();
         var normalizedTarget = users.NormalizeEmail(email) ?? string.Empty;
         var now = clock.GetUtcNow();
@@ -233,7 +305,7 @@ public sealed class AccountVerificationService(
                 cancellationToken) >= 5)
             return AccountVerificationResult.Success();
         var user = await users.FindByEmailAsync(email);
-        var eligible = user is { Status: UserStatus.Active, EmailConfirmed: true } && Allows(user, audience);
+        var eligible = user is not null && AllowsPasswordProof(user, audience, purpose);
         var token = NewToken();
         // Supersede every previous proof for this target in the issuance transaction.
         var previous = await db.PasswordResetRequests
@@ -247,7 +319,7 @@ public sealed class AccountVerificationService(
             Purpose = purpose,
             SubjectId = eligible ? user!.Id : null,
             NormalizedTarget = normalizedTarget,
-            TokenHash = VerificationHasher.TokenHash(token),
+            TokenHash = ProofHash(token, eligible ? user!.SecurityStamp : null),
             CreatedAt = now,
             ExpiresAt = now.AddMinutes(TokenTtlMinutes),
         });
@@ -255,28 +327,57 @@ public sealed class AccountVerificationService(
 
         if (eligible)
         {
-            await emailSender.SendPasswordResetTokenAsync(user!.Email!, token, cancellationToken);
+            if (purpose == PasswordResetPurpose.AdminActivation)
+            {
+                var (subject, html) = EmailTemplates.AdminActivation(token);
+                await emailSender.SendAsync(user!.Email!, subject, html, cancellationToken);
+            }
+            else
+            {
+                await emailSender.SendPasswordResetTokenAsync(user!.Email!, token, cancellationToken);
+            }
         }
 
         // The result deliberately has the same shape for known, unknown and ineligible accounts.
         return AccountVerificationResult.Success();
     }
 
-    public async Task<AccountVerificationResult> ConsumePasswordResetAsync(
+    public Task<AccountVerificationResult> ConsumePasswordResetAsync(
         string email, string token, string newPassword, CancellationToken cancellationToken = default,
         Func<string, CancellationToken, Task>? beforeCommit = null, AccountAudience audience = AccountAudience.Platform)
+        => ConsumePasswordProofAsync(email, token, newPassword, PasswordResetFor(audience), audience, beforeCommit, cancellationToken);
+
+    internal Task<AccountVerificationResult> ConsumeActivationAsync(
+        string email, string token, string newPassword, CancellationToken cancellationToken = default,
+        Func<string, CancellationToken, Task>? beforeCommit = null)
+        => ConsumePasswordProofAsync(email, token, newPassword, PasswordResetPurpose.AdminActivation,
+            AccountAudience.Platform, beforeCommit, cancellationToken);
+
+    private static PasswordResetPurpose PasswordResetFor(AccountAudience audience)
+        => audience == AccountAudience.Public ? PasswordResetPurpose.PublicPasswordReset : PasswordResetPurpose.PasswordReset;
+
+    private bool AllowsPasswordProof(PandaUser user, AccountAudience audience, PasswordResetPurpose purpose)
+        => user.Status == UserStatus.Active && Allows(user, audience) &&
+            (purpose == PasswordResetPurpose.AdminActivation
+                ? user.EmailActivationPending && !user.EmailConfirmed
+                : user.EmailConfirmed && !user.EmailActivationPending);
+
+    private async Task<AccountVerificationResult> ConsumePasswordProofAsync(
+        string email, string token, string newPassword, PasswordResetPurpose purpose, AccountAudience audience,
+        Func<string, CancellationToken, Task>? beforeCommit, CancellationToken cancellationToken)
     {
-        var purpose = audience == AccountAudience.Public ? PasswordResetPurpose.PublicPasswordReset : PasswordResetPurpose.PasswordReset;
         var normalizedTarget = users.NormalizeEmail(email.Trim()) ?? string.Empty;
         var candidate = await db.PasswordResetRequests
             .Where(request => request.Purpose == purpose &&
                               request.NormalizedTarget == normalizedTarget && request.ConsumedAt == null)
             .OrderByDescending(request => request.CreatedAt)
             .FirstOrDefaultAsync(cancellationToken);
-        var verification = await VerifyAsync(candidate, token, cancellationToken);
+        var subject = candidate?.SubjectId is { } subjectId ? await users.FindByIdAsync(subjectId) : null;
+        var securityStamp = subject?.SecurityStamp;
+        var verification = await VerifyAsync(candidate, token, securityStamp, cancellationToken);
         if (verification is not null)
             return verification;
-        if (candidate!.SubjectId is null)
+        if (subject is null || candidate?.SubjectId is null)
             return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
         var passwordValidation = UserService.ValidatePassword(newPassword);
@@ -287,12 +388,13 @@ public sealed class AccountVerificationService(
         if (db.Database.IsRelational())
         {
             await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
+            await AccountSecurityTransaction.LockUserAsync(db, candidate.SubjectId, cancellationToken);
             if (!await TryConsumePasswordResetAsync(candidate, consumedAt, cancellationToken))
                 return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
             var user = await users.FindByIdAsync(candidate.SubjectId);
-            if (user is null || user.Status != UserStatus.Active || !user.EmailConfirmed ||
-                !Allows(user, audience) || user.NormalizedEmail != normalizedTarget)
+            if (user is null || user.SecurityStamp != securityStamp || user.NormalizedEmail != normalizedTarget ||
+                !AllowsPasswordProof(user, audience, purpose))
                 return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
             // Two independently issued proofs can race. A successful reset consumes all outstanding
@@ -303,7 +405,7 @@ public sealed class AccountVerificationService(
                                   request.Id != candidate.Id)
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(request => request.ConsumedAt, consumedAt), cancellationToken);
-            var update = await users.ReplacePasswordAsync(user, newPassword);
+            var update = await ReplacePasswordAfterProofAsync(user, purpose, newPassword);
             if (!update.Succeeded)
                 return MapAccountFailure(update, candidate);
             if (beforeCommit is not null) await beforeCommit(user.Id, cancellationToken);
@@ -315,8 +417,8 @@ public sealed class AccountVerificationService(
                 return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
             var user = await users.FindByIdAsync(candidate.SubjectId);
-            if (user is null || user.Status != UserStatus.Active || !user.EmailConfirmed ||
-                !Allows(user, audience) || user.NormalizedEmail != normalizedTarget)
+            if (user is null || user.SecurityStamp != securityStamp || user.NormalizedEmail != normalizedTarget ||
+                !AllowsPasswordProof(user, audience, purpose))
                 return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
 
             var outstanding = await db.PasswordResetRequests
@@ -326,18 +428,31 @@ public sealed class AccountVerificationService(
                 .ToListAsync(cancellationToken);
             foreach (var request in outstanding)
                 request.ConsumedAt = consumedAt;
-            var update = await users.ReplacePasswordAsync(user, newPassword);
+            var update = await ReplacePasswordAfterProofAsync(user, purpose, newPassword);
             if (!update.Succeeded)
                 return MapAccountFailure(update, candidate);
             if (beforeCommit is not null) await beforeCommit(user.Id, cancellationToken);
         }
 
         return AccountVerificationResult.Success(new(
-            AccountSecurityEvent.PasswordReset, candidate.SubjectId, normalizedTarget, clock.GetUtcNow()));
+            purpose == PasswordResetPurpose.AdminActivation ? AccountSecurityEvent.AdminActivation : AccountSecurityEvent.PasswordReset,
+            candidate.SubjectId, normalizedTarget, clock.GetUtcNow()));
     }
 
-    private async Task<string> IssueEmailVerificationAsync(
-        string subjectId,
+    private Task<AccountResult> ReplacePasswordAfterProofAsync(PandaUser user, PasswordResetPurpose purpose, string password)
+    {
+        if (purpose == PasswordResetPurpose.AdminActivation)
+        {
+            user.EmailConfirmed = true;
+            user.EmailActivationPending = false;
+            user.LockoutEnd = null;
+            user.AccessFailedCount = 0;
+        }
+        return users.ReplacePasswordAsync(user, password);
+    }
+
+    private async Task<(Guid Id, string Token)> IssueEmailVerificationAsync(
+        PandaUser user,
         AccountVerificationPurpose purpose,
         string target,
         CancellationToken cancellationToken)
@@ -346,23 +461,24 @@ public sealed class AccountVerificationService(
         var now = clock.GetUtcNow();
         var normalizedTarget = users.NormalizeEmail(target)!;
         var previous = await db.EmailVerifications
-            .Where(item => item.SubjectId == subjectId && item.Purpose == purpose &&
+            .Where(item => item.SubjectId == user.Id && item.Purpose == purpose &&
                            item.ConsumedAt == null)
             .ToListAsync(cancellationToken);
         foreach (var item in previous)
             item.ConsumedAt = now;
 
-        db.EmailVerifications.Add(new EmailVerification
+        var verification = new EmailVerification
         {
             Purpose = purpose,
-            SubjectId = subjectId,
+            SubjectId = user.Id,
             NormalizedTarget = normalizedTarget,
-            TokenHash = VerificationHasher.TokenHash(token),
+            TokenHash = ProofHash(token, user.SecurityStamp),
             CreatedAt = now,
             ExpiresAt = now.AddMinutes(TokenTtlMinutes),
-        });
+        };
+        db.EmailVerifications.Add(verification);
         await db.SaveChangesAsync(cancellationToken);
-        return token;
+        return (verification.Id, token);
     }
 
     private async Task<bool> IsEmailIssuanceLimitedAsync(
@@ -389,13 +505,13 @@ public sealed class AccountVerificationService(
             .FirstOrDefaultAsync(cancellationToken);
 
     private async Task<AccountVerificationResult?> VerifyAsync(
-        EmailVerification? candidate, string token, CancellationToken cancellationToken)
+        EmailVerification? candidate, string token, string? securityStamp, CancellationToken cancellationToken)
     {
         if (candidate is null || candidate.ExpiresAt <= clock.GetUtcNow())
             return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
         if (candidate.Attempts >= MaxAttempts)
             return AccountVerificationResult.Fail(AccountVerificationError.TooManyAttempts);
-        if (TokenMatches(candidate.TokenHash, token))
+        if (TokenMatches(candidate.TokenHash, token, securityStamp))
             return null;
 
         if (!db.Database.IsRelational())
@@ -421,13 +537,13 @@ public sealed class AccountVerificationService(
     }
 
     private async Task<AccountVerificationResult?> VerifyAsync(
-        PasswordResetRequest? candidate, string token, CancellationToken cancellationToken)
+        PasswordResetRequest? candidate, string token, string? securityStamp, CancellationToken cancellationToken)
     {
         if (candidate is null || candidate.ExpiresAt <= clock.GetUtcNow())
             return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
         if (candidate.Attempts >= MaxAttempts)
             return AccountVerificationResult.Fail(AccountVerificationError.TooManyAttempts);
-        if (TokenMatches(candidate.TokenHash, token))
+        if (TokenMatches(candidate.TokenHash, token, securityStamp))
             return null;
 
         if (!db.Database.IsRelational())
@@ -517,9 +633,13 @@ public sealed class AccountVerificationService(
 
     private static string NewToken() => WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
 
-    private static bool TokenMatches(string expectedHash, string token)
+    // A proof only authenticates the account version present at issuance.
+    private static string ProofHash(string token, string? securityStamp) =>
+        VerificationHasher.TokenHash($"{token}:{securityStamp}");
+
+    private static bool TokenMatches(string expectedHash, string token, string? securityStamp)
     {
-        var actualHash = VerificationHasher.TokenHash(token);
+        var actualHash = ProofHash(token, securityStamp);
         return CryptographicOperations.FixedTimeEquals(
             Convert.FromHexString(expectedHash), Convert.FromHexString(actualHash));
     }

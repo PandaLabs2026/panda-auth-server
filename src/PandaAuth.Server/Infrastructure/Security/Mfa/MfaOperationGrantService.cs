@@ -18,6 +18,7 @@ public static class MfaOperations
     public const string AdminUpdateRoles = "admin.users.update-roles";
     public const string AdminSetStatus = "admin.users.set-status";
     public const string AdminResetTwoFactor = "admin.users.reset-2fa";
+    public const string AdminRecoverEmail = "admin.users.recover-email";
     public const string AdminDeactivate = "admin.users.deactivate";
     public const string AdminUpdateRedirectUris = "admin.clients.update-redirect-uris";
     public const string AdminUpdatePermissions = "admin.clients.update-permissions";
@@ -34,7 +35,7 @@ public static class MfaOperations
 
     private static readonly HashSet<string> All =
     [
-        AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminSetPlatformAccess, AdminUpdateRoles, AdminSetStatus, AdminResetTwoFactor, AdminDeactivate,
+        AdminRecoverEmail, AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminSetPlatformAccess, AdminUpdateRoles, AdminSetStatus, AdminResetTwoFactor, AdminDeactivate,
         AdminUpdateRedirectUris, AdminUpdatePermissions, AdminRotateSecret,
         AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
@@ -43,7 +44,7 @@ public static class MfaOperations
     /// <summary>特敏感操作：权限提升与自身 MFA/恢复方式变更，签发时须再核验操作者当前密码。</summary>
     private static readonly HashSet<string> PasswordRequiredOperations =
     [
-        AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminSetPlatformAccess, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
+        AdminRecoverEmail, AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminSetPlatformAccess, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
     ];
 

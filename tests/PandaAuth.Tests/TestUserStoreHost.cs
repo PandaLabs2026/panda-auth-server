@@ -4,6 +4,7 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using PandaAuth.Server.Configuration;
@@ -27,7 +28,8 @@ namespace PandaAuth.Tests;
 internal static class TestUserStoreHost
 {
     internal static ServiceProvider Create(
-        AuthOptions? options = null, IPasswordHasher? passwordHasher = null, TimeProvider? clock = null)
+        AuthOptions? options = null, IPasswordHasher? passwordHasher = null, TimeProvider? clock = null,
+        IConfiguration? configuration = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -37,6 +39,7 @@ internal static class TestUserStoreHost
         services.AddHttpContextAccessor();
         var authOptions = options ?? new AuthOptions();
         services.AddSingleton(Options.Create(authOptions));
+        if (configuration is not null) services.AddSingleton(configuration);
         services.AddScoped<TenantContextAccessor>();
         services.AddScoped<ITenantContextAccessor>(serviceProvider => serviceProvider.GetRequiredService<TenantContextAccessor>());
         var databaseName = Guid.NewGuid().ToString("N");

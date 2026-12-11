@@ -6,11 +6,13 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.Management;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
@@ -99,7 +101,82 @@ public sealed class ManagementApiE2eTests
     }
 
     [PostgresFact]
-    public async Task TokenWithoutMgmtScope_IsForbidden()
+    public async Task ManagementV2_projects_delegated_profile_by_stable_identity_and_preserves_legacy_lookup()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await database.SeedAsync();
+        await using var factory = new MgmtFactory(database.ConnectionString, mgmtEnabled: true);
+        var config = factory.Services.GetRequiredService<IConfiguration>();
+        config[ManagementUsersController.PresentationClientsKey] = "mgmt-api";
+        using var client = factory.CreateClient();
+        string subject;
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+            var user = await db.Users.SingleAsync(user => user.UserName == "mgmt-e2e-user");
+            subject = user.Id;
+            db.UserProfiles.Add(new UserProfile
+            {
+                UserId = subject, DisplayName = "Profile name", Revision = new string('a', 32),
+            });
+            await db.SaveChangesAsync();
+        }
+
+        client.DefaultRequestHeaders.Authorization =
+            new AuthenticationHeaderValue("Bearer", await GetTokenAsync(client, PandaAuthMgmtApi.UsersReadScope));
+        foreach (var query in new[] { subject, " PROFILE NAME ", "E2E-USER@EXAMPLE.COM" })
+        {
+            using var response = await client.GetAsync(PandaAuthMgmtApi.UsersV2Route + "?query=" + Uri.EscapeDataString(query));
+            response.EnsureSuccessStatusCode();
+            using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var item = Assert.Single(payload.RootElement.GetProperty("items").EnumerateArray());
+            Assert.Equal(subject, item.GetProperty("id").GetString());
+            Assert.Equal("Profile name", item.GetProperty("displayName").GetString());
+            Assert.Equal("mgmt-e2e-user@example.com", item.GetProperty("email").GetString());
+            Assert.Equal(new[] { "createdAt", "displayName", "email", "id", "status" },
+                item.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
+        }
+
+        using var scopeForRename = factory.Services.CreateAsyncScope();
+        var dbAfter = scopeForRename.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var account = await dbAfter.Users.SingleAsync(user => user.Id == subject);
+        account.Email = "replacement@example.test";
+        account.NormalizedEmail = "REPLACEMENT@EXAMPLE.TEST";
+        await dbAfter.SaveChangesAsync();
+
+        using var renamed = await client.GetAsync(PandaAuthMgmtApi.UsersV2Route + "?query=" + subject);
+        renamed.EnsureSuccessStatusCode();
+        using var renamedPayload = JsonDocument.Parse(await renamed.Content.ReadAsStringAsync());
+        var itemAfter = Assert.Single(renamedPayload.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal(subject, itemAfter.GetProperty("id").GetString());
+        Assert.Equal("replacement@example.test", itemAfter.GetProperty("email").GetString());
+
+        config[ManagementUsersController.PresentationClientsKey] = "mgmt-api-other";
+        using var unregisteredDisplay = await client.GetAsync(PandaAuthMgmtApi.UsersV2Route + "?query=" + subject);
+        unregisteredDisplay.EnsureSuccessStatusCode();
+        using var unregisteredPayload = JsonDocument.Parse(await unregisteredDisplay.Content.ReadAsStringAsync());
+        var unregisteredItem = Assert.Single(unregisteredPayload.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal(JsonValueKind.Null, unregisteredItem.GetProperty("displayName").ValueKind);
+        using var unregisteredSearch = await client.GetAsync(PandaAuthMgmtApi.UsersV2Route + "?query=Profile%20name");
+        unregisteredSearch.EnsureSuccessStatusCode();
+        using var unregisteredSearchPayload = JsonDocument.Parse(await unregisteredSearch.Content.ReadAsStringAsync());
+        Assert.Empty(unregisteredSearchPayload.RootElement.GetProperty("items").EnumerateArray());
+
+        using var v2LegacyQuery = await client.GetAsync(PandaAuthMgmtApi.UsersV2Route + "?query=mgmt-e2e-user");
+        v2LegacyQuery.EnsureSuccessStatusCode();
+        using var v2Payload = JsonDocument.Parse(await v2LegacyQuery.Content.ReadAsStringAsync());
+        Assert.Empty(v2Payload.RootElement.GetProperty("items").EnumerateArray());
+        using var v1LegacyQuery = await client.GetAsync(PandaAuthMgmtApi.UsersRoute + "?query=mgmt-e2e-user");
+        v1LegacyQuery.EnsureSuccessStatusCode();
+        using var v1Payload = JsonDocument.Parse(await v1LegacyQuery.Content.ReadAsStringAsync());
+        var legacy = Assert.Single(v1Payload.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal("mgmt-e2e-user", legacy.GetProperty("userName").GetString());
+    }
+
+    [PostgresTheory]
+    [InlineData(PandaAuthMgmtApi.UsersRoute)]
+    [InlineData(PandaAuthMgmtApi.UsersV2Route)]
+    public async Task TokenWithoutMgmtScope_IsForbidden(string route)
     {
         await using var database = await TestDatabase.CreateAsync();
         await database.SeedAsync();
@@ -108,7 +185,7 @@ public sealed class ManagementApiE2eTests
 
         // 不带 scope 的 M2M 令牌：无 audience 无 scope，双条件门禁必拒。
         var token = await GetTokenAsync(client, scope: null);
-        using var request = new HttpRequestMessage(HttpMethod.Get, PandaAuthMgmtApi.UsersRoute);
+        using var request = new HttpRequestMessage(HttpMethod.Get, route);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
         var response = await client.SendAsync(request);
@@ -241,8 +318,10 @@ public sealed class ManagementApiE2eTests
         Assert.Equal("mgmt-api", entry.ActorUserId);
     }
 
-    [PostgresFact]
-    public async Task ManagementRoutes_AreAbsent_WhenDisabled()
+    [PostgresTheory]
+    [InlineData(PandaAuthMgmtApi.UsersRoute)]
+    [InlineData(PandaAuthMgmtApi.UsersV2Route)]
+    public async Task ManagementRoutes_AreAbsent_WhenDisabled(string route)
     {
         await using var database = await TestDatabase.CreateAsync();
         await database.SeedAsync();
@@ -250,7 +329,7 @@ public sealed class ManagementApiE2eTests
         await using var factory = new MgmtFactory(database.ConnectionString, mgmtEnabled: false);
         using var client = factory.CreateClient();
 
-        var response = await client.GetAsync(PandaAuthMgmtApi.UsersRoute);
+        var response = await client.GetAsync(route);
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
     }
 

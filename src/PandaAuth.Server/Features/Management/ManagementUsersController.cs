@@ -5,6 +5,7 @@ using OpenIddict.Validation.AspNetCore;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
+using static OpenIddict.Abstractions.OpenIddictConstants;
 
 namespace PandaAuth.Server.Features.Management;
 
@@ -14,10 +15,12 @@ namespace PandaAuth.Server.Features.Management;
 /// 用户写操作不在此面（仍走 admin BFF 人工通道）。
 /// </summary>
 [ApiController]
-[Route("mgmt/v1/users")]
+[Route(PandaAuthMgmtApi.UsersRoute)]
 [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme, Policy = MgmtApiAuthorization.UsersReadPolicy)]
 public sealed class ManagementUsersController(UserService userManager, ManagementRateLimiter rateLimiter) : ControllerBase
 {
+    internal const string PresentationClientsKey = "Auth:Mgmt:AccountPresentationClients";
+
     private const int DefaultPageSize = 20;
     private const int MaxPageSize = 100;
 
@@ -29,13 +32,7 @@ public sealed class ManagementUsersController(UserService userManager, Managemen
         [FromQuery] int? pageSize,
         CancellationToken cancellationToken)
     {
-        var decision = rateLimiter.CheckRead(
-            ManagementRateLimiterPrincipals.GetClientId(User),
-            HttpContext.Connection.RemoteIpAddress?.ToString());
-        if (!decision.Allowed)
-        {
-            return this.TooManyRequests(decision);
-        }
+        if (EnforceReadLimit() is { } limited) return limited;
 
         var pageNumber = Math.Max(page ?? 1, 1);
         var size = Math.Clamp(pageSize ?? DefaultPageSize, 1, MaxPageSize);
@@ -61,6 +58,62 @@ public sealed class ManagementUsersController(UserService userManager, Managemen
 
         return Ok(new AdminPageResult<ManagementUserSummary>(items, total, pageNumber, size));
     }
+
+    [HttpGet("~" + PandaAuthMgmtApi.UsersV2Route)]
+    public async Task<IActionResult> ListV2(
+        [FromQuery(Name = "query")] string? accountQuery,
+        [FromQuery] int? page,
+        [FromQuery] int? pageSize,
+        [FromServices] PandaAuthDbContext db,
+        [FromServices] IConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        if (EnforceReadLimit() is { } limited) return limited;
+
+        var pageNumber = Math.Max(page ?? 1, 1);
+        var size = Math.Clamp(pageSize ?? DefaultPageSize, 1, MaxPageSize);
+        var clientClaims = User.FindAll(Claims.ClientId).ToArray();
+        var canReadDisplayName = User.HasClaim(PandaAuthClaims.SubjectType, PandaAuthClaims.SubjectTypes.Machine)
+            && clientClaims.Length == 1
+            && configuration[PresentationClientsKey]?.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                .Contains(clientClaims[0].Value, StringComparer.Ordinal) == true;
+        var users = userManager.Users.AsNoTracking().Select(user => new
+        {
+            User = user,
+            DisplayName = canReadDisplayName
+                ? db.UserProfiles.Where(profile => profile.UserId == user.Id)
+                    .Select(profile => profile.DisplayName).FirstOrDefault()
+                : null,
+        });
+        if (!string.IsNullOrWhiteSpace(accountQuery))
+        {
+            var input = accountQuery.Trim();
+            var normalized = input.ToUpperInvariant();
+            users = users.Where(row => row.User.Id == input
+                || (row.User.NormalizedEmail != null && row.User.NormalizedEmail.Contains(normalized))
+                || (row.DisplayName != null && row.DisplayName.ToUpper().Contains(normalized)));
+        }
+
+        var total = await users.CountAsync(cancellationToken);
+        var items = await users
+            .OrderByDescending(row => row.User.CreatedAt)
+            .ThenBy(row => row.User.Id)
+            .Skip(PaginationOffset.Calculate(pageNumber, size))
+            .Take(size)
+            .Select(row => new ManagementUserSummaryV2(
+                row.User.Id, row.User.Email, row.DisplayName, row.User.Status, row.User.CreatedAt))
+            .ToListAsync(cancellationToken);
+        return Ok(new AdminPageResult<ManagementUserSummaryV2>(items, total, pageNumber, size));
+    }
+
+    private IActionResult? EnforceReadLimit()
+    {
+        var decision = rateLimiter.CheckRead(
+            ManagementRateLimiterPrincipals.GetClientId(User),
+            HttpContext.Connection.RemoteIpAddress?.ToString());
+        return decision.Allowed ? null : this.TooManyRequests(decision);
+    }
+
 }
 
 internal sealed record ManagementUserSummary(

@@ -19,6 +19,34 @@ public sealed class UnifiedAccountAdmissionTests
     private const string Scopes = "openid roles email offline_access";
 
     [PostgresFact]
+    public async Task RegisteredCurrentEmailConsumerRejectsBearerFromBeforeEmailChange()
+    {
+        await using var fixture = await CreateAsync(currentEmailConsumer: PublicClient);
+        await fixture.EnableTotpAsync();
+        using var browser = fixture.Browser();
+        var tokens = await fixture.IssueAsync(browser, PublicClient, Scopes);
+
+        var identity = await GetUserInfoAsync(browser, tokens);
+        Assert.Equal(fixture.UserId, identity.GetProperty("sub").GetString());
+        Assert.Equal("security-admin@example.test", identity.GetProperty("email").GetString());
+        Assert.True(identity.GetProperty("email_verified").GetBoolean());
+
+        using (var scope = fixture.Host.Services.CreateScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserService>();
+            var account = (await users.FindByIdAsync(fixture.UserId))!;
+            account.Email = "changed@example.test";
+            account.SecurityStamp = Guid.NewGuid().ToString();
+            Assert.True((await users.UpdateAsync(account)).Succeeded);
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+        request.Headers.Authorization = Bearer(tokens);
+        using var response = await browser.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [PostgresFact]
     public async Task PlatformUserUsesSameSubjectInPublicAppWithoutPlatformPermissions()
     {
         await using var fixture = await CreateAsync();
@@ -134,10 +162,12 @@ public sealed class UnifiedAccountAdmissionTests
         }
     }
 
-    private static async Task<SecurityProtocolFixture> CreateAsync()
+    private static async Task<SecurityProtocolFixture> CreateAsync(string? currentEmailConsumer = null)
     {
-        var fixture = await SecurityProtocolFixture.CreateAsync(
-            settings: new Dictionary<string, string> { [AccountAdmission.UnifiedConfigurationKey] = "true" });
+        var settings = new Dictionary<string, string> { [AccountAdmission.UnifiedConfigurationKey] = "true" };
+        if (currentEmailConsumer is not null)
+            settings["Profile:CurrentVerifiedEmailClients"] = currentEmailConsumer;
+        var fixture = await SecurityProtocolFixture.CreateAsync(settings: settings);
         try
         {
             await fixture.RegisterClientAsync(PublicClient, publicClient: true);

@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -33,7 +34,8 @@ public sealed class AdminUsersController(
     SecurityEventWriter securityEvents,
     PandaAuth.Server.Infrastructure.Security.Mfa.MfaOperationGrantService grants,
     PandaAuthDbContext db,
-    ILogger<AdminUsersController> logger) : Controller
+    ILogger<AdminUsersController> logger,
+    IConfiguration? configuration = null) : Controller
 {
     internal const int MaxPageSize = 50;
     internal const int DefaultPageSize = 20;
@@ -98,6 +100,65 @@ public sealed class AdminUsersController(
         return Ok(new AdminPageResult<AdminUserSummary>(items, total, pageNumber, size));
     }
 
+    [HttpGet("~" + PandaAuthAdminApi.UsersV2)]
+    public async Task<IActionResult> ListV2(
+        [FromQuery(Name = "query")] string? accountQuery,
+        [FromQuery] UserStatus? status,
+        [FromQuery] int? page,
+        [FromQuery] int? pageSize,
+        [FromQuery] string? orderBy,
+        [FromQuery] string? order,
+        CancellationToken cancellationToken)
+    {
+        var pageNumber = Math.Max(page ?? 1, 1);
+        var size = Math.Clamp(pageSize ?? DefaultPageSize, 1, MaxPageSize);
+        var accounts = userManager.Users.AsNoTracking().Select(user => new
+        {
+            User = user,
+            DisplayName = db.UserProfiles.Where(profile => profile.UserId == user.Id)
+                .Select(profile => profile.DisplayName).FirstOrDefault(),
+        });
+        if (!string.IsNullOrWhiteSpace(accountQuery))
+        {
+            var input = accountQuery.Trim();
+            var normalized = userManager.NormalizeEmail(input)!;
+            accounts = accounts.Where(row => row.User.Id == input
+                || (row.User.NormalizedEmail != null && row.User.NormalizedEmail.Contains(normalized))
+                || (row.DisplayName != null && row.DisplayName.ToUpper().Contains(normalized)));
+        }
+        if (status is { } statusFilter)
+            accounts = accounts.Where(row => row.User.Status == statusFilter);
+
+        var ascending = string.Equals(order?.Trim(), "asc", StringComparison.OrdinalIgnoreCase);
+        var ordered = orderBy?.Trim().ToLowerInvariant() switch
+        {
+            "displayname" => ascending ? accounts.OrderBy(row => row.DisplayName) : accounts.OrderByDescending(row => row.DisplayName),
+            "email" => ascending ? accounts.OrderBy(row => row.User.NormalizedEmail) : accounts.OrderByDescending(row => row.User.NormalizedEmail),
+            _ => ascending ? accounts.OrderBy(row => row.User.CreatedAt) : accounts.OrderByDescending(row => row.User.CreatedAt),
+        };
+        var total = await accounts.CountAsync(cancellationToken);
+        var items = await ordered.ThenBy(row => row.User.Id)
+            .Skip(PaginationOffset.Calculate(pageNumber, size)).Take(size)
+            .Select(row => new AdminUserSummaryV2(
+                row.User.Id, row.User.Email, row.DisplayName, row.User.Status, row.User.CreatedAt))
+            .ToListAsync(cancellationToken);
+        return Ok(new AdminPageResult<AdminUserSummaryV2>(items, total, pageNumber, size));
+    }
+
+    [HttpPost("~" + PandaAuthAdminApi.UsersV2)]
+    public async Task<IActionResult> CreateV2([FromBody] AdminCreateUserV2Request? request, CancellationToken ct)
+    {
+        var result = await Create(request is null ? null : new AdminCreateUserRequest
+        {
+            Email = request.Email,
+            DisplayName = request.DisplayName,
+            ActivateByEmail = true,
+        }, ct);
+        return result is OkObjectResult { Value: AdminCreateUserResponse created }
+            ? Ok(new AdminCreateUserV2Response(created.Id, created.Email!))
+            : result;
+    }
+
     /// <summary>
     /// 建号：密码缺省时服务端生成合规随机密码（明文仅本次响应返回一次）。
     /// 需要八小时内任一 MFA；建的是别人的号，不存在把自己锁在门外的路径。
@@ -110,7 +171,23 @@ public sealed class AdminUsersController(
         if (!AdminApiAuthorization.HasValidMfa(User)) return AdminApiAuthorization.MfaRequired();
         if (!ModelState.IsValid) return ValidationProblem(ModelState);
 
-        if (request is null || string.IsNullOrWhiteSpace(request.UserName))
+        if (request is null)
+            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "请求体不能为空");
+
+        var activateByEmail = request.ActivateByEmail;
+        var email = string.IsNullOrWhiteSpace(request.Email) ? null : request.Email.Trim();
+        if (activateByEmail)
+        {
+            if (email is null || !new EmailAddressAttribute().IsValid(email))
+                return Problem(statusCode: StatusCodes.Status400BadRequest, title: "必须提供有效的激活邮箱");
+            if (!string.IsNullOrEmpty(request.Password) || !string.IsNullOrEmpty(request.UserName) || request.GrantAdminRole)
+                return Problem(statusCode: StatusCodes.Status400BadRequest, title: "邮件激活由本人设置密码，激活后再授予管理员角色");
+        }
+        else if (AccountEmailLogin.UsesEmail(configuration, AccountAudience.Platform))
+        {
+            return Problem(statusCode: StatusCodes.Status409Conflict, title: "此实例需要使用邮件激活建号");
+        }
+        else if (string.IsNullOrWhiteSpace(request.UserName))
         {
             return Problem(statusCode: StatusCodes.Status400BadRequest, title: "用户名不能为空",
                 detail: "必须提供 UserName。");
@@ -123,9 +200,10 @@ public sealed class AdminUsersController(
 
         var user = new PandaUser
         {
-            UserName = request.UserName.Trim(),
-            Email = string.IsNullOrWhiteSpace(request.Email) ? null : request.Email.Trim(),
+            UserName = activateByEmail ? email : request.UserName.Trim(),
+            Email = email,
             EmailConfirmed = false,
+            EmailActivationPending = activateByEmail,
             RegisterChannel = RegisterChannel.Admin,
         };
 
@@ -172,7 +250,8 @@ public sealed class AdminUsersController(
                 new
                 {
                     userName = user.UserName,
-                    generatedPassword = generated,
+                    generatedPassword = generated && !activateByEmail,
+                    activateByEmail,
                     grantAdminRole = request.GrantAdminRole && roleGrantError is null,
                     roleGrantError,
                 },
@@ -180,7 +259,7 @@ public sealed class AdminUsersController(
             cancellationToken);
         await securityEvents.RecordAsync(SecurityEventEntryFor(
             "user.created", user.Id,
-            new { generatedPassword = generated, grantAdminRole = request.GrantAdminRole && roleGrantError is null }), cancellationToken);
+            new { generatedPassword = generated && !activateByEmail, activateByEmail, grantAdminRole = request.GrantAdminRole && roleGrantError is null }), cancellationToken);
         logger.LogInformation(
             "管理员 {Actor} 创建了用户 {UserId}（{UserName}）。",
             User.FindFirst(Claims.Subject)?.Value, user.Id, user.UserName);
@@ -191,18 +270,28 @@ public sealed class AdminUsersController(
                 detail: $"{roleGrantError}。账号已可用；明文初始密码未返回，请用「重置密码」重新生成，并稍后经角色管理补授。");
         }
 
-        return Ok(new AdminCreateUserResponse(user.Id, user.UserName!, user.Email, generated ? password : null));
+        return Ok(new AdminCreateUserResponse(user.Id, user.UserName!, user.Email, generated && !activateByEmail ? password : null));
     }
 
     [HttpGet("{id}")]
-    public async Task<IActionResult> Detail(string id)
+    public Task<IActionResult> Detail(string id) => ReadDetailAsync(id, legacy: true);
+
+    [HttpGet("~" + PandaAuthAdminApi.UserV2Template)]
+    public Task<IActionResult> DetailV2(string id) => ReadDetailAsync(id, legacy: false);
+
+    private async Task<IActionResult> ReadDetailAsync(string id, bool legacy)
     {
         var user = await userManager.FindByIdAsync(id);
         if (user is null) return NotFound();
         var profile = await ReadProfileAsync(user.Id, HttpContext.RequestAborted);
         Response.Headers.ETag = ProfileETag(user, profile);
         Response.Headers.CacheControl = "no-store";
-        return Ok(await BuildDetailAsync(user, profile?.DisplayName));
+        if (legacy) return Ok(await BuildDetailAsync(user, profile?.DisplayName));
+        var roles = await userManager.GetRolesAsync(user);
+        return Ok(new AdminUserDetailV2(
+            user.Id, user.Email, user.EmailConfirmed, profile?.DisplayName, user.Status,
+            [.. roles], user.LockoutEnd, user.AccessFailedCount, user.TwoFactorEnabled,
+            user.RegisterChannel, user.CreatedAt, user.UpdatedAt));
     }
 
     /// <summary>冻结 / 解冻。幂等：状态未变化时不产生吊销与审计。冻结后该用户全部有效令牌即时吊销。</summary>
@@ -303,6 +392,9 @@ public sealed class AdminUsersController(
         {
             return blocked;
         }
+
+        if (user.EmailActivationPending)
+            return Problem(statusCode: StatusCodes.Status409Conflict, title: "请由账号持有人完成邮件激活");
 
         // 封禁自重置：管理员重置自己的密码会跳过旧密码验证并强制下线自己（会话与令牌全部吊销），
         // 新密码只能靠响应卡片一次性带回——一旦没接住就被锁在门外。改自己的密码属自助流程
@@ -677,6 +769,36 @@ public sealed class AdminUsersController(
         return Ok(sessions);
     }
 
+    [HttpPost("{id}/email-recovery")]
+    public async Task<IActionResult> RequestEmailRecovery(string id, [FromBody] AdminEmailRecoveryRequest? request,
+        [FromServices] AccountVerificationService verification, CancellationToken cancellationToken)
+    {
+        if (!AdminApiAuthorization.HasValidMfa(User)) return AdminApiAuthorization.MfaRequired();
+        if (!ModelState.IsValid) return ValidationProblem(ModelState);
+        var email = request?.NewEmail?.Trim();
+        if (string.IsNullOrEmpty(email) || !new EmailAddressAttribute().IsValid(email))
+            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "请输入有效的新邮箱");
+
+        var actorId = User.FindFirst(Claims.Subject)?.Value ?? string.Empty;
+        if (string.Equals(id, actorId, StringComparison.Ordinal))
+            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "请由另一位管理员发起恢复");
+
+        if (await MfaOperationGrantGate.ConsumeAsync(this, grants, securityEvents,
+                actorId, MfaOperations.AdminRecoverEmail, id,
+                new Dictionary<string, string?> { ["newEmail"] = email }, cancellationToken) is { } denied)
+            return denied;
+
+        var result = await verification.BeginAssistedEmailRecoveryAsync(id, email, cancellationToken);
+        if (result.Error == AccountVerificationError.DeliveryUnavailable)
+            return Problem(statusCode: StatusCodes.Status503ServiceUnavailable, title: "暂时无法发送恢复邮件");
+        if (!result.Succeeded)
+            return Problem(statusCode: StatusCodes.Status409Conflict, title: "无法发起恢复，请核对账号和新邮箱");
+
+        await audit.RecordAsync(AdminAuditing.Entry(User!, AdminAuditAction.UserEmailRecoveryRequested,
+            "user", id, new { channel = "email" }, HttpContext.Connection.RemoteIpAddress?.ToString()), cancellationToken);
+        return NoContent();
+    }
+
     [HttpPatch("{id}/profile")]
     public async Task<IActionResult> UpdateProfile(
         string id,
@@ -724,6 +846,9 @@ public sealed class AdminUsersController(
 
         var newEmail = request.Email is { } email ? email.Trim() : null;
         var emailChanged = request.HasEmail && !string.Equals(user.Email, newEmail, StringComparison.OrdinalIgnoreCase);
+        if (emailChanged && (user.EmailActivationPending || AccountEmailLogin.ProtectsEmail(configuration, user)))
+            return Problem(statusCode: StatusCodes.Status409Conflict, title: "登录邮箱需要独立验证",
+                detail: "请通过受保护的邮箱变更流程验证新地址。");
         var nicknameChanged = (request.HasDisplayName || request.HasNickname) &&
             !string.Equals(profile?.DisplayName, displayName, StringComparison.Ordinal);
         if (!emailChanged && !nicknameChanged)
@@ -854,33 +979,57 @@ public sealed class AdminUsersController(
     }
 
     /// <summary>
-    /// 注销（软删除，终态）：不经 SetStatus——注销是高危不可逆操作，必须逐字回填目标用户名确认。
+    /// 注销（软删除，终态）：不经 SetStatus——注销是高危不可逆操作，必须逐字回填目标标识确认。
     /// 注销后账号无法登录、全部令牌吊销；本批无恢复端点（恢复属未来需求）。
     /// </summary>
     [HttpPost("{id}/deactivate")]
-    public async Task<IActionResult> Deactivate(
+    public Task<IActionResult> Deactivate(
         string id,
         [FromBody] AdminDeactivateRequest? request,
         CancellationToken cancellationToken)
     {
+        if (request is { ConfirmUserId: not null, ConfirmUserName: not null })
+            return Task.FromResult<IActionResult>(Problem(
+                statusCode: StatusCodes.Status400BadRequest, title: "仅接受一个账号确认值"));
+        var byId = request?.ConfirmUserId is not null;
+        return DeactivateAccountAsync(id, byId ? request?.ConfirmUserId : request?.ConfirmUserName,
+            byId, legacyResponse: true, cancellationToken);
+    }
+
+    [HttpPost("~" + PandaAuthAdminApi.UserDeactivateV2Template)]
+    public Task<IActionResult> DeactivateV2(string id, [FromBody] AdminDeactivateV2Request? request, CancellationToken ct)
+    {
+        if (!ModelState.IsValid) return Task.FromResult<IActionResult>(ValidationProblem(ModelState));
+        if (string.IsNullOrEmpty(request?.ConfirmUserId))
+            return Task.FromResult<IActionResult>(Problem(statusCode: StatusCodes.Status400BadRequest, title: "必须提供确认账号 ID"));
+        return DeactivateAccountAsync(id, request.ConfirmUserId, byId: true, legacyResponse: false, ct);
+    }
+
+    private async Task<IActionResult> DeactivateAccountAsync(
+        string id, string? confirmation, bool byId, bool legacyResponse, CancellationToken cancellationToken)
+    {
+        var confirmationKey = byId ? "confirmUserId" : "confirmUserName";
         if (await MfaOperationGrantGate.ConsumeAsync(this, grants, securityEvents,
                 User.FindFirst(Claims.Subject)?.Value ?? string.Empty, MfaOperations.AdminDeactivate, id,
-                new Dictionary<string, string?> { ["confirmUserName"] = request?.ConfirmUserName }, cancellationToken)
+                new Dictionary<string, string?> { [confirmationKey] = confirmation }, cancellationToken)
             is { } grantDenied)
         {
             return grantDenied;
         }
+        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
+        await AccountSecurityTransaction.LockUserAsync(db, id, cancellationToken);
         var user = await userManager.FindByIdAsync(id);
         if (user is null)
         {
             return NotFound();
         }
 
-        // 防误触主门禁：确认名与目标用户名逐字相等才继续。
-        if (request is null || !string.Equals(request.ConfirmUserName, user.UserName, StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(confirmation) ||
+            !string.Equals(confirmation, byId ? user.Id : user.UserName, StringComparison.Ordinal))
         {
-            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "确认用户名不匹配",
-                detail: "注销为不可恢复操作，必须在请求中原样提供目标用户的 UserName。");
+            return Problem(statusCode: StatusCodes.Status400BadRequest,
+                title: byId ? "确认账号 ID 不匹配" : "确认用户名不匹配",
+                detail: "注销为不可恢复操作，必须原样提供目标账号的确认值。");
         }
 
         // 封禁自注销：注销账号无法登录任何端点——把自己锁死在门外，解铃须直接改库。
@@ -893,11 +1042,10 @@ public sealed class AdminUsersController(
 
         if (user.Status == UserStatus.Deleted)
         {
-            return Ok(await DetailOf(user));
+            return legacyResponse ? Ok(await DetailOf(user)) : NoContent();
         }
 
         var previous = user.Status;
-        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
         user.Status = UserStatus.Deleted;
         user.SecurityStamp = Guid.NewGuid().ToString();
         user.UpdatedAt = DateTimeOffset.UtcNow;
@@ -909,19 +1057,21 @@ public sealed class AdminUsersController(
         }
 
         await sessionSecurity.RevokeUserAuthorizationsAsync(user.Id, cancellationToken: cancellationToken);
+        object details = legacyResponse
+            ? new { userName = user.UserName, from = previous.ToString() }
+            : new { from = previous.ToString() };
         await audit.RecordAsync(
-            AdminAuditing.Entry(User!, AdminAuditAction.UserDeactivate, "user", user.Id,
-                new { userName = user.UserName, from = previous.ToString() },
+            AdminAuditing.Entry(User!, AdminAuditAction.UserDeactivate, "user", user.Id, details,
                 HttpContext.Connection.RemoteIpAddress?.ToString()),
             cancellationToken);
         await securityEvents.RecordAsync(SecurityEventEntryFor(
             "user.deactivated", user.Id, new { from = previous.ToString() }), cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         logger.LogInformation(
-            "管理员 {Actor} 注销了用户 {UserId}（{UserName}）。",
-            User.FindFirst(Claims.Subject)?.Value, user.Id, user.UserName);
+            "管理员 {Actor} 注销了账号 {UserId}。",
+            User.FindFirst(Claims.Subject)?.Value, user.Id);
 
-        return Ok(await DetailOf(user));
+        return legacyResponse ? Ok(await DetailOf(user)) : NoContent();
     }
 
     /// <summary>

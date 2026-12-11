@@ -30,6 +30,7 @@ public sealed class CredentialController(
     /// <summary>忘记密码：存在与否都走同一签发路径、回同一句话。</summary>
     [HttpGet("forgot-password")]
     [HttpGet("public/forgot-password")]
+    [HttpGet("activate")]
     public IActionResult ForgotPassword(string? returnUrl = null)
     {
         var prefix = RecoveryPrefix();
@@ -38,6 +39,7 @@ public sealed class CredentialController(
 
     [HttpPost("forgot-password")]
     [HttpPost("public/forgot-password")]
+    [HttpPost("activate")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ForgotPassword(ForgotPasswordViewModel model, CancellationToken cancellationToken)
     {
@@ -49,28 +51,35 @@ public sealed class CredentialController(
 
         var email = model.Email.Trim();
         var returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl);
+        var activation = IsActivation();
+        var next = activation ? "/account/complete-activation" : prefix + "/reset-password";
+        var info = activation ? "如果该账号等待激活，请查收邮件中的一次性令牌。" : RecoveryMessage;
         using var ipLease = AttemptRecoveryByIp(prefix);
         if (!ipLease.IsAcquired)
         {
             // 限流命中与成功发出同形（同一跳转、同一提示），不暴露差异。
             TempData[RecoveryKey(prefix, "ResetEmail")] = email;
             TempData[RecoveryKey(prefix, "ReturnUrl")] = returnUrl;
-            TempData[RecoveryKey(prefix, "Info")] = RecoveryMessage;
-            return LocalRedirect(prefix + "/reset-password");
+            TempData[RecoveryKey(prefix, "Info")] = info;
+            return LocalRedirect(next);
         }
 
-        await verification.BeginPasswordResetAsync(email, cancellationToken, RecoveryAudience(prefix));
+        if (activation)
+            await verification.BeginActivationAsync(email, cancellationToken);
+        else
+            await verification.BeginPasswordResetAsync(email, cancellationToken, RecoveryAudience(prefix));
 
         // 中性完成后直接带邮箱进重置页（PRG：刷新/回退不重复发信）。
         // ReturnUrl（发起方授权上下文）随 TempData 与表单隐藏字段双层携带，重置完成后回原发起方。
         TempData[RecoveryKey(prefix, "ResetEmail")] = email;
         TempData[RecoveryKey(prefix, "ReturnUrl")] = returnUrl;
-        TempData[RecoveryKey(prefix, "Info")] = RecoveryMessage;
-        return LocalRedirect(prefix + "/reset-password");
+        TempData[RecoveryKey(prefix, "Info")] = info;
+        return LocalRedirect(next);
     }
 
     [HttpGet("reset-password")]
     [HttpGet("public/reset-password")]
+    [HttpGet("complete-activation")]
     public IActionResult ResetPassword()
     {
         var prefix = RecoveryPrefix();
@@ -85,6 +94,7 @@ public sealed class CredentialController(
 
     [HttpPost("reset-password")]
     [HttpPost("public/reset-password")]
+    [HttpPost("complete-activation")]
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ResetPassword(ResetPasswordViewModel model, CancellationToken cancellationToken)
     {
@@ -110,20 +120,33 @@ public sealed class CredentialController(
                 : "暂时无法核验密码安全性，请稍后再试。");
         }
 
-        var outcome = await verification.ConsumePasswordResetAsync(
-            email, model.Token, model.NewPassword, cancellationToken, beforeCommit: async (userId, token) =>
-            {
-                await tokenRevoker.RevokeUserTokensAsync(userId, cancellationToken: token);
-                await securityEvents.RecordAsync(new SecurityEventEntry(
-                    "user.password_reset", userId, null, "user", userId, "email_token",
-                    new { source = "forgot_password" }, HttpContext.Connection.RemoteIpAddress?.ToString(),
-                    Request.Headers.UserAgent.ToString(), HttpContext.TraceIdentifier), token);
-            }, audience: RecoveryAudience(prefix));
+        var activation = IsActivation();
+        var outcome = activation
+            ? await verification.ConsumeActivationAsync(email, model.Token, model.NewPassword, cancellationToken, RecordProofAsync)
+            : await verification.ConsumePasswordResetAsync(email, model.Token, model.NewPassword, cancellationToken,
+                RecordProofAsync, RecoveryAudience(prefix));
+
+        async Task RecordProofAsync(string userId, CancellationToken token)
+        {
+            await tokenRevoker.RevokeUserTokensAsync(userId, cancellationToken: token);
+            await securityEvents.RecordAsync(new SecurityEventEntry(
+                activation ? "user.email_activated" : "user.password_reset",
+                userId, null, "user", userId, "email_token",
+                new { source = activation ? "admin_invitation" : "forgot_password" },
+                HttpContext.Connection.RemoteIpAddress?.ToString(),
+                Request.Headers.UserAgent.ToString(), HttpContext.TraceIdentifier), token);
+        }
         if (!outcome.Succeeded)
         {
             return ViewWithError(model, outcome.Error == AccountVerificationError.PasswordPolicy
                 ? "新密码不合规。"
                 : "令牌错误、已使用或已过期。");
+        }
+
+        if (activation)
+        {
+            TempData["Notice"] = "账号已激活，请使用邮箱和新密码登录。";
+            return RedirectToAction("Login", "Account", new { returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl) });
         }
 
         logger.LogInformation("用户通过邮箱恢复重置密码 userId={UserId}", outcome.SecurityEvent!.SubjectId);
@@ -144,10 +167,48 @@ public sealed class CredentialController(
             new { returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl) });
     }
 
+    [HttpGet("recover-email")]
+    public IActionResult RecoverEmail()
+    {
+        Response.Headers.CacheControl = "no-store";
+        return View(new AssistedEmailRecoveryViewModel());
+    }
+
+    [HttpPost("recover-email")]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> RecoverEmail(AssistedEmailRecoveryViewModel model, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "no-store";
+        if (!ModelState.IsValid) return View(model);
+        using var ipLease = AttemptRecoveryByIp("/account");
+        if (!ipLease.IsAcquired)
+            return ViewWithError(model, "尝试过于频繁，请稍后再试。");
+
+        var outcome = await verification.ConsumeAssistedEmailRecoveryAsync(model.NewEmail, model.Proof, cancellationToken,
+            beforeCommit: async (userId, ct) =>
+            {
+                await tokenRevoker.RevokeUserTokensAsync(userId, cancellationToken: ct);
+                await securityEvents.RecordAsync(new SecurityEventEntry(
+                    "user.email_recovered", userId, null, "user", userId, "email_token", null,
+                    HttpContext.Connection.RemoteIpAddress?.ToString(), Request.Headers.UserAgent.ToString(),
+                    HttpContext.TraceIdentifier), ct);
+            });
+        if (!outcome.Succeeded)
+        {
+            ModelState.Remove(nameof(model.Proof));
+            return ViewWithError(new AssistedEmailRecoveryViewModel { NewEmail = model.NewEmail }, "恢复令牌无效、已过期或新邮箱不可用。");
+        }
+
+        var user = await userManager.FindByIdAsync(outcome.SecurityEvent!.SubjectId);
+        TempData["Notice"] = "登录邮箱已更新，请重新登录。";
+        return RedirectToAction(user?.Audience == AccountAudience.Public ? "PublicLogin" : "Login", "Account");
+    }
+
     private string RecoveryPrefix()
     {
         var prefix = Request.Path.StartsWithSegments("/account/public") ? "/account/public" : "/account";
         ViewData["RecoveryPrefix"] = prefix;
+        ViewData["Activation"] = IsActivation();
         if (RecoveryAudience(prefix) == AccountAudience.Public)
             ViewData["PublicIdentityName"] = "Panda Labs";
         return prefix;
@@ -156,7 +217,14 @@ public sealed class CredentialController(
     private static AccountAudience RecoveryAudience(string prefix) =>
         prefix == "/account/public" ? AccountAudience.Public : AccountAudience.Platform;
 
-    private static string RecoveryKey(string prefix, string key) =>
+    private bool IsActivation()
+    {
+        var path = new PathString(Request.Path.Value?.TrimEnd('/'));
+        return path == "/account/activate" || path == "/account/complete-activation";
+    }
+
+    private string RecoveryKey(string prefix, string key) =>
+        IsActivation() ? "Activation" + key :
         RecoveryAudience(prefix) == AccountAudience.Public ? "Public" + key : key;
 
     private RateLimitLease AttemptRecoveryByIp(string prefix)
@@ -199,6 +267,36 @@ public sealed class CredentialController(
         return RedirectToAction("Login", "Account");
     }
 
+    [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
+    [HttpGet("public/change-email")]
+    public IActionResult PublicChangeEmail([FromServices] IAntiforgery antiforgery, string? subject = null)
+    {
+        if (CredentialPanelRequest) return ChangeEmail(antiforgery);
+        if (!MatchesPublicCredentialSubject(subject)) return Conflict();
+        Response.Headers.CacheControl = "no-store";
+        return View(nameof(ChangeEmail), new ChangeEmailViewModel { TargetSubject = subject });
+    }
+
+    [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
+    [HttpPost("public/change-email")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> PublicChangeEmail(ChangeEmailViewModel model, CancellationToken cancellationToken)
+        => CredentialPanelRequest || MatchesPublicCredentialSubject(model.TargetSubject)
+            ? BeginEmailChangeAsync(model, LoginSessionService.PublicScheme, cancellationToken)
+            : Task.FromResult<IActionResult>(Conflict());
+
+    [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
+    [HttpPost("public/confirm-email-change")]
+    [ValidateAntiForgeryToken]
+    public Task<IActionResult> PublicConfirmEmailChange(ConfirmEmailChangeViewModel model, CancellationToken cancellationToken)
+        => CredentialPanelRequest || MatchesPublicCredentialSubject(model.TargetSubject)
+            ? CompleteEmailChangeAsync(model, LoginSessionService.PublicScheme, cancellationToken)
+            : Task.FromResult<IActionResult>(Conflict());
+
+    private bool MatchesPublicCredentialSubject(string? subject)
+        => !string.IsNullOrEmpty(subject)
+            && string.Equals(User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, subject, StringComparison.Ordinal);
+
     [Authorize]
     [HttpGet("change-email")]
     public IActionResult ChangeEmail([FromServices] IAntiforgery antiforgery, string? returnUrl = null)
@@ -212,7 +310,11 @@ public sealed class CredentialController(
     [Authorize]
     [HttpPost("change-email")]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> ChangeEmail(ChangeEmailViewModel model, CancellationToken cancellationToken)
+    public Task<IActionResult> ChangeEmail(ChangeEmailViewModel model, CancellationToken cancellationToken)
+        => BeginEmailChangeAsync(model, LoginSessionService.Scheme, cancellationToken);
+
+    private async Task<IActionResult> BeginEmailChangeAsync(
+        ChangeEmailViewModel model, string scheme, CancellationToken cancellationToken)
     {
         if (!ModelState.IsValid) return CredentialPanelError(model, "invalid_input");
         var user = await userManager.GetUserAsync(User);
@@ -225,6 +327,16 @@ public sealed class CredentialController(
         var outcome = await verification.BeginEmailChangeAsync(check.User!.Id, model.NewEmail, cancellationToken);
         if (!outcome.Succeeded) return CredentialPanelError(model, "email_unavailable", "无法变更邮箱，请检查目标地址。");
         if (CredentialPanelRequest) return NoContent();
+        if (scheme == LoginSessionService.PublicScheme)
+        {
+            Response.Headers.CacheControl = "no-store";
+            ModelState.Clear();
+            return View(nameof(ConfirmEmailChange), new ConfirmEmailChangeViewModel
+            {
+                NewEmail = model.NewEmail.Trim(),
+                TargetSubject = user.Id,
+            });
+        }
         TempData["PendingEmail"] = model.NewEmail;
         TempData["ReturnUrl"] = NormalizeLocalReturnUrl(model.ReturnUrl);
         return RedirectToAction(nameof(ConfirmEmailChange));
@@ -242,8 +354,12 @@ public sealed class CredentialController(
     [Authorize]
     [HttpPost("confirm-email-change")]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> ConfirmEmailChange(
+    public Task<IActionResult> ConfirmEmailChange(
         ConfirmEmailChangeViewModel model, CancellationToken cancellationToken)
+        => CompleteEmailChangeAsync(model, LoginSessionService.Scheme, cancellationToken);
+
+    private async Task<IActionResult> CompleteEmailChangeAsync(
+        ConfirmEmailChangeViewModel model, string scheme, CancellationToken cancellationToken)
     {
         if (!ModelState.IsValid) return CredentialPanelError(model, "invalid_input");
         var user = await userManager.GetUserAsync(User);
@@ -252,11 +368,11 @@ public sealed class CredentialController(
             return StatusCode(409, new { error = "session_changed" });
         var oldEmail = user.Email;
         var outcome = await verification.ConsumeEmailChangeAsync(
-            user.Id, model.NewEmail, model.Token, cancellationToken);
+            user.Id, model.NewEmail, model.Token, cancellationToken,
+            beforeCommit: (userId, token) =>
+                sessionSecurity.RevokeUserAuthorizationsAsync(userId, cancellationToken: token));
         if (!outcome.Succeeded) return CredentialPanelError(model, "token_invalid", "令牌错误、已使用或已过期。");
-        // Verification has committed the credential change. A closed tab cannot cancel revocation.
-        await sessionSecurity.RevokeUserAuthorizationsAsync(user.Id, cancellationToken: CancellationToken.None);
-        await signInManager.SignOutAsync(HttpContext);
+        await signInManager.SignOutAsync(HttpContext, scheme);
         if (!string.IsNullOrWhiteSpace(oldEmail))
         {
             try { await emailSender.SendEmailChangeNoticeAsync(oldEmail, cancellationToken); }
@@ -265,7 +381,13 @@ public sealed class CredentialController(
                 logger.LogError(exception, "旧邮箱变更通知发送失败 userId={UserId}", user.Id);
             }
         }
-        return CredentialPanelRequest ? NoContent() : Redirect(NormalizeLocalReturnUrl(model.ReturnUrl));
+        if (CredentialPanelRequest) return NoContent();
+        if (scheme == LoginSessionService.PublicScheme)
+        {
+            Response.Headers.CacheControl = "no-store";
+            return View("PublicEmailChanged");
+        }
+        return Redirect(NormalizeLocalReturnUrl(model.ReturnUrl));
     }
 
     // Me and the legacy pages use the same credential actions and antiforgery policy.
@@ -276,7 +398,17 @@ public sealed class CredentialController(
             && values.Count == 1 && string.Equals(values[0], userId, StringComparison.Ordinal);
 
     private IActionResult CredentialPanelError(object model, string code, string? message = null)
-        => CredentialPanelRequest ? BadRequest(new { error = code }) : message is null ? View(model) : ViewWithError(model, message);
+    {
+        if (CredentialPanelRequest) return BadRequest(new { error = code });
+        if (message is not null) ModelState.AddModelError(string.Empty, message);
+
+        return model switch
+        {
+            ChangeEmailViewModel => View(nameof(ChangeEmail), model),
+            ConfirmEmailChangeViewModel => View(nameof(ConfirmEmailChange), model),
+            _ => View(model),
+        };
+    }
 
     [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
     [HttpGet("public/change-password")]

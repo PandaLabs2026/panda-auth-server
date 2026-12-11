@@ -34,6 +34,8 @@ public sealed class AuthorizationController(
     TimeProvider clock,
     LoginMfaChallengeService? challenges = null) : Controller
 {
+    internal const string SuppressLegacyNameKey = "Profile:SuppressLegacyOidcName";
+
     [HttpGet("authorize")]
     // 不挂 [Authorize]：它会在动作前抢先把未认证请求 302 到登录页，使 prompt=none 无法按 OIDC
     // 以 error=login_required 回 redirect_uri。认证改为动作内手动 AuthenticateAsync，
@@ -368,7 +370,10 @@ public sealed class AuthorizationController(
             return UserinfoError(Errors.InvalidToken);
         }
         var presenters = principal.GetPresenters();
-        if (presenters.Contains(FirstPartyClients.OasisWeb, StringComparer.Ordinal)
+        var config = HttpContext.RequestServices.GetService<IConfiguration>();
+        var currentEmailClient = presenters.Any(presenter =>
+            IncludesClient(config?["Profile:CurrentVerifiedEmailClients"], presenter));
+        if ((currentEmailClient || presenters.Contains(FirstPartyClients.OasisWeb, StringComparer.Ordinal))
             && (presenters.Length != 1 || !AccountSecurityVersion.Matches(principal, user)))
             return UserinfoError(Errors.InvalidToken);
         var response = new Dictionary<string, object?>
@@ -377,23 +382,25 @@ public sealed class AuthorizationController(
         };
 
         var name = principal.GetClaim(Claims.Name);
-        if (principal.HasScope(Scopes.Profile) && !string.IsNullOrEmpty(name))
+        if (config?.GetValue<bool>(SuppressLegacyNameKey) != true && principal.HasScope(Scopes.Profile) && !string.IsNullOrEmpty(name))
         {
             response[Claims.Name] = name;
         }
 
         if (principal.HasScope(Scopes.Email))
         {
-            var email = principal.GetClaim(Claims.Email);
+            var email = currentEmailClient
+                ? (user.EmailConfirmed ? user.Email : null)
+                : principal.GetClaim(Claims.Email);
             if (!string.IsNullOrEmpty(email))
             {
                 response[Claims.Email] = email;
+                if (currentEmailClient) response[Claims.EmailVerified] = true;
             }
         }
 
         if (principal.HasScope(Scopes.Profile) && presenters.Length == 1)
         {
-            var config = HttpContext.RequestServices.GetService<IConfiguration>();
             var presenter = presenters[0];
             if (IncludesClient(config?["Profile:AccountPresentationClients"], presenter))
             {
@@ -424,7 +431,7 @@ public sealed class AuthorizationController(
     {
         var scheme = LoginSessionService.Scheme;
         string? hintedSid = null;
-        if (HttpContext.GetOpenIddictServerRequest() is not null)
+        if (HttpContext.GetOpenIddictServerRequest() is { } request)
         {
             var protocol = await HttpContext.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
             if (protocol.Succeeded && protocol.Principal?.GetClaim(Claims.Subject) is { Length: > 0 } subject)
@@ -434,6 +441,14 @@ public sealed class AuthorizationController(
                     account is { Audience: AccountAudience.Public })
                     scheme = LoginSessionService.PublicScheme;
                 hintedSid = protocol.Principal.FindFirstValue(PandaAuthClaims.SsoSessionId);
+            }
+            else if (string.IsNullOrEmpty(request.IdTokenHint) &&
+                     !string.IsNullOrEmpty(request.PostLogoutRedirectUri) &&
+                     await HttpContext.RequestServices.GetRequiredService<AccountAdmission>()
+                         .ResolveAsync(request.ClientId, HttpContext.RequestAborted) == AccountAudience.Public)
+            {
+                // OpenIddict has validated the client's registered end-session redirect.
+                scheme = LoginSessionService.PublicScheme;
             }
 
             if (Guid.TryParseExact(hintedSid, "N", out _) &&
@@ -486,7 +501,9 @@ public sealed class AuthorizationController(
             identity.AddClaim(AccountAdmission.PlatformVersionClaim(user));
         identity.AddClaim(new Claim(PandaAuthClaims.SecurityVersion,
             mfaSource!.FindFirstValue(PandaAuthClaims.SecurityVersion)!));
-        identity.AddClaim(new Claim(Claims.Name, user.UserName ?? user.Id));
+        // Keep the legacy human claim during consumer migration. Protocol identity is always sub.
+        if (HttpContext.RequestServices?.GetService<IConfiguration>()?.GetValue<bool>(SuppressLegacyNameKey) != true)
+            identity.AddClaim(new Claim(Claims.Name, user.UserName ?? user.Id));
         // 人类主体事实（subject_type=human + 标准 auth_time 整秒）经 FleetHumanPrincipalClaims 从
         // 受信登录凭据继承；缺失/畸形/重复即抛出（上层转 invalid grant），绝不回退合成 "now"。
         identity.AddClaims(FleetHumanPrincipalClaims.Build(mfaSource, authenticationTimeClaim));

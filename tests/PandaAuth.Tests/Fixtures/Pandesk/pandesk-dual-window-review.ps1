@@ -89,7 +89,7 @@ function Write-Field([string]$Name, [string]$Value, [switch]$AlreadyFocused) {
         throw "The isolated Pandesk field could not be selected: $Name"
     }
     Start-Sleep -Milliseconds 240
-    if ($Name -eq '账号') {
+    if ($Name -eq $identifierLabel) {
         $field = Wait-Control $Name
         $valuePattern = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
         $valuePattern.SetValue($Value)
@@ -121,9 +121,13 @@ function Save-PandeskWindow([string]$Name) {
     } finally { $bitmap.Dispose() }
 }
 
+$emailLogin = $env:PANDESK_REVIEW_EMAIL_LOGIN -eq '1'
+$identifierLabel = if ($emailLogin) { '邮箱' } else { '账号' }
+$identifier = if ($emailLogin) { 'security-admin@example.test' } else { 'security-admin' }
+
 function Submit-Password([string]$Organization, [switch]$WrongPassword) {
     Invoke-Control "Pandesk 联调组织 $Organization"
-    Write-Field '账号' 'security-admin'
+    Write-Field $identifierLabel $identifier
     Press-AuthKey 0x0d
     $password = $passwords[$Organization]
     if ($WrongPassword) { $password += '-wrong' }
@@ -152,12 +156,12 @@ function Check-LateChallenge {
         Wait-Phase 'delay-held'
         Press-AuthKey 0x1b
         Invoke-Control 'Pandesk 联调组织 B'
-        [void](Wait-Control '账号')
+        [void](Wait-Control $identifierLabel)
     } finally {
         New-Item -ItemType File -Path (Join-Path $EvidenceDirectory 'delay-release') | Out-Null
     }
     Wait-Phase 'delay-cancelled'
-    $field = Wait-Control '账号'
+    $field = Wait-Control $identifierLabel
     $value = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
     if ($value) { throw 'A delayed challenge changed the fresh account field in organization B.' }
     [void](Wait-Control '继续')
@@ -223,7 +227,7 @@ try {
     if ($Scenario -eq 'TrustMismatch') {
         Submit-Password A
         [void](Wait-Control '无法完成安全登录。请检查本机联调服务后重试。')
-        $account = (Wait-Control '账号').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+        $account = (Wait-Control $identifierLabel).GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
         $account.SetValue('')
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         while ($account.Current.Value) {

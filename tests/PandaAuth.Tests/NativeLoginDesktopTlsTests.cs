@@ -32,7 +32,7 @@ public sealed class NativeLoginDesktopTlsTests
             configure: services => services.AddLogging(logging => logging.AddSimpleConsole()
                 .AddFilter((category, level) => category?.StartsWith("Microsoft.AspNetCore.Server.Kestrel", StringComparison.Ordinal) == true
                     && level >= LogLevel.Debug)),
-            settings: NativeLoginRouteTests.Settings(),
+            settings: DesktopSettings(),
             configureHost: factory => factory.UseKestrel(options => options.Listen(IPAddress.Loopback, 0, listener => listener.UseHttps(server))));
         await NativeLoginRouteTests.RegisterAsync(fixture, NativeLoginRouteTests.ClientId);
         await fixture.EnableTotpAsync();
@@ -76,10 +76,10 @@ public sealed class NativeLoginDesktopTlsTests
         using var secondServer = ImportForSchannel(secondGenerated);
         await using var first = await SecurityProtocolFixture.CreateAsync(
             configure: delay is null ? null : services => services.AddSingleton<IStartupFilter>(delay),
-            settings: NativeLoginRouteTests.Settings(),
+            settings: DesktopSettings(),
             configureHost: factory => factory.UseKestrel(options => options.Listen(IPAddress.Loopback, 0, listener => listener.UseHttps(firstServer))));
         await using var second = await SecurityProtocolFixture.CreateAsync(
-            settings: NativeLoginRouteTests.Settings(secondTenant),
+            settings: DesktopSettings(secondTenant),
             configureHost: factory => factory.UseKestrel(options => options.Listen(IPAddress.Loopback, 0, listener => listener.UseHttps(secondServer))));
         Assert.NotEqual(first.UserId, second.UserId);
         await NativeLoginRouteTests.RegisterAsync(first, NativeLoginRouteTests.ClientId);
@@ -186,6 +186,10 @@ public sealed class NativeLoginDesktopTlsTests
                      app.Id.ToString(CultureInfo.InvariantCulture), evidenceDirectory, scenario })
             start.ArgumentList.Add(arg);
         start.Environment.Remove("PANDA_AUTH_TEST_POSTGRES");
+        if (DesktopSettings().ContainsKey("Auth:EmailLogin:NativeClients"))
+            start.Environment["PANDESK_REVIEW_EMAIL_LOGIN"] = "1";
+        else
+            start.Environment.Remove("PANDESK_REVIEW_EMAIL_LOGIN");
         start.Environment["PANDESK_REVIEW_PASSWORD_A"] = first.AdminPassword;
         start.Environment["PANDESK_REVIEW_PASSWORD_B"] = second.AdminPassword;
         start.Environment["PANDESK_REVIEW_SEED_A"] = Convert.ToBase64String(firstSeed);
@@ -315,6 +319,14 @@ public sealed class NativeLoginDesktopTlsTests
         Assert.Equal(Uri.UriSchemeHttps, endpoint.Scheme);
         Assert.Equal("127.0.0.1", endpoint.Host);
         return endpoint.Port;
+    }
+
+    private static Dictionary<string, string> DesktopSettings(string tenant = "t9876")
+    {
+        var settings = NativeLoginRouteTests.Settings(tenant);
+        if (Environment.GetEnvironmentVariable("PANDESK_TEST_EMAIL_LOGIN") == "1")
+            settings["Auth:EmailLogin:NativeClients"] = NativeLoginRouteTests.ClientId;
+        return settings;
     }
 
     private static ProcessStartInfo CreateDesktopTest(string test)

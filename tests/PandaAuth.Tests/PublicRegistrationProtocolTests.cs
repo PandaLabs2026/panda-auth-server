@@ -13,6 +13,7 @@ using Microsoft.Extensions.Hosting;
 using Npgsql;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Configuration;
+using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Infrastructure.Messaging;
 using PandaAuth.Server.Infrastructure.Security;
@@ -41,6 +42,45 @@ public sealed class PublicRegistrationProtocolTests
         Assert.Equal("first-registration@example.test", mail.Address);
         await Issue("second-registration@example.test");
         Assert.Equal("first-registration@example.test", mail.Address);
+    }
+
+    [PostgresTheory]
+    [InlineData("another+account@example.test", true)]
+    [InlineData("public!account@example.test", false)]
+    public async Task Email_registration_is_independent_of_the_legacy_username(string address, bool seedCollision)
+    {
+        const string enabled = "Auth:EmailLogin:PublicEnabled";
+        const string password = "Synthetic!Password7890";
+        var mail = new RegistrationMail();
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
+        {
+            services.RemoveAll<IEmailSender>();
+            services.AddSingleton<IEmailSender>(mail);
+            services.RemoveAll<IPwnedPasswordChecker>();
+            services.AddSingleton<IPwnedPasswordChecker>(new StubPwnedChecker());
+        });
+        using var scope = fixture.Host.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var users = services.GetRequiredService<UserService>();
+        var other = new PandaUser { UserName = seedCollision ? address : "registration-test-user" };
+        Assert.True((await users.CreateAsync(other, password)).Succeeded);
+
+        var configuration = services.GetRequiredService<IConfiguration>();
+        var registration = services.GetRequiredService<PublicRegistrationService>();
+        configuration[enabled] = "true";
+        var transaction = Guid.NewGuid();
+        var challenge = await registration.BeginAsync(transaction, address, default);
+        Assert.Equal(address, mail.Address);
+        Assert.NotNull(mail.Proof);
+
+        configuration[enabled] = "false";
+        Assert.Null(await registration.CompleteAsync(transaction, challenge, mail.Proof, password, default));
+        configuration[enabled] = "true";
+        var account = Assert.IsType<PandaUser>(await registration.CompleteAsync(transaction, challenge, mail.Proof, password, default));
+        Assert.Equal(address, account.Email);
+        Assert.Equal(AccountEmailLogin.CompatibilityUserName(account), account.UserName);
+        Assert.True(account.EmailConfirmed);
+        Assert.NotEqual(other.Id, account.Id);
     }
 
     [PostgresTheory]

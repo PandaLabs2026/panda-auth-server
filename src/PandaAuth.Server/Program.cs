@@ -135,6 +135,15 @@ static async Task RunServerAsync(string[] args)
         return;
     }
 
+    if (args.Contains(EmailLoginReadinessCommand.Name, StringComparer.Ordinal))
+    {
+        Environment.ExitCode = args.Length == 1
+            ? await EmailLoginReadinessCommand.RunAsync(
+                Environment.GetEnvironmentVariable("PANDA_AUTH_EMAIL_LOGIN_AUDIT_CONNECTION"), Console.Out)
+            : 1;
+        return;
+    }
+
     if (OperationalCommand.IsRequested(args))
     {
         var commandBuilder = WebApplication.CreateBuilder([]);
