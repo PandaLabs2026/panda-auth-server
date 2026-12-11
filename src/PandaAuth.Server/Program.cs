@@ -531,11 +531,13 @@ static async Task RunServerAsync(string[] args)
     builder.Services.AddTransient<IStartupFilter, PandaAuth.Server.Features.Authorization.UserinfoHeadersStartupFilter>();
     var app = builder.Build();
 
+    // Keep discovery and authorization protocol authentication before the endpoint pipeline.
+    app.UseAuthentication();
+
     // Legacy host-network runtime trusts loopback. Tenant bridge runtime replaces that list with its exact Docker gateway.
     // ForwardLimit=1 only consumes the immediate Caddy hop; a sibling container on the same /24 remains untrusted.
     //
-    // ⚠️ 本注册只覆盖「管线末端」的端点（控制器、静态文件等）。最小托管会把 UseAuthentication()
-    //    自动插到管线最前端，而 OpenIddict 的 discovery / connect 端点由认证中间件提供——它们在本行
+    // ⚠️ 本注册只覆盖「管线末端」的端点（控制器、静态文件等）。UseAuthentication() 仍显式位于管线最前端，而 OpenIddict 的 discovery / connect 端点由认证中间件提供——它们在本行
     //    之前就已处理请求，因此这里还原不了它们的 Scheme。这些端点依赖 compose 中的宿主级
     //    ASPNETCORE_FORWARDEDHEADERS_ENABLED=true（更靠前，默认策略同为「仅信任回环 + ForwardLimit=1」）。
     //    2026-09-16 实测：删掉该环境变量后，公网 discovery 的 authorization_endpoint 退化为 http://。
@@ -555,6 +557,8 @@ static async Task RunServerAsync(string[] args)
         }
         await next(context);
     });
+    // The hosted route must select its ticket-bound browser session before endpoint authorization.
+    app.UseAuthorization();
 
     // 品牌静态资源（wwwroot/brand/：登录页 favicon 与 mark），安全头之后挂载使 CSP 等头部同样覆盖静态响应。
     app.UseStaticFiles();
