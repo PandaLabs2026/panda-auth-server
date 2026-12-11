@@ -136,7 +136,7 @@ app.MapGet(root + "/challenge", async (HttpContext context, AccountShell shell) 
     var section = context.Request.Query["section"];
     var landing = section.Count == 1 && section[0] is "users" or "roles" or "clients" or "audit"
         ? section[0] : "users";
-    var state = new AuthenticationProperties { RedirectUri = root + "/" + landing };
+    var state = new AuthenticationProperties { RedirectUri = root + "/" + landing + PageQuery(context.Request, landing) };
     state.Items[shellProperty] = binding.Session;
     state.Items[shellSubjectProperty] = binding.Subject;
     return Results.Challenge(state, [oidcScheme]);
@@ -150,10 +150,8 @@ app.MapGet(api + "/{section}", async (string section, HttpContext context, Accou
     var lookup = await shell.ReadAsync(context);
     if (lookup.Binding is null) return Results.StatusCode(lookup.Status);
     if (!Matches(ticket.Properties, ticket.Principal, lookup.Binding)) return Results.StatusCode(403);
-    if (section is "users" or "clients" or "audit" && context.Request.Query["page"] is { Count: 1 } index
-        && int.TryParse(index[0], out var page) && page is >= 1 and <= 10000)
-        upstream += $"?page={page}";
-    var response = await QueryAuthAsync(context, upstream, ticket.Properties?.GetTokenValue("access_token"));
+    var response = await QueryAuthAsync(context, upstream + PageQuery(context.Request, section),
+        ticket.Properties?.GetTokenValue("access_token"));
     if (response.Status != StatusCodes.Status200OK) return Results.StatusCode(response.Status);
     var confirmed = await shell.ReadAsync(context);
     if (confirmed.Binding is null) return Results.StatusCode(confirmed.Status);
@@ -176,6 +174,11 @@ void AddBackend(string name, Uri origin)
 static bool Matches(AuthenticationProperties? state, ClaimsPrincipal? principal, ShellBinding? shell) =>
     shell is not null && shell.Session == state?.GetString(shellProperty)
         && shell.Subject == state.GetString(shellSubjectProperty) && shell.Subject == principal?.FindFirstValue("sub");
+
+static string PageQuery(HttpRequest request, string? section) =>
+    section is "users" or "clients" or "audit" && request.Query["page"] is { Count: 1 } index
+        && int.TryParse(index[0], out var page) && page is >= 1 and <= 10000
+        ? "?page=" + page.ToString(System.Globalization.CultureInfo.InvariantCulture) : "";
 
 static async Task<(int Status, byte[]? Body)> QueryAuthAsync(HttpContext context, string path, string? token)
 {
