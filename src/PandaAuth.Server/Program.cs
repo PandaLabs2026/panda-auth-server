@@ -592,6 +592,7 @@ static async Task RunServerAsync(string[] args)
     }
 
     app.MapControllers();
+    ProvisioningDirectory.Map(app);
     if (nativeLogin is not null) NativeLoginRoute.Map(app);
     app.MapHealthChecks("/healthz");
 

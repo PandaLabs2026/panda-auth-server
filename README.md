@@ -103,3 +103,9 @@ Run the server with `--register-machine-only` under the deployment's migration i
 | `Scope` | A dedicated dotted read scope such as `example.directory.read`. |
 
 The command checks the database schema, takes the migration lease and creates the scope and two clients in one transaction. Repeating an identical registration verifies the existing records and credentials. Conflicting or pre-existing registrations cause the command to fail. After registration, verify token issuance and introspection against the running issuer through the deployment's normal adoption process.
+
+### Organization provisioning identity boundary
+
+The optional HTTPS-only `POST /internal/v1/provisioning/resolve` route requires separate `ProvisioningDirectory:AccountToken` and `ProvisioningDirectory:OasisToken` service credentials. Leave both unset to disable it. Keep the route on the trusted service network. Account may submit one exact verified email or accountId. Oasis may submit accountId only. The response contains the verified accountId, email and displayName. No credentials, client registrations or role grants are created. An absent public Oasis client fails closed.
+
+Only the current human platform principal for `panda-account-admin-web` can receive `provisioning_mfa=true` from UserInfo. Verification expires after ten minutes. The BFF checks UserInfo per request and Account Server separately checks the provision grant.
