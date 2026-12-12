@@ -25,6 +25,29 @@ namespace PandaAuth.Tests;
 /// </summary>
 public class AuthorizationUserinfoTests
 {
+    [Theory]
+    [InlineData("panda-account-admin-web", 30, true)]
+    [InlineData("panda-account-admin-web", 601, false)]
+    [InlineData("panda-account-admin-web", -120, false)]
+    [InlineData("panda-account-web", 30, false)]
+    public async Task Recent_verification_only_for_current_account_admin(string client, int age, bool expected)
+    {
+        var principal = CreateAccessTokenPrincipal([], [Scopes.OpenId]);
+        principal.SetPresenters([client]);
+        var identity = Assert.IsType<ClaimsIdentity>(principal.Identity);
+        identity.AddClaims([
+            new Claim(PandaAuthClaims.SubjectType, PandaAuthClaims.SubjectTypes.Human),
+            new Claim(PandaAuthClaims.SecurityVersion, AccountSecurityVersion.From(new PandaUser
+                { Id = "user-1", SecurityStamp = "userinfo-test-stamp" })),
+            new Claim("amr", "totp"),
+            new Claim("panda_mfa_at", DateTimeOffset.UtcNow.AddSeconds(-age).ToUnixTimeSeconds().ToString())
+        ]);
+        var result = Assert.IsType<OkObjectResult>(await InvokeResultAsync(principal));
+        var claims = Assert.IsType<Dictionary<string, object?>>(result.Value);
+        Assert.Equal(expected, claims.ContainsKey("provisioning_mfa"));
+        if (expected) Assert.Equal(true, claims["provisioning_mfa"]);
+    }
+
     [Fact]
     public async Task Oasis_ticket_with_missing_current_security_version_is_rejected()
     {

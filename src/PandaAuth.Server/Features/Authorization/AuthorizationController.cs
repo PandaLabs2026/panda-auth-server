@@ -381,6 +381,16 @@ public sealed class AuthorizationController(
             [Claims.Subject] = subjects[0].Value,
         };
 
+        // A positive, short-lived fact for the platform BFF only. This carries no business grant.
+        if (presenters.Length == 1 && presenters[0] == "panda-account-admin-web" &&
+            tenantContextAccessor.Current is null && subjectTypes.Length == 1 &&
+            user.Audience == AccountAudience.Platform && !principal.HasClaim(AccountAdmission.PublicLoginContextClaim, "true") &&
+            AccountAdmission.MatchesPlatformVersion(user, principal) && AccountSecurityVersion.Matches(principal, user) &&
+            (!user.LockoutEnabled || user.LockoutEnd is null || user.LockoutEnd <= clock.GetUtcNow()) &&
+            principal.FindAll(MfaClaimTypes.VerifiedAt).Count() == 1 &&
+            RecentMfaRequirement.HasValidMfa(principal, clock.GetUtcNow(), TimeSpan.FromMinutes(10)))
+            response["provisioning_mfa"] = true;
+
         var name = principal.GetClaim(Claims.Name);
         if (config?.GetValue<bool>(SuppressLegacyNameKey) != true && principal.HasScope(Scopes.Profile) && !string.IsNullOrEmpty(name))
         {
