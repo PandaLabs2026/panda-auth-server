@@ -135,7 +135,9 @@ try {
       await clickLabel('核对开通信息');
       await clickLabel('确认开通');
       await waitFor(() => evaluate('document.body.innerText.includes("已开通") || document.body.innerText.includes("待对账")'), 'opening receipt');
-      if (await evaluate('document.body.innerText.includes("待对账")')) {
+      const pending = await evaluate('document.body.innerText.includes("待对账")');
+      if (name === 'alpha') assert(pending, 'first activation must fail before reconciliation');
+      if (pending) {
         const operation = await evaluate('document.body.innerText.match(/操作号 ([a-f0-9-]{36})/)?.[1]');
         assert(operation);
         await clickLabel('核对并重试');
