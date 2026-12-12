@@ -108,3 +108,9 @@ The command checks the database schema, takes the migration lease and creates th
 The optional HTTPS-only `POST /internal/v1/provisioning/resolve` route requires separate `ProvisioningDirectory:AccountToken` and `ProvisioningDirectory:OasisToken` service credentials. Leave both unset to disable it. Keep the route on the trusted service network. Account may submit one exact verified email or accountId. Oasis may submit accountId only. The response contains the verified accountId, email and displayName. No credentials, client registrations or role grants are created. An absent public Oasis client fails closed.
 
 Only the current human platform principal for `panda-account-admin-web` can receive `provisioning_mfa=true` from UserInfo. Verification expires after ten minutes. The BFF checks UserInfo per request and Account Server separately checks the provision grant.
+
+### Organization opening on isolated PostgreSQL
+
+Build the sibling Account Server and Account Admin (including frontend assets) in Debug, then build `tests/PandaAuth.Tests` with both `-p:PandaAccountBrowserJoint=true` and `-p:OrganizationJoint=true`. The latter includes the sibling Oasis Server and its test fixture. Use the normal isolated PandaAuth PostgreSQL test settings, an owner-only absolute `TMPDIR`, `JOINT_PG_BIN` pointing to PostgreSQL 19 binaries, Node with WebSocket support and `PANDA_ACCOUNT_TEST_CHROMIUM`. Run `bash tests/PandaAuth.Tests/Fixtures/PandaAccount/run-organizations.sh` as an unprivileged user.
+
+The test starts private socket-only Account and Oasis clusters, registers synthetic identities in the Auth test boundary and uses a loopback browser gateway for authorization code login and TOTP. It verifies two distinct administrator and tenant mappings, the platform actor and two completed Account operations. The internal bridge passes requests directly to the test hosts. This profile never needs production client registrations or service credentials.
