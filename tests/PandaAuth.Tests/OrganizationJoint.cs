@@ -62,6 +62,7 @@ public sealed partial class PandaAccountBrowserJointTests
         private readonly WebApplicationFactory<OasisHost::Program> oasis;
         private readonly NpgsqlConnection database;
         private readonly HttpMessageInvoker product;
+        private bool observedRollback;
         private OrganizationBridge(WebApplication app, WebApplicationFactory<OasisHost::Program> server,
             NpgsqlConnection db)
         {
@@ -111,6 +112,23 @@ public sealed partial class PandaAccountBrowserJointTests
             await install.ExecuteNonQueryAsync();
             await scope.ServiceProvider.GetRequiredService<IApplicationRepository>().AddAsync(
                 new Application(Guid.NewGuid(), "Sales", "sales", builtInAppKey: BuiltInAppKeys.SalesWorkbench, isBuiltIn: true));
+            // Sequence advancement survives rollback. Fail exactly once at the final insert,
+            // after proving that the transaction already contains the first membership.
+            install.CommandText = """
+                CREATE SEQUENCE activation_attempt;
+                CREATE FUNCTION fail_activation_once() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF EXISTS (SELECT FROM tenantmember WHERE tenant_id = NEW.tenant_id)
+                       AND EXISTS (SELECT FROM organization_opening WHERE tenant_id = NEW.tenant_id)
+                       AND nextval('activation_attempt') = 1 THEN
+                        RAISE EXCEPTION 'simulated activation failure';
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER activation_failure BEFORE INSERT ON tenant_app_enablement
+                    FOR EACH ROW EXECUTE FUNCTION fail_activation_once();
+                """;
+            await install.ExecuteNonQueryAsync();
             var builder = WebApplication.CreateBuilder();
             builder.Logging.ClearProviders();
             builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, int.Parse(Required("JOINT_PORT"))));
@@ -120,6 +138,16 @@ public sealed partial class PandaAccountBrowserJointTests
                 bool directory = ctx.Request.Path == "/internal/v1/provisioning/resolve";
                 if (!directory && !ctx.Request.Path.StartsWithSegments("/v1/provisioning")) { ctx.Response.StatusCode = 404; return; }
                 ctx.Request.Host = new HostString(directory ? "auth.pandacloud.cc" : "oasis.pandacloud.cc");
+                if (!result.observedRollback && ctx.Request.Path.StartsWithSegments("/v1/provisioning/operations"))
+                {
+                    await using var check = db.CreateCommand();
+                    check.CommandText = """
+                        SELECT is_called AND last_value = 1 AND NOT EXISTS (SELECT FROM tenant)
+                            AND NOT EXISTS (SELECT FROM tenantmember) AND NOT EXISTS (SELECT FROM organization_opening)
+                            AND NOT EXISTS (SELECT FROM tenant_app_enablement) FROM activation_attempt
+                        """;
+                    result.observedRollback = await check.ExecuteScalarAsync(ctx.RequestAborted) is true;
+                }
                 await RelayAsync(ctx, directory ? transport : result.product);
             });
             // Resolve the real product endpoint before starting the timed browser journey.
@@ -134,6 +162,7 @@ public sealed partial class PandaAccountBrowserJointTests
 
         internal void Verify()
         {
+            Assert.True(observedRollback, "Expected an empty product store on the first reconciliation.");
             using var cmd = database.CreateCommand();
             cmd.CommandText = "SELECT count(DISTINCT tenant_id), count(DISTINCT administrator_id), count(DISTINCT organization_id), count(*) FROM organization_opening WHERE operator_subject = @actor";
             cmd.Parameters.AddWithValue("actor", OperatorSubject);
