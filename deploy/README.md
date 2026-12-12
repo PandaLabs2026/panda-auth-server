@@ -2,6 +2,22 @@
 
 生产编排不属于本公开产品仓；本目录只保存 Server 专属脚本和迁移说明。生产发布、反向代理和宿主机探活由各自的运维流程另行提供，不能从本文件推断社区用户拥有生产权限。
 
+## Account 身份工作区
+
+`platform-hosted-security` 镜像包含独立进程 `dotnet /app/identity-workspace/PandaAuth.IdentityWorkspace.dll`。它由新增的受保护回环运行配置启用。PandaAuth Server 的默认入口继续运行签发方。
+
+精确路由是 `/admin/identity/challenge`、`/admin/identity/callback/login/pandaauth`、`/admin/identity/healthz` 和 `/admin/api/identity/{section}`。其余 `/admin/identity` 页面由 Account Admin 提供。工作区使用独立密钥目录和会话 Cookie，经回环读取 Account 外壳会话，并使用 `admin-web` 取得自己的管理授权。服务端响应受 PandaAuth 既有管理资源权限约束。
+
+当前接入范围是用户、角色、客户端和管理审计的只读列表。身份管理凭据按配置拥有方流程交付。发布前需独立批准精确回调、回源和运行配置，并联调账号匹配、角色边界、会话撤回及回退。敏感写入和退役各按统一账户中心验收条件办理。
+
+工作区在私有回环接收 `POST /internal/identity/shell-revocations/{instance}`。端点要求现有外壳专用凭据，不能通过浏览器访问。处理时清除同一次外壳登录关联的工作区票据和挂起的角色确认，拒绝重新存入已撤销外壳的票据。Account 持久化待确认记录并负责重试；签发方共享退出继续由现有 `/connect/logout` 处理。
+
+敏感操作的候选交接从回环端点 `POST /admin-api/hosted-actions` 发起。它要求现有管理授权和专用 `IdentityWorkspace:ActionChannelSecret`，封存动作、目标、角色集合、操作者、签发方会话、Account 外壳会话及回程状态。签发方在 `/account/security/admin-action` 显示封存的动作与目标，从同一登录会话复核 MFA 并记录审计。浏览器回程只携带回程状态和一次性确认编号，管理授权由同一身份与外壳会话经回环接口领取。
+
+在签发方和工作区均供应专用凭据后，候选工作区提供 `/admin/api/identity/actions/csrf`、`/admin/api/identity/actions/user-roles`、`/admin/api/identity/actions/client-secret` 和 `/admin/api/identity/actions/complete`。写入请求检查精确 Origin 和防伪令牌。工作区收到授权后重查外壳会话，并通过 PandaAuth 既有角色接口提交确认过的角色集合。浏览器获得完成状态与确认审计引用。挂起的确认最多保存五分钟，工作区重启后需重新发起。
+
+客户端密钥轮换在需授权的回环端点 `/admin-api/hosted-actions/rotate` 执行。轮换复用已有的保留客户端限制、哈希更新、令牌撤销和审计。当前事务只保存加密的短时领取记录，Account 工作区收到 PandaAuth 领取地址。操作人回到原签发方登录会话后可领取一次，未领取的记录在两分钟后失效。
+
 > MVC 注册、迁移时 OpenIddict Core 注册、Seed.Enabled 语义和首次签名密钥装配已在一次性 PostgreSQL 18 实例上验证：空库迁移、运行账号启动、健康检查和登录视图均可复现。**注意**：下面「数据库与权限」一节里 `signing_keys` 的权限收紧，要在**已迁移的库**上重跑一次本脚本才生效。
 
 ## 数据库与权限

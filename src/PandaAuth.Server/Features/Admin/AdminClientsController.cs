@@ -273,20 +273,28 @@ public sealed class AdminClientsController(
         {
             return grantDenied;
         }
+        return await RotateAuthorizedAsync(this, applications, audit, securityEvents, logger, tokenRevoker, clientId,
+            cancellationToken);
+    }
+
+    internal static async Task<IActionResult> RotateAuthorizedAsync(Controller controller,
+        IOpenIddictApplicationManager applications, AdminAuditWriter audit, SecurityEventWriter securityEvents,
+        ILogger<AdminClientsController> logger, ITokenRevoker? tokenRevoker, string clientId, CancellationToken cancellationToken)
+    {
         var application = await applications.FindByClientIdAsync(clientId);
         if (application is null)
         {
-            return NotFound();
+            return controller.NotFound();
         }
 
         if (IsReserved(clientId))
         {
-            return ReservedClient();
+            return ReservedClient(controller);
         }
 
         if (!string.Equals(await applications.GetClientTypeAsync(application), ClientTypes.Confidential, StringComparison.Ordinal))
         {
-            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "非机密客户端",
+            return controller.Problem(statusCode: StatusCodes.Status400BadRequest, title: "非机密客户端",
                 detail: "公共客户端（PKCE）没有密钥，无从轮换。");
         }
 
@@ -294,20 +302,23 @@ public sealed class AdminClientsController(
         // 必须走 UpdateAsync(application, secret)：唯一会重新哈希的路径（DbSeeder 注释的实证结论）。
         await applications.UpdateAsync(application, secret);
         // 新密钥生效后旧密钥签发的令牌不再可信；一并吊销，避免轮换只换门槛不换会话。
-        await RevokeClientTokensAsync(clientId, cancellationToken);
+        if (tokenRevoker is not null) await tokenRevoker.RevokeClientTokensAsync(clientId, cancellationToken);
 
+        var actor = controller.User.FindFirst(Claims.Subject)?.Value;
+        var context = controller.HttpContext;
+        var metadata = new { note = "secret rotated" };
         await audit.RecordAsync(
-            AdminAuditing.Entry(User!, AdminAuditAction.ClientRotateSecret, "client", clientId,
-                new { note = "secret rotated; plaintext returned once, not stored" },
-                HttpContext.Connection.RemoteIpAddress?.ToString()),
+            AdminAuditing.Entry(controller.User, AdminAuditAction.ClientRotateSecret, "client", clientId,
+                metadata, context.Connection.RemoteIpAddress?.ToString()),
             cancellationToken);
-        await securityEvents.RecordAsync(SecurityEventEntryFor(
-            "admin.client_secret_rotated", clientId,
-            new { note = "secret rotated; plaintext returned once, not stored" }),
+        await securityEvents.RecordAsync(new SecurityEventEntry("admin.client_secret_rotated", actor, actor,
+                "client", clientId, MfaClaimTypes.Totp, metadata,
+                context.Connection.RemoteIpAddress?.ToString(), context.Request.Headers.UserAgent.ToString(),
+                context.TraceIdentifier),
             cancellationToken);
-        logger.LogInformation("管理员 {Actor} 轮换了客户端 {ClientId} 的密钥。", User.FindFirst(Claims.Subject)?.Value, clientId);
+        logger.LogInformation("管理员 {Actor} 轮换了客户端 {ClientId} 的密钥。", actor, clientId);
 
-        return Ok(new AdminRotateSecretResponse(clientId, secret));
+        return controller.Ok(new AdminRotateSecretResponse(clientId, secret));
     }
 
     internal static async Task<AdminClientDetail> BuildDetailAsync(
@@ -328,8 +339,10 @@ public sealed class AdminClientsController(
 
     private static bool IsReserved(string clientId) => FirstPartyClients.All.Contains(clientId);
 
-    private IActionResult ReservedClient()
-        => Problem(statusCode: StatusCodes.Status400BadRequest, title: "保留客户端",
+    private IActionResult ReservedClient() => ReservedClient(this);
+
+    private static IActionResult ReservedClient(Controller controller)
+        => controller.Problem(statusCode: StatusCodes.Status400BadRequest, title: "保留客户端",
             detail: "第一方/平台客户端（含 fleet-api、mgmt-api、admin-web 等）只允许部署流程或种子配置维护，管理台不提供写操作。");
 
     private async Task RevokeClientTokensAsync(string clientId, CancellationToken cancellationToken)

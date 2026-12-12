@@ -92,8 +92,12 @@ RUN --mount=type=cache,id=panda-auth-me-pnpm12-store,target=/pnpm/store,sharing=
 COPY panda-auth-me/frontend/ .
 RUN ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build --mode hosted-security
 
+FROM build AS identity-workspace-build
+RUN dotnet publish panda-auth-server/src/PandaAuth.IdentityWorkspace -c Release -o /identity-workspace --nologo
+
 FROM runtime AS platform-hosted-security
 COPY --from=hosted-security-build /src/panda-auth-me/frontend/dist/hosted-security /app/hosted-security
+COPY --from=identity-workspace-build /identity-workspace /app/identity-workspace
 ENV Profile__HostedSecurityBundle=/app/hosted-security
 
 # The ordinary build retains the runtime stage's defaults.

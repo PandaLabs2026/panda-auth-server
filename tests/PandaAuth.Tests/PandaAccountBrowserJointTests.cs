@@ -1,5 +1,6 @@
 extern alias AccountWeb;
 extern alias AccountAdmin;
+extern alias IdentityWorkspace;
 
 using System.Diagnostics;
 using System.Collections.Concurrent;
@@ -22,14 +23,18 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Http;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Npgsql;
 using OpenIddict.Abstractions;
+using PandaAuth.Server.Domain;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Features.Authorization;
 using PandaAuth.Server.Infrastructure.Messaging;
+using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
 using Xunit;
@@ -45,6 +50,8 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
     private const string OperatorSubject = "ffe34276d82143239ca92c6a581e8007";
     private const string OperatorClient = "panda-account-admin-web";
     private const string SessionSecret = "synthetic-public-account-browser-session-secret";
+    private static readonly string ShellSecret = new('s', 43);
+    private static readonly string ActionSecret = new('a', 43);
 
     [PostgresTheory]
     [InlineData(false)]
@@ -60,21 +67,33 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
     public Task AccountSecurityReturnsToTheOriginalBrowserSession() =>
         RunJointAsync(unified: true, emailOnly: false, hostedSecurity: true);
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false)
+    [PostgresFact]
+    public Task IdentityRoleChangeUsesTheIssuerAndSurvivesBrowserReturn() =>
+        RunJointAsync(unified: true, emailOnly: false, identityAdmin: true);
+
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false)
     {
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
-        var billing = new Uri(hostedSecurity ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
+        var isolatedOnly = hostedSecurity || identityAdmin;
+        var billing = new Uri(isolatedOnly ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
         var hostedAssets = hostedSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
         if (hostedAssets is not null) Assert.True(File.Exists(Path.Combine(hostedAssets, "index.html")));
         Assert.True(billing.IsLoopback);
-        Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
+        if (!identityAdmin) Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
         var mail = new PublicRegistrationProtocolTests.RegistrationMail();
+        var clock = new FixtureClock();
+        var journey = new ConcurrentQueue<string>();
         await using var auth = await SecurityProtocolFixture.CreateAsync(services =>
         {
             services.RemoveAll<IEmailSender>();
             services.AddSingleton<IEmailSender>(mail);
             services.RemoveAll<IPwnedPasswordChecker>();
             services.AddSingleton<IPwnedPasswordChecker>(new StubPwnedChecker());
+            if (identityAdmin)
+            {
+                services.AddSingleton<TimeProvider>(clock);
+                services.AddSingleton<IStartupFilter>(new LoopbackPeer());
+            }
         }, new Dictionary<string, string>
         {
             ["Auth:Issuer"] = Issuer, ["Auth:HttpsRequired"] = "true",
@@ -87,8 +106,26 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             ["Profile:Enabled"] = "true", ["Profile:AllowedClients:0"] = Client,
             ["Profile:HostedSecurityClientId"] = hostedSecurity ? Client : "",
             ["Profile:HostedSecurityReturnUri"] = hostedSecurity ? AccountOrigin + "me/security" : "",
+            ["IdentityWorkspace:ActionChannelSecret"] = identityAdmin ? ActionSecret : "",
         }, userId: OperatorSubject);
         await RegisterClientAsync(auth);
+        string? roleTarget = null;
+        if (identityAdmin)
+        {
+            var accountAssets = Path.Combine(auth.Host.Services.GetRequiredService<IWebHostEnvironment>().WebRootPath, "account");
+            Directory.CreateDirectory(accountAssets);
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures/PandaAccount/hosted-admin-action.js"),
+                Path.Combine(accountAssets, "hosted-admin-action.js"));
+            await RegisterIdentityAdminCallbackAsync(auth);
+            await auth.EnableTotpAsync();
+            using var setup = auth.Host.Services.CreateScope();
+            var users = setup.ServiceProvider.GetRequiredService<UserService>();
+            var roles = setup.ServiceProvider.GetRequiredService<RoleService>();
+            Assert.True((await roles.CreateAsync(new PandaRole { Name = "reader" })).Succeeded);
+            var target = new PandaUser { Email = "browser-role-target@example.test", UserName = "browser-role-target" };
+            Assert.True((await users.CreateAsync(target, auth.AdminPassword)).Succeeded);
+            roleTarget = target.Id;
+        }
 
         using var authTransport = new HttpMessageInvoker(auth.Host.Server.CreateHandler());
         await using var web = new WebApplicationFactory<AccountWeb::Program>().WithWebHostBuilder(builder =>
@@ -108,7 +145,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
             if (hostedSecurity)
                 builder.UseSetting("AccountCenter:HostedSecurityEnabled", "true");
-            else
+            else if (!identityAdmin)
             {
                 builder.UseSetting("AccountCenter:CatalogueUrl", billing.AbsoluteUri);
                 builder.UseSetting("AccountCenter:CatalogueToken", Required("ACCOUNT_TEST_TOKEN"));
@@ -125,7 +162,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
                     http => http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing))));
             });
         });
-        using var webTransport = new HttpMessageInvoker(web.Server.CreateHandler());
+        using var webTransport = identityAdmin ? null : new HttpMessageInvoker(web.Server.CreateHandler());
         using var adminKeys = new FixtureDirectory();
         using var adminBackchannel = new HttpClient(new RouteAuthBackchannel(authTransport, billing)
         {
@@ -136,13 +173,15 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             builder.UseEnvironment(Environments.Development).UseContentRoot(Required("PANDA_ACCOUNT_ADMIN_ROOT"));
             builder.UseSetting("Admin:PublicOrigin", AccountOrigin);
             builder.UseSetting("Admin:OperationsOrigin", billing.AbsoluteUri);
-            builder.UseSetting("Admin:OperationsToken", hostedSecurity ? new string('f', 64) : Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
+            builder.UseSetting("Admin:OperationsToken", isolatedOnly ? new string('f', 64) : Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
+            if (identityAdmin) builder.UseSetting("Admin:IdentityWorkspaceSecret", ShellSecret);
             builder.UseSetting("Auth:ClientId", OperatorClient);
             builder.UseSetting("Auth:ClientSecret", SecurityProtocolFixture.Secret);
             builder.UseSetting("Auth:DataProtectionKeyPath", adminKeys.Path);
             builder.ConfigureLogging(logging => logging.ClearProviders());
             builder.ConfigureServices(services =>
             {
+                if (identityAdmin) services.AddSingleton<IStartupFilter>(new LoopbackPeer());
                 services.ConfigureAll<HttpClientFactoryOptions>(options =>
                     options.HttpMessageHandlerBuilderActions.Add(http =>
                         http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing))));
@@ -156,6 +195,33 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             });
         });
         using var adminTransport = hostedSecurity ? null : new HttpMessageInvoker(admin.Server.CreateHandler());
+        using var workspaceKeys = new FixtureDirectory();
+        await using var workspace = identityAdmin ? new WebApplicationFactory<IdentityWorkspace::Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment(Environments.Development).UseContentRoot(workspaceKeys.Path);
+            builder.UseSetting("IdentityWorkspace:PublicOrigin", AccountOrigin);
+            builder.UseSetting("IdentityWorkspace:Issuer", Issuer);
+            builder.UseSetting("IdentityWorkspace:ShellOrigin", "http://127.0.0.1:5212/");
+            builder.UseSetting("IdentityWorkspace:AuthApiOrigin", "http://127.0.0.1:5200/");
+            builder.UseSetting("IdentityWorkspace:KeyDirectory", workspaceKeys.Path);
+            builder.UseSetting("IdentityWorkspace:ClientSecret", SecurityProtocolFixture.Secret);
+            builder.UseSetting("IdentityWorkspace:ShellSecret", ShellSecret);
+            builder.UseSetting("IdentityWorkspace:ActionChannelSecret", ActionSecret);
+            builder.ConfigureLogging(logging => logging.ClearProviders());
+            builder.ConfigureServices(services =>
+            {
+                services.ConfigureAll<HttpClientFactoryOptions>(options => options.HttpMessageHandlerBuilderActions.Add(
+                    http => http.AdditionalHandlers.Add(new IdentityBackchannel(authTransport, adminTransport!, journey))));
+                services.PostConfigure<OpenIdConnectOptions>("AccountIdentityWorkspaceOidc", options =>
+                {
+                    options.Backchannel = adminBackchannel;
+                    options.ConfigurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
+                        Issuer + ".well-known/openid-configuration", new OpenIdConnectConfigurationRetriever(),
+                        new HttpDocumentRetriever(adminBackchannel));
+                });
+            });
+        }) : null;
+        using var identityTransport = workspace is null ? null : new HttpMessageInvoker(workspace.Server.CreateHandler());
         using var key = RSA.Create(2048);
         var certificateRequest = new CertificateRequest("CN=auth.pandacloud.cc", key, HashAlgorithmName.SHA256,
             RSASignaturePadding.Pkcs1);
@@ -168,7 +234,6 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.UseHttps(certificate)));
         await using var gateway = builder.Build();
-        var journey = new ConcurrentQueue<string>();
         var contentTypes = new FileExtensionContentTypeProvider();
         gateway.Run(async context =>
         {
@@ -181,6 +246,13 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             if (host == "auth.pandacloud.cc" && context.Request.Path == "/__fixture/operator")
             {
                 await context.Response.WriteAsJsonAsync(new { password = auth.AdminPassword });
+                return;
+            }
+            if (identityAdmin && host == "auth.pandacloud.cc" && context.Request.Method == "GET"
+                && context.Request.Path is var otpPath && (otpPath == "/__fixture/login-code" || otpPath == "/__fixture/action-code"))
+            {
+                if (otpPath == "/__fixture/action-code") clock.Advance();
+                await context.Response.WriteAsJsonAsync(new { code = auth.CurrentTotpCode(clock.GetUtcNow()) });
                 return;
             }
             if (hostedAssets is not null && host == "auth.pandacloud.cc" &&
@@ -208,6 +280,8 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             {
                 "auth.pandacloud.cc" => authTransport,
                 "account.pandacloud.cc" when context.Request.Path.StartsWithSegments("/me") => webTransport,
+                "account.pandacloud.cc" when identityAdmin && (context.Request.Path.StartsWithSegments("/admin/api/identity")
+                    || context.Request.Path == "/admin/identity/challenge" || context.Request.Path == "/admin/identity/callback/login/pandaauth") => identityTransport,
                 "account.pandacloud.cc" when context.Request.Path.StartsWithSegments("/admin") => adminTransport,
                 _ => null,
             };
@@ -229,13 +303,51 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
             throw;
         }
         await gateway.StopAsync();
+        if (identityAdmin)
+        {
+            await using var db = auth.Context();
+            Assert.Equal(1, await db.AdminAuditLogs.CountAsync(row => row.TargetId == roleTarget && row.Action == AdminAuditAction.UserUpdateRoles));
+        }
+    }
+
+    private static async Task RegisterIdentityAdminCallbackAsync(SecurityProtocolFixture auth)
+    {
+        using (var scope = auth.Host.Services.CreateScope())
+        {
+            var seed = scope.ServiceProvider.GetRequiredService<IOptions<AuthOptions>>().Value.Seed;
+            seed.Enabled = true;
+            seed.Me.Enabled = false;
+            seed.AdminWeb.Enabled = true;
+            seed.AdminWeb.ClientSecret = SecurityProtocolFixture.Secret;
+            seed.AdminWeb.RedirectUris = [Issuer + "admin/callback/login/pandaauth"];
+            seed.AdminWeb.PostLogoutRedirectUris = [Issuer + "admin/callback/logout/pandaauth"];
+            await DbSeeder.SeedAsync(scope.ServiceProvider);
+            seed.Enabled = false;
+        }
+
+        const string prefix = "Auth:AccountIdentityCallbackRegistration:";
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = Issuer,
+            ["ConnectionStrings:Migration"] = auth.ConnectionString,
+            [prefix + "Database"] = new NpgsqlConnectionStringBuilder(auth.ConnectionString).Database,
+            [prefix + "Enabled"] = "true",
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Development, DisableDefaults = true,
+        }).Environment;
+        using var receipt = new StringWriter();
+        var status = await AccountIdentityCallbackRegistrationCommand.RunAsync(
+            [AccountIdentityCallbackRegistrationCommand.AddArgument], settings, environment, receipt);
+        Assert.True(status == 0, receipt.ToString());
     }
 
     private static async Task RegisterClientAsync(SecurityProtocolFixture auth)
@@ -309,7 +421,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin)
     {
         using var process = new Process
         {
@@ -322,7 +434,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
                     port.ToString(System.Globalization.CultureInfo.InvariantCulture), certificatePin,
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
-                    hostedSecurity ? "hosted-security" : string.Empty,
+                    identityAdmin ? "identity-admin" : hostedSecurity ? "hosted-security" : string.Empty,
                 },
             },
         };
@@ -330,7 +442,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
         var hasProductSteps = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PANDA_ACCOUNT_TEST_STATUS_CONTROL"));
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(hasProductSteps ? 180 : 100));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(identityAdmin ? 240 : hasProductSteps ? 180 : 100));
         try { await process.WaitForExitAsync(timeout.Token); }
         finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
         Assert.True(process.ExitCode == 0, await output + await errors);
@@ -358,5 +470,45 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             }
             throw new InvalidOperationException("Browser joint fixture refused a non-fixture destination.");
         }
+    }
+
+    private sealed class IdentityBackchannel(HttpMessageInvoker auth, HttpMessageInvoker admin, ConcurrentQueue<string> journey)
+        : DelegatingHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri is not { IsLoopback: true } uri)
+                throw new InvalidOperationException("Unexpected identity fixture origin.");
+            var backend = uri.Port switch
+            {
+                5200 => auth,
+                5212 => admin,
+                _ => throw new InvalidOperationException("Unexpected identity fixture port."),
+            };
+            var started = Stopwatch.GetTimestamp();
+            var response = await backend.SendAsync(request, cancellationToken);
+            journey.Enqueue($"{request.Method} loopback:{uri.Port}{uri.AbsolutePath} {(int)response.StatusCode} ({Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms)");
+            return response;
+        }
+    }
+
+    private sealed class LoopbackPeer : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use((context, downstream) =>
+            {
+                context.Connection.RemoteIpAddress = IPAddress.Loopback;
+                return downstream(context);
+            });
+            next(app);
+        };
+    }
+
+    private sealed class FixtureClock : TimeProvider
+    {
+        private int offset;
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddSeconds(Volatile.Read(ref offset));
+        internal void Advance() => Interlocked.CompareExchange(ref offset, 60, 0);
     }
 }
