@@ -130,7 +130,7 @@ try {
         field.dispatchEvent(new Event('change', { bubbles: true }));
         return field.value === 'oasis-sales-workbench';
       })()`));
-      await fill('input[type=email]', name + '@example.test');
+      await fill('input[type=email]', name === 'bravo' ? 'security-admin@example.test' : 'alpha@example.test');
       await clickLabel('查找账号');
       await clickLabel('核对开通信息');
       await clickLabel('确认开通');
