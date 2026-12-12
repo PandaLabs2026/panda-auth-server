@@ -486,4 +486,7 @@ public sealed class CloudConfigSeedOptions
 public sealed class CloudControlOptions
 {
     public bool Enabled { get; set; }
+
+    /// <summary>Select the scoped Console registration and its two runtime scope names.</summary>
+    public bool ConsoleReadAndCheckOnly { get; set; }
 }

@@ -9,13 +9,25 @@ namespace PandaAuth.Server.Infrastructure.Persistence;
 
 internal static class CloudControlRegistration
 {
-    private static readonly IReadOnlyDictionary<string,string[]> Profiles = new Dictionary<string,string[]>(StringComparer.Ordinal)
+    private static readonly string[] ConsoleReadAndCheckScopes =
+        [CloudControlScopes.ResourcesRead, CloudControlScopes.HealthCheck];
+
+    private static readonly IReadOnlyDictionary<string,string[]> ConsoleReadAndCheckProfile =
+        new Dictionary<string,string[]>(StringComparer.Ordinal)
+        {
+            [FirstPartyClients.CloudConsoleWeb] = ConsoleReadAndCheckScopes,
+        };
+
+    private static readonly IReadOnlyDictionary<string,string[]> FullProfile = new Dictionary<string,string[]>(StringComparer.Ordinal)
     {
         [FirstPartyClients.CloudConsoleWeb]=[CloudControlScopes.ResourcesRead,CloudControlScopes.ResourcesManage,CloudControlScopes.HealthCheck,
             PandaAuthScopes.FleetServerManage,PandaAuthScopes.FleetPlatformOperate,PandaAuthScopes.FleetApprove],
         [FirstPartyClients.FleetAdminWeb]=[CloudControlScopes.HealthCheck],
         [FirstPartyClients.CloudOperationWeb]=[CloudControlScopes.SummaryRead],
     };
+
+    internal static IReadOnlyList<string> ScopeNames(CloudControlOptions options) =>
+        options.ConsoleReadAndCheckOnly ? ConsoleReadAndCheckScopes : CloudControlScopes.All;
 
     internal static void Validate(AuthOptions options)
     {
@@ -36,10 +48,24 @@ internal static class CloudControlRegistration
             ??throw new InvalidOperationException("CLOUD_CONTROL_EXISTING_API_REQUIRED");
         if(!await apps.HasClientTypeAsync(api,ClientTypes.Confidential)||!await apps.HasPermissionAsync(api,Permissions.Endpoints.Introspection))
             throw new InvalidOperationException("CLOUD_CONTROL_API_DRIFT");
+        var consoleOnly = options.CloudControl.ConsoleReadAndCheckOnly;
+        var profiles = consoleOnly ? ConsoleReadAndCheckProfile : FullProfile;
+        var scopeNames = ScopeNames(options.CloudControl);
+        if (consoleOnly)
+        {
+            var consolePermissions = scopeNames.Select(name => Permissions.Prefixes.Scope + name).ToHashSet(StringComparer.Ordinal);
+            await foreach (var app in apps.ListAsync())
+            {
+                if (await apps.GetClientIdAsync(app) != FirstPartyClients.CloudConsoleWeb
+                    && (await apps.GetPermissionsAsync(app)).Any(consolePermissions.Contains))
+                    throw new InvalidOperationException("CLOUD_CONTROL_CONSOLE_SCOPE_CLIENT_DRIFT");
+            }
+        }
+
         var clients=new Dictionary<string,object>(StringComparer.Ordinal);
         var permissions=new Dictionary<string,HashSet<string>>(StringComparer.Ordinal);
         var related=CloudControlScopes.All.Concat(PandaAuthScopes.FleetAll).Select(name=>Permissions.Prefixes.Scope+name).ToHashSet(StringComparer.Ordinal);
-        foreach(var (id,additions) in Profiles)
+        foreach(var (id,additions) in profiles)
         {
             var app=await apps.FindByClientIdAsync(id)??throw new InvalidOperationException("CLOUD_CONTROL_EXISTING_WEB_REQUIRED");
             var current=(await apps.GetPermissionsAsync(app)).ToHashSet(StringComparer.Ordinal);
@@ -57,15 +83,18 @@ internal static class CloudControlRegistration
                 throw new InvalidOperationException("CLOUD_CONTROL_WEB_DRIFT");
             clients[id]=app;permissions[id]=current;
         }
-        // Existing Fleet definitions are prerequisites, never recreated under another audience.
-        foreach(var name in PandaAuthScopes.FleetAll)
+        // The full profile adds Fleet permissions and requires their existing definitions.
+        if (!consoleOnly)
         {
-            var scope=await scopes.FindByNameAsync(name)??throw new InvalidOperationException("CLOUD_CONTROL_FLEET_SCOPE_REQUIRED");
-            if(!(await scopes.GetResourcesAsync(scope)).ToHashSet(StringComparer.Ordinal).SetEquals([CloudControlScopes.Audience]))
-                throw new InvalidOperationException("CLOUD_CONTROL_SCOPE_RESOURCE_DRIFT");
+            foreach(var name in PandaAuthScopes.FleetAll)
+            {
+                var scope=await scopes.FindByNameAsync(name)??throw new InvalidOperationException("CLOUD_CONTROL_FLEET_SCOPE_REQUIRED");
+                if(!(await scopes.GetResourcesAsync(scope)).ToHashSet(StringComparer.Ordinal).SetEquals([CloudControlScopes.Audience]))
+                    throw new InvalidOperationException("CLOUD_CONTROL_SCOPE_RESOURCE_DRIFT");
+            }
         }
         var missing=new List<string>();
-        foreach(var name in CloudControlScopes.All)
+        foreach(var name in scopeNames)
         {
             var scope=await scopes.FindByNameAsync(name);
             if(scope is null)missing.Add(name);
@@ -74,7 +103,7 @@ internal static class CloudControlRegistration
         }
         foreach(var name in missing)
             await scopes.CreateAsync(new OpenIddictScopeDescriptor {Name=name,Resources={CloudControlScopes.Audience}});
-        foreach(var (id,additions) in Profiles)
+        foreach(var (id,additions) in profiles)
         {
             var added=additions.Select(name=>Permissions.Prefixes.Scope+name).Where(permission=>!permissions[id].Contains(permission)).ToArray();
             if(added.Length==0)continue;
