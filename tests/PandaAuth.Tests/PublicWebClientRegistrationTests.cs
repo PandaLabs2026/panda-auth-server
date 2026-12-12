@@ -44,6 +44,9 @@ public sealed class PublicWebClientRegistrationTests
         Task<int> Run() => PublicWebClientRegistrationCommand.RunAsync(
             [PublicWebClientRegistrationCommand.Argument], configuration, environment, output);
 
+        configuration[section + "ClientId"] = "oasis-shared-ops-web";
+        Assert.Equal(2, await Run());
+        configuration[section + "ClientId"] = clientId;
         configuration[section + "RedirectUri"] = "https://product.example.test/";
         Assert.Equal(2, await Run());
         configuration[section + "RedirectUri"] = login;
@@ -209,64 +212,6 @@ public sealed class PublicWebClientRegistrationTests
         Assert.Equal(2, await Run());
         Assert.True(await applications.ValidateClientSecretAsync(app, secret));
         Assert.DoesNotContain(secret, output.ToString());
-    }
-
-    [PostgresFact]
-    public async Task RegistersOnlyTheExactOasisPlatformOperationsClient()
-    {
-        await using var fixture = await SecurityProtocolFixture.CreateAsync();
-        await using var scope = fixture.Host.Services.CreateAsyncScope();
-        const string section = "Auth:PublicWebClientRegistration:";
-        const string client = "oasis-shared-ops-web";
-        const string callback = "https://oasis.pandacloud.cc/ops/signin-oidc";
-        const string logout = "https://oasis.pandacloud.cc/";
-        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
-            ["Auth:Mfa:TotpEncryptionKey"] = Convert.ToBase64String(new byte[32]),
-            ["ConnectionStrings:Migration"] = fixture.ConnectionString,
-            [section + "Enabled"] = "true",
-            [section + "Kind"] = "oasis-ops",
-            [section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
-            [section + "ClientId"] = client,
-            [section + "ClientSecret"] = "synthetic-oasis-ops-client-secret",
-            [section + "RedirectUri"] = callback,
-            [section + "PostLogoutRedirectUri"] = logout,
-        }).Build();
-        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
-        {
-            EnvironmentName = Environments.Production, DisableDefaults = true,
-        }).Environment;
-        Task<int> Run() => PublicWebClientRegistrationCommand.RunAsync(
-            [PublicWebClientRegistrationCommand.Argument], configuration, environment, TextWriter.Null);
-
-        configuration[section + "Kind"] = "product";
-        configuration[section + "PostLogoutRedirectUri"] = logout + "ops/";
-        Assert.Equal(2, await Run());
-        configuration[section + "Kind"] = "oasis-ops";
-        Assert.Equal(2, await Run());
-        configuration[section + "PostLogoutRedirectUri"] = logout;
-        configuration[section + "RedirectUri"] = logout + "signin-oidc";
-        Assert.Equal(2, await Run());
-        configuration[section + "RedirectUri"] = callback;
-        configuration[section + "AllowAccountCenterRegistration"] = "true";
-        Assert.Equal(2, await Run());
-        configuration[section + "AllowAccountCenterRegistration"] = "false";
-        Assert.Equal(0, await Run());
-        Assert.Equal(0, await Run());
-
-        var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
-        var app = Assert.IsAssignableFrom<object>(await applications.FindByClientIdAsync(client));
-        Assert.Equal(callback, Assert.Single(await applications.GetRedirectUrisAsync(app)));
-        Assert.Equal(logout, Assert.Single(await applications.GetPostLogoutRedirectUrisAsync(app)));
-        var properties = await applications.GetPropertiesAsync(app);
-        Assert.Equal("platform", properties[AccountAdmission.AudienceProperty].GetString());
-        Assert.False(properties[AccountAdmission.RegistrationProperty].GetBoolean());
-        Assert.Contains(Requirements.Features.ProofKeyForCodeExchange, await applications.GetRequirementsAsync(app));
-        var permissions = await applications.GetPermissionsAsync(app);
-        Assert.DoesNotContain(Permissions.GrantTypes.ClientCredentials, permissions);
-        Assert.DoesNotContain(Permissions.GrantTypes.RefreshToken, permissions);
-        Assert.DoesNotContain(Permissions.Scopes.Email, permissions);
     }
 
     [PostgresFact]
