@@ -372,7 +372,7 @@ static async Task RunServerAsync(string[] args)
             if (authOptions.Seed.CloudConfig.Enabled)
                 options.RegisterScopes([.. CloudConfigScopes.All]);
 
-            // Issuer 全部来自配置（平台级生产 https://auth.appliket.com/，租户级 https://t####-auth.sNNN.pandalabs.cn/，改环境变量即可，零代码切换）。
+            // 签发方由各实例的 Auth__Issuer 配置提供。
             options.SetIssuer(IssuerUri());
 
             foreach (var key in signingKeyRing.Snapshot.Keys)
@@ -603,7 +603,7 @@ static async Task RunServerAsync(string[] args)
         if (string.IsNullOrWhiteSpace(authOptions.Issuer))
         {
             throw new InvalidOperationException(
-                "缺少 Auth:Issuer 配置。生产示例（平台级）：Auth__Issuer=https://auth.appliket.com/");
+                "缺少 Auth:Issuer 配置。请将 Auth__Issuer 设置为目标实例登记的 OIDC 签发方地址。");
         }
 
         return new Uri(authOptions.Issuer.EndsWith('/') ? authOptions.Issuer : authOptions.Issuer + "/", UriKind.Absolute);

@@ -4,7 +4,7 @@ public sealed class AuthOptions
 {
     public const string SectionName = "Auth";
 
-    /// <summary>OIDC Issuer（生产由环境变量 Auth__Issuer 注入，平台级如 https://auth.appliket.com/、租户级如 https://t####-auth.sNNN.pandalabs.cn/；零代码切换）。</summary>
+    /// <summary>OIDC Issuer（生产由环境变量 Auth__Issuer 注入，平台级如 https://auth.pandacloud.cc/、租户级如 https://t####-auth.sNNN.pandalabs.cn/；零代码切换）。</summary>
     public string Issuer { get; set; } = string.Empty;
 
     /// <summary>是否强制 HTTPS（生产强制开启；本地开发可关闭）。</summary>
@@ -251,7 +251,7 @@ public sealed class CloudConsoleWebSeedOptions : FirstPartyWebSeedOptions
 }
 
 // ---- PandaMade 客户端族（ADR-089 收编批：系统级认证迁平台级 cloud auth）----
-// 默认全部关闭：仅 cloud auth 实例（auth.appliket.com）显式开启。
+// 默认全部关闭：仅 cloud auth 实例显式开启。
 // 权限集与既有独立实例的注册契约逐项对齐（Features/PandaMade/PandaMadeRegistration.Describe，
 // 该路径保留为回滚锚），授权仍在业务库 StaffGrants（issuer+sub）。
 
