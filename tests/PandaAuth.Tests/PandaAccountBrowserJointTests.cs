@@ -42,7 +42,7 @@ using Xunit.Abstractions;
 
 namespace PandaAuth.Tests;
 
-public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
+public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper output)
 {
     private const string Issuer = "https://auth.pandacloud.cc/";
     private const string AccountOrigin = "https://account.pandacloud.cc/";
@@ -71,7 +71,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
     public Task IdentityRoleChangeUsesTheIssuerAndSurvivesBrowserReturn() =>
         RunJointAsync(unified: true, emailOnly: false, identityAdmin: true);
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false)
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null)
     {
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
         var isolatedOnly = hostedSecurity || identityAdmin;
@@ -79,7 +79,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         var hostedAssets = hostedSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
         if (hostedAssets is not null) Assert.True(File.Exists(Path.Combine(hostedAssets, "index.html")));
         Assert.True(billing.IsLoopback);
-        if (!identityAdmin) Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
+        if (!identityAdmin && !organizations) Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
         var mail = new PublicRegistrationProtocolTests.RegistrationMail();
         var clock = new FixtureClock();
         var journey = new ConcurrentQueue<string>();
@@ -96,6 +96,8 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             }
         }, new Dictionary<string, string>
         {
+            ["ProvisioningDirectory:AccountToken"] = organizations ? Required("JOINT_DIRECTORY") : null!,
+            ["ProvisioningDirectory:OasisToken"] = organizations ? Required("JOINT_TARGET") : null!,
             ["Auth:Issuer"] = Issuer, ["Auth:HttpsRequired"] = "true",
             [AccountAdmission.UnifiedConfigurationKey] = unified.ToString(),
             ["Auth:EmailLogin:PublicEnabled"] = emailOnly.ToString(),
@@ -128,6 +130,9 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         }
 
         using var authTransport = new HttpMessageInvoker(auth.Host.Server.CreateHandler());
+#if ORGANIZATION_JOINT
+        await using var bridge = organizations ? await OrganizationBridge.StartAsync(auth, authTransport, productSocket!) : null;
+#endif
         await using var web = new WebApplicationFactory<AccountWeb::Program>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment(Environments.Development).UseContentRoot(Path.Combine(webRoot, "src/PandaAuth.Me"));
@@ -145,7 +150,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
             if (hostedSecurity)
                 builder.UseSetting("AccountCenter:HostedSecurityEnabled", "true");
-            else if (!identityAdmin)
+            else if (!identityAdmin && !organizations)
             {
                 builder.UseSetting("AccountCenter:CatalogueUrl", billing.AbsoluteUri);
                 builder.UseSetting("AccountCenter:CatalogueToken", Required("ACCOUNT_TEST_TOKEN"));
@@ -162,7 +167,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
                     http => http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing))));
             });
         });
-        using var webTransport = identityAdmin ? null : new HttpMessageInvoker(web.Server.CreateHandler());
+        using var webTransport = identityAdmin || organizations ? null : new HttpMessageInvoker(web.Server.CreateHandler());
         using var adminKeys = new FixtureDirectory();
         using var adminBackchannel = new HttpClient(new RouteAuthBackchannel(authTransport, billing)
         {
@@ -174,6 +179,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             builder.UseSetting("Admin:PublicOrigin", AccountOrigin);
             builder.UseSetting("Admin:OperationsOrigin", billing.AbsoluteUri);
             builder.UseSetting("Admin:OperationsToken", isolatedOnly ? new string('f', 64) : Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
+            if (organizations) builder.UseSetting("Admin:ProvisioningToken", Required("JOINT_ADMIN"));
             if (identityAdmin) builder.UseSetting("Admin:IdentityWorkspaceSecret", ShellSecret);
             builder.UseSetting("Auth:ClientId", OperatorClient);
             builder.UseSetting("Auth:ClientSecret", SecurityProtocolFixture.Secret);
@@ -248,7 +254,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
                 await context.Response.WriteAsJsonAsync(new { password = auth.AdminPassword });
                 return;
             }
-            if (identityAdmin && host == "auth.pandacloud.cc" && context.Request.Method == "GET"
+            if ((identityAdmin || organizations) && host == "auth.pandacloud.cc" && context.Request.Method == "GET"
                 && context.Request.Path is var otpPath && (otpPath == "/__fixture/login-code" || otpPath == "/__fixture/action-code"))
             {
                 if (otpPath == "/__fixture/action-code") clock.Advance();
@@ -303,13 +309,16 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
             throw;
         }
         await gateway.StopAsync();
+#if ORGANIZATION_JOINT
+        bridge?.Verify();
+#endif
         if (identityAdmin)
         {
             await using var db = auth.Context();
@@ -421,7 +430,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations)
     {
         using var process = new Process
         {
@@ -434,7 +443,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
                     port.ToString(System.Globalization.CultureInfo.InvariantCulture), certificatePin,
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
-                    identityAdmin ? "identity-admin" : hostedSecurity ? "hosted-security" : string.Empty,
+                    organizations ? "organizations" : identityAdmin ? "identity-admin" : hostedSecurity ? "hosted-security" : string.Empty,
                 },
             },
         };
@@ -442,7 +451,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
         var hasProductSteps = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PANDA_ACCOUNT_TEST_STATUS_CONTROL"));
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(identityAdmin ? 240 : hasProductSteps ? 180 : 100));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(identityAdmin || organizations ? 240 : hasProductSteps ? 180 : 100));
         try { await process.WaitForExitAsync(timeout.Token); }
         finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
         Assert.True(process.ExitCode == 0, await output + await errors);

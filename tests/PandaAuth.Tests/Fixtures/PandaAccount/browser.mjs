@@ -26,7 +26,7 @@ const network = [];
 const issuer = 'https://auth.pandacloud.cc';
 const origin = 'https://account.pandacloud.cc';
 
-async function waitFor(probe, detail, attempts = 100) {
+async function waitFor(probe, detail, attempts = journeyMode === 'organizations' ? 260 : 100) {
   for (let attempt = 0; attempt < attempts; ++attempt) {
     const result = await probe();
     if (result) return result;
@@ -119,7 +119,33 @@ try {
   });
   await command('Network.enable');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
-  if (journeyMode === 'identity-admin') {
+  if (journeyMode === 'organizations') {
+    await identityAdmin('/admin/organizations');
+    for (const name of ['alpha', 'bravo']) {
+      await clickLabel('新建组织');
+      await fill('input[maxlength="200"]', 'Fixture ' + name);
+      assert(await evaluate(`(() => {
+        const field = document.querySelector('select');
+        field.value = 'oasis-sales-workbench';
+        field.dispatchEvent(new Event('change', { bubbles: true }));
+        return field.value === 'oasis-sales-workbench';
+      })()`));
+      await fill('input[type=email]', name + '@example.test');
+      await clickLabel('查找账号');
+      await clickLabel('核对开通信息');
+      await clickLabel('确认开通');
+      await waitFor(() => evaluate('document.body.innerText.includes("已开通") || document.body.innerText.includes("待对账")'), 'opening receipt');
+      if (await evaluate('document.body.innerText.includes("待对账")')) {
+        const operation = await evaluate('document.body.innerText.match(/操作号 ([a-f0-9-]{36})/)?.[1]');
+        assert(operation);
+        await clickLabel('核对并重试');
+        await rendered('已开通');
+        await rendered(operation);
+      }
+      await clickLabel('开通记录');
+      await rendered(platformSubject);
+    }
+  } else if (journeyMode === 'identity-admin') {
     // The identity assertions use text and controls, not the appearance of web fonts.
     await command('Network.setBlockedURLs', { urls: ['*.woff2'] });
     await identityAdmin();
@@ -170,8 +196,7 @@ try {
   await rm(fixture, { recursive: true, force: true, maxRetries: 4 });
 }
 
-async function identityAdmin() {
-  const users = '/admin/identity/users';
+async function identityAdmin(users = '/admin/identity/users') {
   await command('Page.navigate', { url: origin + '/admin/challenge?returnUrl=' + encodeURIComponent(users) });
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/login'`), 'issuer login');
   const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
@@ -180,6 +205,7 @@ async function identityAdmin() {
   await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
   await submit('input[name=Code]');
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(users)}`), 'Account shell return');
+  if (users === '/admin/organizations') return;
   await waitFor(() => evaluate(`(() => {
     const link = [...document.querySelectorAll('a')].find(x => x.textContent.trim() === '验证身份管理权限');
     if (!link) return false;

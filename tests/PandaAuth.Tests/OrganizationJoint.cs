@@ -1,0 +1,153 @@
+extern alias OasisHost;
+extern alias OasisFixtures;
+
+using System.Net;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using System.Diagnostics;
+using Microsoft.Extensions.Logging;
+using oasis.api;
+using oasis.application;
+using oasis.domain;
+using Npgsql;
+using OpenIddict.Client;
+using OpenIddict.Abstractions;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Infrastructure.Security;
+using Xunit;
+
+namespace PandaAuth.Tests;
+
+public sealed partial class PandaAccountBrowserJointTests
+{
+    [PostgresFact]
+    public async Task Platform_opens_two_organizations_from_Account_Admin()
+    {
+        using var cluster = new FixtureDirectory();
+        var bin = Required("JOINT_PG_BIN");
+        async Task PgAsync(string name, params string[] args)
+        {
+            var info = new ProcessStartInfo(Path.Combine(bin, name)) { UseShellExecute = false };
+            foreach (var arg in args) info.ArgumentList.Add(arg);
+            using var pg = Process.Start(info)!;
+            await pg.WaitForExitAsync();
+            Assert.Equal(0, pg.ExitCode);
+        }
+        var data = Path.Combine(cluster.Path, "data");
+        await PgAsync("initdb", "-D", data, "--no-locale", "-E", "UTF8", "-A", "trust");
+        // No TCP listener. The socket is inside a new owner-only directory.
+        await File.AppendAllTextAsync(Path.Combine(data, "postgresql.conf"),
+            $"\nlisten_addresses=''\nunix_socket_directories='{cluster.Path.Replace("'", "''")}'\njit=off\n");
+        await PgAsync("pg_ctl", "-D", data, "-l", Path.Combine(cluster.Path, "pg.log"), "-w", "start");
+        try { await RunJointAsync(true, false, organizations: true, productSocket: cluster.Path); }
+        finally { await PgAsync("pg_ctl", "-D", data, "-m", "fast", "-w", "stop"); }
+    }
+
+    private sealed class DirectoryChannel(HttpMessageInvoker auth) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal(Issuer + "internal/v1/provisioning/resolve", request.RequestUri!.AbsoluteUri);
+            return auth.SendAsync(request, ct);
+        }
+    }
+
+    private sealed class OrganizationBridge : OasisFixtures::oasis.tests.TestFixtureBase, IAsyncDisposable
+    {
+        private readonly WebApplication gateway;
+        private readonly WebApplicationFactory<OasisHost::Program> oasis;
+        private readonly NpgsqlConnection database;
+        private readonly HttpMessageInvoker product;
+        private OrganizationBridge(WebApplication app, WebApplicationFactory<OasisHost::Program> server,
+            NpgsqlConnection db)
+        {
+            gateway = app;
+            oasis = server;
+            database = db;
+            product = new HttpMessageInvoker(oasis.Server.CreateHandler());
+        }
+
+        internal static async Task<OrganizationBridge> StartAsync(SecurityProtocolFixture auth, HttpMessageInvoker transport, string socket)
+        {
+            await auth.RegisterClientAsync("oasis-shared-web", publicClient: true);
+            await auth.EnableTotpAsync();
+            using var setup = auth.Host.Services.CreateScope();
+            var users = setup.ServiceProvider.GetRequiredService<UserService>();
+            foreach (var name in new[] { "alpha", "bravo" })
+                Assert.True((await users.CreateAsync(new PandaUser { UserName = name, Email = name + "@example.test",
+                    EmailConfirmed = true }, auth.AdminPassword)).Succeeded);
+            var connection = new NpgsqlConnectionStringBuilder { Host = socket, Database = "postgres", Pooling = false }.ConnectionString;
+            var settings = new Dictionary<string, string?>
+            {
+                ["Oasis:Persistence:Provider"] = "Npgsql", ["Oasis:Persistence:Npgsql:ConnectionString"] = connection,
+                ["OASIS_DEPLOYMENT_MODE"] = "Multi", ["Oasis:Auth:Oidc:Issuer"] = Issuer,
+                ["Oasis:Auth:Oidc:ClientId"] = "oasis-shared-web", ["Oasis:Auth:Oidc:ClientSecret"] = SecurityProtocolFixture.Secret,
+                ["Oasis:IdentityBinding:SharedOrganizations"] = "true", ["Oasis:IdentityBinding:Issuer"] = Issuer,
+                ["Oasis:IdentityBinding:PublicOrigin"] = "https://oasis.pandacloud.cc",
+                ["Oasis:Provisioning:ServiceToken"] = Required("JOINT_PRODUCT"),
+                ["Oasis:Provisioning:DirectoryToken"] = Required("JOINT_TARGET"),
+            };
+            var server = CreateFactory(configureAppConfig: config =>
+            {
+                foreach (var setting in settings) config[setting.Key] = setting.Value;
+            }, configureServices: services =>
+            {
+                services.AddOasisOidcAuth(new ConfigurationBuilder().AddInMemoryCollection(settings).Build());
+                services.Configure<OpenIddictClientOptions>(options => options.Registrations.Single().Configuration =
+                    new OpenIddictConfiguration { Issuer = new Uri(Issuer), UserInfoEndpoint = new Uri(Issuer + "connect/userinfo") });
+                services.AddHttpClient("provisioning-directory").ConfigurePrimaryHttpMessageHandler(() => new DirectoryChannel(transport));
+            });
+            using var scope = server.Services.CreateScope();
+            var db = new NpgsqlConnection(connection);
+            await db.OpenAsync();
+            using var reader = new StreamReader(typeof(OasisFixtures::oasis.tests.TestFixtureBase).Assembly.GetManifestResourceStream("shared-opening.sql")!);
+            var script = await reader.ReadToEndAsync();
+            using var install = db.CreateCommand();
+            install.CommandText = script[script.IndexOf("CREATE TABLE", StringComparison.Ordinal)..script.IndexOf("REVOKE ALL", StringComparison.Ordinal)];
+            await install.ExecuteNonQueryAsync();
+            await scope.ServiceProvider.GetRequiredService<IApplicationRepository>().AddAsync(
+                new Application(Guid.NewGuid(), "Sales", "sales", builtInAppKey: BuiltInAppKeys.SalesWorkbench, isBuiltIn: true));
+            var builder = WebApplication.CreateBuilder();
+            builder.Logging.ClearProviders();
+            builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, int.Parse(Required("JOINT_PORT"))));
+            var result = new OrganizationBridge(builder.Build(), server, db);
+            result.gateway.Run(async ctx =>
+            {
+                bool directory = ctx.Request.Path == "/internal/v1/provisioning/resolve";
+                if (!directory && !ctx.Request.Path.StartsWithSegments("/v1/provisioning")) { ctx.Response.StatusCode = 404; return; }
+                ctx.Request.Host = new HostString(directory ? "auth.pandacloud.cc" : "oasis.pandacloud.cc");
+                await RelayAsync(ctx, directory ? transport : result.product);
+            });
+            // Resolve the real product endpoint before starting the timed browser journey.
+            using var probe = new HttpRequestMessage(HttpMethod.Get, "https://oasis.pandacloud.cc/v1/provisioning/operations/" + Guid.NewGuid());
+            probe.Headers.Authorization = new("Bearer", Required("JOINT_PRODUCT"));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(75));
+            using var response = await result.product.SendAsync(probe, timeout.Token);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            await result.gateway.StartAsync();
+            return result;
+        }
+
+        internal void Verify()
+        {
+            using var cmd = database.CreateCommand();
+            cmd.CommandText = "SELECT count(DISTINCT tenant_id), count(DISTINCT administrator_id), count(DISTINCT organization_id), count(*) FROM organization_opening WHERE operator_subject = @actor";
+            cmd.Parameters.AddWithValue("actor", OperatorSubject);
+            using var rows = cmd.ExecuteReader();
+            Assert.True(rows.Read());
+            for (var i = 0; i < 4; i++) Assert.Equal(2L, rows.GetInt64(i));
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await gateway.DisposeAsync();
+            product.Dispose();
+            await oasis.DisposeAsync();
+            await database.DisposeAsync();
+        }
+    }
+}
