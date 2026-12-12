@@ -10,8 +10,10 @@ workspace=$(dirname "$root")
 [[ $TMPDIR = /* && $JOINT_PG_BIN = /* ]]
 job=$(mktemp -d "$TMPDIR/joint.XXXXXXXX")
 pid=
+caddy_pid=
 cleanup() {
     if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+    if [[ -n $caddy_pid ]]; then kill "$caddy_pid" 2>/dev/null || true; wait "$caddy_pid" || true; fi
     if [[ -e "$job/db/postmaster.pid" ]]; then
         "$JOINT_PG_BIN/pg_ctl" -D "$job/db" -m fast -w stop || return 1
     fi
@@ -37,7 +39,7 @@ mkdir -p "$job/admin/wwwroot/admin"
 cp -R "$workspace/panda-account-admin/frontend/dist" "$job/admin/wwwroot/admin/ui"
 export ACCOUNT_TEST_OPERATIONS_TOKEN=$(openssl rand -hex 32) JOINT_DIRECTORY=$(openssl rand -hex 32)
 export JOINT_TARGET=$(openssl rand -hex 32) JOINT_PRODUCT=$(openssl rand -hex 32) JOINT_ADMIN=$(openssl rand -hex 32)
-export JOINT_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+source "$root/tests/PandaAuth.Tests/Fixtures/PandaAccount/private-channels.sh"
 (
     cd "$account"
     export ConnectionStrings__Account="Host=$job;Database=panda_account;Username=panda_account_runtime"
@@ -45,8 +47,10 @@ export JOINT_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0
     export Catalogue__ServiceToken=$(openssl rand -hex 32) Operations__ServiceToken=$ACCOUNT_TEST_OPERATIONS_TOKEN
     export Operations__Operators__ffe34276d82143239ca92c6a581e8007=read,provision
     export Provisioning__AdminToken=$JOINT_ADMIN Provisioning__OasisToken=$JOINT_PRODUCT
-    export Provisioning__DirectoryToken=$JOINT_DIRECTORY Provisioning__DirectoryOrigin=http://127.0.0.1:$JOINT_PORT
-    export Provisioning__OasisOrigin=http://127.0.0.1:$JOINT_PORT
+    export Provisioning__DirectoryToken=$JOINT_DIRECTORY Provisioning__DirectoryOrigin=https://localhost:$account_directory
+    export Provisioning__DirectoryClientPem=$job/account-directory.pem Provisioning__DirectoryServerCa=$job/account-directory-server-ca.crt
+    export Provisioning__OasisOrigin=https://localhost:$account_sales
+    export Provisioning__OasisClientPem=$job/account-sales.pem Provisioning__OasisServerCa=$job/account-sales-server-ca.crt
     exec dotnet bin/Debug/net10.0/PandaAccount.Server.dll --urls http://127.0.0.1:0
 ) >"$job/account.log" 2>&1 &
 pid=$!

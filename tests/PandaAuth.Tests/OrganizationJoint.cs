@@ -47,15 +47,6 @@ public sealed partial class PandaAccountBrowserJointTests
         finally { await PgAsync("pg_ctl", "-D", data, "-m", "fast", "-w", "stop"); }
     }
 
-    private sealed class DirectoryChannel(HttpMessageInvoker auth) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
-        {
-            Assert.Equal(Issuer + "internal/v1/provisioning/resolve", request.RequestUri!.AbsoluteUri);
-            return auth.SendAsync(request, ct);
-        }
-    }
-
     private sealed class OrganizationBridge : OasisFixtures::oasis.tests.TestFixtureBase, IAsyncDisposable
     {
         private readonly WebApplication gateway;
@@ -90,6 +81,9 @@ public sealed partial class PandaAccountBrowserJointTests
                 ["Oasis:IdentityBinding:PublicOrigin"] = "https://oasis.pandacloud.cc",
                 ["Oasis:Provisioning:ServiceToken"] = Required("JOINT_PRODUCT"),
                 ["Oasis:Provisioning:DirectoryToken"] = Required("JOINT_TARGET"),
+                ["Oasis:Provisioning:DirectoryOrigin"] = Required("JOINT_RESOLVE"),
+                ["Oasis:Provisioning:DirectoryClientPem"] = Required("JOINT_CLIENT_PEM"),
+                ["Oasis:Provisioning:DirectoryServerCa"] = Required("JOINT_SERVER_CA"),
             };
             var server = CreateFactory(configureAppConfig: config =>
             {
@@ -99,7 +93,6 @@ public sealed partial class PandaAccountBrowserJointTests
                 services.AddOasisOidcAuth(new ConfigurationBuilder().AddInMemoryCollection(settings).Build());
                 services.Configure<OpenIddictClientOptions>(options => options.Registrations.Single().Configuration =
                     new OpenIddictConfiguration { Issuer = new Uri(Issuer), UserInfoEndpoint = new Uri(Issuer + "connect/userinfo") });
-                services.AddHttpClient("provisioning-directory").ConfigurePrimaryHttpMessageHandler(() => new DirectoryChannel(transport));
             });
             using var scope = server.Services.CreateScope();
             var db = new NpgsqlConnection(connection);
@@ -136,7 +129,13 @@ public sealed partial class PandaAccountBrowserJointTests
             {
                 bool directory = ctx.Request.Path == "/internal/v1/provisioning/resolve";
                 if (!directory && !ctx.Request.Path.StartsWithSegments("/v1/provisioning")) { ctx.Response.StatusCode = 404; return; }
-                ctx.Request.Host = new HostString(directory ? "auth.pandacloud.cc" : "oasis.pandacloud.cc");
+                var expected = directory ? "auth.pandacloud.cc" : "oasis.pandacloud.cc";
+                if (ctx.Request.Host.Value != expected || ctx.Request.Headers["X-Forwarded-Proto"] != "https" ||
+                    ctx.Request.Headers["X-Forwarded-Host"] != expected)
+                {
+                    ctx.Response.StatusCode = 421;
+                    return;
+                }
                 if (!result.observedRollback && ctx.Request.Path.StartsWithSegments("/v1/provisioning/operations"))
                 {
                     await using var check = db.CreateCommand();
