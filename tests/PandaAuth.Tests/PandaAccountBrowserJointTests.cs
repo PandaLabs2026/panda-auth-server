@@ -23,6 +23,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Http;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
@@ -33,6 +34,7 @@ using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Features.Authorization;
 using PandaAuth.Server.Infrastructure.Messaging;
+using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
 using Xunit;
@@ -50,7 +52,6 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
     private const string SessionSecret = "synthetic-public-account-browser-session-secret";
     private static readonly string ShellSecret = new('s', 43);
     private static readonly string ActionSecret = new('a', 43);
-    private static readonly Uri AdminIdentityCallback = new(AccountOrigin + "admin/identity/callback/login/pandaauth");
 
     [PostgresTheory]
     [InlineData(false)]
@@ -115,7 +116,7 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             Directory.CreateDirectory(accountAssets);
             File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures/PandaAccount/hosted-admin-action.js"),
                 Path.Combine(accountAssets, "hosted-admin-action.js"));
-            await auth.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience, AdminIdentityCallback);
+            await RegisterIdentityAdminCallbackAsync(auth);
             await auth.EnableTotpAsync();
             using var setup = auth.Host.Services.CreateScope();
             var users = setup.ServiceProvider.GetRequiredService<UserService>();
@@ -314,6 +315,39 @@ public sealed class PandaAccountBrowserJointTests(ITestOutputHelper output)
             await using var db = auth.Context();
             Assert.Equal(1, await db.AdminAuditLogs.CountAsync(row => row.TargetId == roleTarget && row.Action == AdminAuditAction.UserUpdateRoles));
         }
+    }
+
+    private static async Task RegisterIdentityAdminCallbackAsync(SecurityProtocolFixture auth)
+    {
+        using (var scope = auth.Host.Services.CreateScope())
+        {
+            var seed = scope.ServiceProvider.GetRequiredService<IOptions<AuthOptions>>().Value.Seed;
+            seed.Enabled = true;
+            seed.Me.Enabled = false;
+            seed.AdminWeb.Enabled = true;
+            seed.AdminWeb.ClientSecret = SecurityProtocolFixture.Secret;
+            seed.AdminWeb.RedirectUris = [Issuer + "admin/callback/login/pandaauth"];
+            seed.AdminWeb.PostLogoutRedirectUris = [Issuer + "admin/callback/logout/pandaauth"];
+            await DbSeeder.SeedAsync(scope.ServiceProvider);
+            seed.Enabled = false;
+        }
+
+        const string prefix = "Auth:AccountIdentityCallbackRegistration:";
+        var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = Issuer,
+            ["ConnectionStrings:Migration"] = auth.ConnectionString,
+            [prefix + "Database"] = new NpgsqlConnectionStringBuilder(auth.ConnectionString).Database,
+            [prefix + "Enabled"] = "true",
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Development, DisableDefaults = true,
+        }).Environment;
+        using var receipt = new StringWriter();
+        var status = await AccountIdentityCallbackRegistrationCommand.RunAsync(
+            [AccountIdentityCallbackRegistrationCommand.AddArgument], settings, environment, receipt);
+        Assert.True(status == 0, receipt.ToString());
     }
 
     private static async Task RegisterClientAsync(SecurityProtocolFixture auth)
