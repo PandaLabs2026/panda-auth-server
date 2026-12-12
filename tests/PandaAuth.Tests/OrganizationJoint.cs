@@ -78,9 +78,8 @@ public sealed partial class PandaAccountBrowserJointTests
             await auth.EnableTotpAsync();
             using var setup = auth.Host.Services.CreateScope();
             var users = setup.ServiceProvider.GetRequiredService<UserService>();
-            foreach (var name in new[] { "alpha", "bravo" })
-                Assert.True((await users.CreateAsync(new PandaUser { UserName = name, Email = name + "@example.test",
-                    EmailConfirmed = true }, auth.AdminPassword)).Succeeded);
+            Assert.True((await users.CreateAsync(new PandaUser { UserName = "alpha", Email = "alpha@example.test",
+                EmailConfirmed = true, Audience = AccountAudience.Public }, auth.AdminPassword)).Succeeded);
             var connection = new NpgsqlConnectionStringBuilder { Host = socket, Database = "postgres", Pooling = false }.ConnectionString;
             var settings = new Dictionary<string, string?>
             {
@@ -169,6 +168,24 @@ public sealed partial class PandaAccountBrowserJointTests
             using var rows = cmd.ExecuteReader();
             Assert.True(rows.Read());
             for (var i = 0; i < 4; i++) Assert.Equal(2L, rows.GetInt64(i));
+            rows.Close();
+            // The platform operator was explicitly selected only for Bravo. Acting on
+            // Alpha must not have created any membership there for that same identity.
+            cmd.CommandText = """
+                SELECT t.name, m.roles, m.status, o.administrator_id = u.id
+                FROM oasis_user u JOIN tenantmember m ON m.user_id = u.id
+                JOIN tenant t ON t.id = m.tenant_id
+                JOIN organization_opening o ON o.tenant_id = t.id
+                WHERE u.provider_subject = @actor AND u.provider_issuer = @issuer
+                """;
+            cmd.Parameters.AddWithValue("issuer", Issuer);
+            using var memberships = cmd.ExecuteReader();
+            Assert.True(memberships.Read());
+            Assert.Equal("Fixture bravo", memberships.GetString(0));
+            Assert.Contains("tenantadmin", memberships.GetString(1));
+            Assert.Equal("active", memberships.GetString(2));
+            Assert.True(memberships.GetBoolean(3));
+            Assert.False(memberships.Read());
         }
 
         public async ValueTask DisposeAsync()
