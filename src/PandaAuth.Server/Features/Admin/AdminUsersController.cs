@@ -214,6 +214,7 @@ public sealed class AdminUsersController(
         }
         else if (AccountEmailLogin.UsesEmail(configuration, AccountAudience.Platform) ||
             AccountEmailLogin.Required(configuration, "panda-account-web") ||
+            AccountEmailLogin.Required(configuration, AccountEmailLogin.OasisSharedWeb) ||
             AccountEmailLogin.Required(configuration, AccountEmailLogin.DriveDesktop) ||
             AccountEmailLogin.Required(configuration, AccountEmailLogin.BambooWeb) ||
             AccountEmailLogin.Required(configuration, "panda-account-admin-web"))

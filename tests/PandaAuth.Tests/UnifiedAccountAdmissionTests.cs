@@ -19,12 +19,13 @@ public sealed class UnifiedAccountAdmissionTests
     private const string PlatformClient = "unified-platform";
     private const string Scopes = "openid roles email offline_access";
 
-    private static Task<SecurityProtocolFixture> AccountFixtureAsync(bool bamboo = false) =>
+    private static Task<SecurityProtocolFixture> AccountFixtureAsync(string? product = null) =>
         SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
         {
             [AccountAdmission.UnifiedConfigurationKey] = "true",
             ["Auth:EmailLogin:AccountWebEnabled"] = "true",
-            ["Auth:EmailLogin:BambooWebEnabled"] = bamboo.ToString(),
+            ["Auth:EmailLogin:BambooWebEnabled"] = (product == "bamboo-web").ToString(),
+            ["Auth:EmailLogin:OasisSharedWebEnabled"] = (product == "oasis-shared-web").ToString(),
             ["Auth:EmailLogin:AccountAdminEnabled"] = "true",
             ["Auth:ApplicationGrants:AdminShell"] = "true",
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = "true",
@@ -36,9 +37,18 @@ public sealed class UnifiedAccountAdmissionTests
     [PostgresTheory]
     [InlineData("bamboo-web", "panda-account-web")]
     [InlineData("panda-account-web", "bamboo-web")]
-    public async Task BambooSharesVerifiedSubjectAndLogoutWithoutGrantingProductOrAdminRights(string first, string second)
+    public Task BambooSharesVerifiedSubjectAndLogoutWithoutGrantingProductOrAdminRights(string first, string second) =>
+        VerifySharedSessionAsync("bamboo-web", first, second);
+
+    [PostgresTheory]
+    [InlineData("oasis-shared-web", "panda-account-web")]
+    [InlineData("panda-account-web", "oasis-shared-web")]
+    public Task OasisSharedWebReusesAccountAndRevokesOnlyLinkedSession(string first, string second) =>
+        VerifySharedSessionAsync("oasis-shared-web", first, second);
+
+    private static async Task VerifySharedSessionAsync(string product, string first, string second)
     {
-        await using var fixture = await AccountFixtureAsync(bamboo: true);
+        await using var fixture = await AccountFixtureAsync(product);
         var logout = new Uri("http://localhost/logout");
         foreach (var client in new[] { first, second })
             await fixture.RegisterClientAsync(client, publicClient: true, logoutUri: logout);

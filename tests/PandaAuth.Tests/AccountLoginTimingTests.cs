@@ -104,6 +104,7 @@ public class AccountLoginTimingTests
 
     [Theory]
     [InlineData("panda-account-web", "AccountWebEnabled", AccountAudience.Public)]
+    [InlineData("oasis-shared-web", "OasisSharedWebEnabled", AccountAudience.Public)]
     [InlineData("panda-drive-desktop", "DriveDesktopEnabled", AccountAudience.Public)]
     [InlineData("bamboo-web", "BambooWebEnabled", AccountAudience.Public)]
     [InlineData("panda-account-admin-web", "AccountAdminEnabled", AccountAudience.Platform)]
@@ -122,7 +123,8 @@ public class AccountLoginTimingTests
         Assert.True((await users.CreateAsync(user, credentials.Password)).Succeeded);
         Assert.False(AccountEmailLogin.UsesEmail(configuration, audience));
         foreach (var client in new[] { "panda-account-web", "panda-account-admin-web", "bamboo-web", "bamboo-web-other",
-                     "panda-drive-desktop", "panda-drive-desktop-other" })
+                     "panda-drive-desktop", "panda-drive-desktop-other", "oasis-shared-web",
+                     "oasis-web", "oasis-shared-web-other" })
             Assert.Equal(client == clientId, AccountEmailLogin.Required(configuration, client));
         Assert.True(AccountEmailLogin.ProtectsEmail(configuration, user));
         Assert.False(AccountEmailLogin.Satisfied(configuration, clientId, null, user));
