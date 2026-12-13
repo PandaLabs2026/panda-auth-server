@@ -240,6 +240,7 @@ static async Task RunServerAsync(string[] args)
     var authOptions = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
     builder.Services.AddSingleton(authOptions.TenantRouting);
     builder.Services.AddScoped<AccountAdmission>();
+    builder.Services.AddScoped<ApplicationGrantStore>();
     var nativeLogin = isMigrateCommand ? null : NativeLoginRoute.ReadSettings(builder.Configuration, builder.Environment, authOptions.TenantRouting);
     if (!isMigrateCommand &&
         (nativeLogin?.ResourceAccess ?? NativeLoginRoute.ReadResourceAccess(builder.Configuration)) is { } nativeResource)

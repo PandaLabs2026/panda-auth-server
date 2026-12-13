@@ -6,6 +6,7 @@ namespace PandaAuth.Server.Infrastructure.Persistence;
 public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     : DbContext(options)
 {
+    internal DbSet<ApplicationGrant> ApplicationGrants => Set<ApplicationGrant>();
     public DbSet<PandaUser> Users => Set<PandaUser>();
     public DbSet<PublicRegistrationChallenge> PublicRegistrationChallenges => Set<PublicRegistrationChallenge>();
     public DbSet<UserProfile> UserProfiles => Set<UserProfile>();
@@ -53,6 +54,24 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     protected override void OnModelCreating(ModelBuilder builder)
     {
         base.OnModelCreating(builder);
+
+        builder.Entity<ApplicationGrant>(entity =>
+        {
+            entity.ToTable("panda_application_grants", table =>
+            {
+                table.HasCheckConstraint("CK_application_grant_version", """ "Version" > 0 """);
+                table.HasCheckConstraint("CK_application_grant_revocation", """
+                    ("Enabled" AND "RevokedAt" IS NULL AND "RevokedBy" IS NULL)
+                    OR (NOT "Enabled" AND "RevokedAt" IS NOT NULL AND "RevokedBy" IS NOT NULL)
+                    """);
+            });
+            entity.HasKey(x => new { x.UserId, x.ApplicationKey });
+            entity.Property(x => x.ApplicationKey).HasMaxLength(128);
+            entity.Property(x => x.Version).IsConcurrencyToken();
+            entity.Property(x => x.GrantedBy).HasMaxLength(450);
+            entity.Property(x => x.RevokedBy).HasMaxLength(450);
+            entity.HasOne<PandaUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Restrict);
+        });
 
         builder.Entity<TenantTotpPolicy>(entity =>
         {

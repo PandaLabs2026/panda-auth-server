@@ -290,6 +290,47 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("admin_notification_cursors", (string)null);
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.ApplicationGrant", b =>
+                {
+                    b.Property<string>("UserId")
+                        .HasColumnType("text");
+
+                    b.Property<string>("ApplicationKey")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<bool>("Enabled")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTimeOffset>("GrantedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("GrantedBy")
+                        .IsRequired()
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.Property<DateTimeOffset?>("RevokedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("RevokedBy")
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.Property<long>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
+
+                    b.HasKey("UserId", "ApplicationKey");
+
+                    b.ToTable("panda_application_grants", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_application_grant_revocation", "(\"Enabled\" AND \"RevokedAt\" IS NULL AND \"RevokedBy\" IS NULL)\nOR (NOT \"Enabled\" AND \"RevokedAt\" IS NOT NULL AND \"RevokedBy\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_application_grant_version", " \"Version\" > 0 ");
+                        });
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.EmailVerification", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1326,6 +1367,15 @@ namespace PandaAuth.Server.Migrations
                     b.Navigation("Application");
 
                     b.Navigation("Authorization");
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.ApplicationGrant", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("PandaAuth.Server.Domain.EmailVerification", b =>

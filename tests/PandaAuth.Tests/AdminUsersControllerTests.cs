@@ -63,6 +63,34 @@ public class AdminUsersControllerTests
         Assert.False(account.EmailConfirmed);
     }
 
+    [Fact]
+    public async Task ApplicationGrantWritesRequireSeparateAuthorityAndBoundMfa()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        var (controller, provider, _) = Create(config);
+        using var ownedProvider = provider;
+        var request = new AdminUsersController.ApplicationGrantRequest(ApplicationGrant.IdentityAdmin, true, 0);
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+            await controller.SetApplicationGrant("target", request, default)).StatusCode);
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+            await controller.GetApplicationGrants("target", default)).StatusCode);
+        config["Auth:ApplicationGrants:Operators"] = "actor-1";
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+            await controller.SetApplicationGrant("actor-1", request, default)).StatusCode);
+        Assert.IsType<BadRequestResult>(
+            await controller.SetApplicationGrant("target", request with { ExpectedVersion = -1 }, default));
+        var challenge = Assert.IsType<ObjectResult>(await controller.SetApplicationGrant("target", request, default));
+        Assert.Equal(403, challenge.StatusCode);
+        var payload = System.Text.Json.JsonSerializer.SerializeToElement(challenge.Value);
+        Assert.Equal(MfaOperations.AdminSetApplicationGrant, payload.GetProperty("operation").GetString());
+        Assert.True(payload.GetProperty("passwordRequired").GetBoolean());
+        var parameters = payload.GetProperty("parameters");
+        Assert.Equal(ApplicationGrant.IdentityAdmin, parameters.GetProperty("applicationKey").GetString());
+        Assert.Equal("0", parameters.GetProperty("expectedVersion").GetString());
+        Assert.Equal("true", parameters.GetProperty("enabled").GetString());
+        Assert.Empty(provider.GetRequiredService<PandaAuthDbContext>().ApplicationGrants);
+    }
+
     private static AdminPageResult<AdminUserSummary> PageOf(IActionResult result)
     {
         var ok = Assert.IsType<OkObjectResult>(result);

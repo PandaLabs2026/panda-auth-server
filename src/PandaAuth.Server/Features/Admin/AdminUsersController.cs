@@ -449,6 +449,59 @@ public sealed class AdminUsersController(
         return Ok(new AdminResetPasswordResponse(password));
     }
 
+    public sealed record ApplicationGrantRequest(string? ApplicationKey, bool? Enabled, long? ExpectedVersion);
+
+    private bool MayManageGrants(string actor) =>
+        !string.IsNullOrWhiteSpace(actor) &&
+        configuration?["Auth:ApplicationGrants:Operators"]?.Split(',',
+            StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Contains(actor, StringComparer.Ordinal) == true;
+
+    [HttpGet("~" + PandaAuthAdminApi.UserApplicationGrantsTemplate)]
+    public async Task<IActionResult> GetApplicationGrants(string id, CancellationToken ct)
+    {
+        if (!MayManageGrants(User.FindFirstValue(Claims.Subject) ?? "")) return StatusCode(StatusCodes.Status403Forbidden);
+        if (!await db.Users.AnyAsync(u => u.Id == id, ct)) return NotFound();
+        return Ok(await db.ApplicationGrants.AsNoTracking().Where(g => g.UserId == id)
+            .OrderBy(g => g.ApplicationKey)
+            .Select(g => new { g.ApplicationKey, g.Enabled, g.Version, g.GrantedAt, g.GrantedBy, g.RevokedAt, g.RevokedBy })
+            .ToListAsync(ct));
+    }
+
+    [HttpPut("~" + PandaAuthAdminApi.UserApplicationGrantsTemplate)]
+    public async Task<IActionResult> SetApplicationGrant(string id, [FromBody] ApplicationGrantRequest? request,
+        CancellationToken ct)
+    {
+        var actorId = User.FindFirstValue(Claims.Subject) ?? "";
+        if (!MayManageGrants(actorId) || actorId == id) return StatusCode(StatusCodes.Status403Forbidden);
+        if (request?.ApplicationKey is not (ApplicationGrant.AccountAdmin or ApplicationGrant.IdentityAdmin) ||
+            request.Enabled is not { } enabled || request.ExpectedVersion is not { } version || version < 0)
+            return BadRequest();
+        var parameters = new Dictionary<string, string?>
+        {
+            ["applicationKey"] = request.ApplicationKey,
+            ["enabled"] = enabled ? "true" : "false",
+            ["expectedVersion"] = version.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        };
+        if (await MfaOperationGrantGate.ConsumeAsync(this, grants, securityEvents, actorId,
+                MfaOperations.AdminSetApplicationGrant, id, parameters, ct) is { } denied)
+            return denied;
+
+        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, ct);
+        foreach (var subject in new[] { actorId, id }.Order(StringComparer.Ordinal))
+            await AccountSecurityTransaction.LockUserAsync(db, subject, ct);
+        var actor = await userManager.FindByIdAsync(actorId);
+        if (actor is not { Status: UserStatus.Active, Audience: AccountAudience.Platform, EmailConfirmed: true } ||
+            !AccountSecurityVersion.Matches(User, actor) || !AccountAdmission.MatchesPlatformVersion(actor, User) ||
+            !(await userManager.GetRolesAsync(actor)).Contains(PandaUser.AdminRole, StringComparer.OrdinalIgnoreCase))
+            return StatusCode(StatusCodes.Status403Forbidden);
+        var store = HttpContext.RequestServices.GetRequiredService<ApplicationGrantStore>();
+        var state = await store.ChangeAsync(id, request.ApplicationKey, enabled, version, actorId, ct);
+        if (state is null) return Conflict();
+        await transaction.CommitAsync(ct);
+        return Ok(state);
+    }
+
     [HttpGet("~" + PandaAuthAdminApi.UserPlatformAccessTemplate)]
     public async Task<IActionResult> GetPlatformAccess(string id, [FromServices] IConfiguration configuration)
     {
