@@ -10,5 +10,31 @@ export PATH="$DOTNET_ROOT:$PATH"
 # Avoid diagnostic pipes outliving the managed resource tree.
 export DOTNET_EnableDiagnostics=0 DOTNET_CLI_USE_MSBUILD_SERVER=0
 export PANDA_AUTH_TEST_POSTGRES="Host=$PGHOST;Port=$PGPORT;Database=$PGDATABASE;Username=$PGUSER"
+# For identity-browser build with -p:PandaAccountBrowserJoint=true first,
+# build the sibling Admin frontend and supply absolute Node and Chromium paths.
+if [[ $# == 1 && $1 == identity-browser ]]; then
+    [[ "$PANDA_ACCOUNT_TEST_NODE" == /* && -x "$PANDA_ACCOUNT_TEST_NODE" ]]
+    [[ "$PANDA_ACCOUNT_TEST_CHROMIUM" == /* && -x "$PANDA_ACCOUNT_TEST_CHROMIUM" ]]
+    PANDA_ACCOUNT_WEB_ROOT="$(cd ../panda-account-web && pwd -P)"
+    export PANDA_ACCOUNT_WEB_ROOT
+    dist=../panda-account-admin/frontend/dist
+    [[ -f "$dist/index.html" && -d "$PANDA_ACCOUNT_WEB_ROOT/src/PandaAuth.Me" ]]
+    PANDA_ACCOUNT_ADMIN_ROOT=$(mktemp -d "$TMPDIR/account-admin.XXXXXXXX")
+    export PANDA_ACCOUNT_ADMIN_ROOT
+    mkdir -p "$PANDA_ACCOUNT_ADMIN_ROOT/wwwroot/admin/ui"
+    cp -R "$dist/." "$PANDA_ACCOUNT_ADMIN_ROOT/wwwroot/admin/ui/"
+    # Release compiler memory before starting the browser and three test hosts.
+    joint=(tests/PandaAuth.Tests/PandaAuth.Tests.csproj --no-build -m:1 -p:PandaAccountBrowserJoint=true)
+    discovered=$("$DOTNET_ROOT/dotnet" test "${joint[@]}" --list-tests)
+    for name in IdentityOnlyOperatorGrantsBusinessAccessThroughAccount IdentityRoleChangeUsesTheIssuerAndSurvivesBrowserReturn; do
+        grep -Fq "PandaAccountBrowserJointTests.$name" <<< "$discovered" || {
+            echo "Missing $name. Build the joint test project before running." >&2
+            exit 1
+        }
+    done
+    exec "$DOTNET_ROOT/dotnet" test "${joint[@]}" \
+        --filter 'FullyQualifiedName~IdentityOnlyOperatorGrantsBusinessAccessThroughAccount|FullyQualifiedName~IdentityRoleChangeUsesTheIssuerAndSurvivesBrowserReturn|FullyQualifiedName~MfaOperationGrantTests|FullyQualifiedName~HostedAdminActionTests'
+fi
+[[ $# == 0 ]]
 exec "$DOTNET_ROOT/dotnet" test tests/PandaAuth.Tests/PandaAuth.Tests.csproj --no-restore -m:1 \
-    --filter 'FullyQualifiedName~PostgresTestBoundaryTests|FullyQualifiedName~UnifiedAccountAdmissionTests|FullyQualifiedName~HostedAdminActionTests|FullyQualifiedName~ApplicationGrantTests'
+    --filter 'FullyQualifiedName~PostgresTestBoundaryTests|FullyQualifiedName~UnifiedAccountAdmissionTests|FullyQualifiedName~HostedAdminActionTests|FullyQualifiedName~ApplicationGrantAuditTests|FullyQualifiedName~ApplicationGrantTests'
