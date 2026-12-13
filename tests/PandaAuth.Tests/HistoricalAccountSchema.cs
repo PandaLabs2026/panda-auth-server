@@ -23,7 +23,8 @@ internal static class HistoricalAccountSchema
             modelBuilder.UseOpenIddict();
             modelBuilder.Entity<PandaUser>()
                 .Ignore(user => user.Audience)
-                .Ignore(user => user.PlatformAccessVersion);
+                .Ignore(user => user.PlatformAccessVersion)
+                .Ignore(user => user.EmailActivationPending);
         }
     }
 }
