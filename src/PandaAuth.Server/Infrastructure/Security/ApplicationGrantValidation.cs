@@ -15,6 +15,18 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
         AccountEmailLogin.Required(config, client) &&
         config?.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}") == true;
 
+    internal static bool IdentityEnabled(IConfiguration? config, string? client) =>
+        client == PandaAuthAdminApi.ClientId && UsesIndependentAdmission(config, "panda-account-admin-web") &&
+        config!.GetValue<bool>("Auth:ApplicationGrants:AdminShell") &&
+        config!.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}");
+
+    internal static bool IdentityCallback(IConfiguration? config, OpenIddictRequest request) =>
+        IdentityEnabled(config, request.ClientId) &&
+        request.RedirectUri == Configuration.AccountIdentityCallbackRegistrationCommand.LoginCallback;
+
+    internal static bool IdentityTicket(ClaimsPrincipal? source) =>
+        source?.HasClaim(c => c.Type == VersionClaim && c.Value.StartsWith("workspace:", StringComparison.Ordinal)) == true;
+
     internal bool UsesShell(string? client) => UsesIndependentAdmission(configuration, client) &&
         configuration!.GetValue<bool>("Auth:ApplicationGrants:AdminShell") &&
         configuration!.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}");
@@ -59,8 +71,10 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
     // Only previously approved clients move to versioned admission. Once a credential
     // carries a version it remains bound even during a configuration rollback.
     internal async Task<bool> ValidateAsync(string subject, string? client, ClaimsPrincipal? source,
-        ClaimsPrincipal? destination, CancellationToken ct)
+        ClaimsPrincipal? destination, CancellationToken ct, bool workspace = false)
     {
+        workspace |= IdentityTicket(source);
+        if (workspace && !IdentityEnabled(configuration, client)) return false;
         if (UsesShell(client))
         {
             var access = await ShellAsync(subject, source, ct);
@@ -78,7 +92,7 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
         var current = await store.ReadAsync(subject, key, ct);
         if (!current.Enabled || current.Version <= 0) return false;
         // Separate pre-cutover tickets from credentials issued without platform membership.
-        var prefix = UsesIndependentAdmission(configuration, client) ? "independent:" : "";
+        var prefix = workspace ? "workspace:" : UsesIndependentAdmission(configuration, client) ? "independent:" : "";
         var value = prefix + key + ":" + current.Version.ToString(CultureInfo.InvariantCulture);
         if (source is not null && versions[0].Value != value) return false;
         if (destination?.Identity is ClaimsIdentity identity)

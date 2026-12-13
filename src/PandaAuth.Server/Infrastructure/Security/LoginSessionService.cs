@@ -40,10 +40,10 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     // Reuse the validated sign-in only. The authorization endpoint still checks the target
     // audience, grant, scope, authentication age and security version before issuing a code.
     internal async Task<(string Scheme, AuthenticateResult Ticket)> ForAuthorizationAsync(
-        HttpContext context, string scheme, string? clientId)
+        HttpContext context, string scheme, string? clientId, bool workspace = false)
     {
         var direct = await context.AuthenticateAsync(scheme);
-        if (!AccountSsoEnabled || !AccountEmailLogin.Required(configuration, clientId))
+        if (!AccountSsoEnabled || (!workspace && !AccountEmailLogin.Required(configuration, clientId)))
             return (scheme, direct);
 
         var other = OtherScheme(scheme);

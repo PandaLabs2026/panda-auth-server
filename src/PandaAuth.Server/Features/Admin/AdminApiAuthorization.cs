@@ -20,6 +20,18 @@ internal static class AdminApiAuthorization
            && presenters[0] == PandaAuthAdminApi.ClientId
            && principal.HasClaim(OpenIddictConstants.Claims.Role, PandaAuthRoles.Admin);
 
+    internal static async Task<bool> CurrentActorAsync(PandaUser? user, ClaimsPrincipal principal,
+        UserService users, AccountAdmission admission, CancellationToken ct)
+    {
+        if (user is not { Status: UserStatus.Active }) return false;
+        if (!ApplicationGrantValidation.IdentityTicket(principal))
+            return user.Audience == AccountAudience.Platform && AccountAdmission.MatchesPlatformVersion(user, principal);
+        return user.EmailConfirmed && !user.EmailActivationPending &&
+            AccountSecurityVersion.Matches(principal, user) &&
+            await admission.AllowsTokenAsync(user, principal, ct) &&
+            (await users.GetRolesAsync(user)).Contains(PandaAuthRoles.Admin, StringComparer.OrdinalIgnoreCase);
+    }
+
     /// <summary>API step-up rejection must not invoke the host's default cookie forbid redirect.</summary>
     public static Microsoft.AspNetCore.Mvc.ObjectResult MfaRequired()
         => new(new { mfaRequired = true }) { StatusCode = StatusCodes.Status403Forbidden };
@@ -46,7 +58,7 @@ internal sealed class AdminResourceRequirement : IAuthorizationRequirement;
 /// 绑定引导信号由不走本策略的 /admin-api/session 提供。
 /// </summary>
 internal sealed class AdminResourceHandler(
-    UserService users,
+    UserService users, AccountAdmission admission,
     Infrastructure.Persistence.PandaAuthDbContext db) : AuthorizationHandler<AdminResourceRequirement>
 {
     protected override async Task HandleRequirementAsync(AuthorizationHandlerContext context, AdminResourceRequirement requirement)
@@ -55,7 +67,7 @@ internal sealed class AdminResourceHandler(
         var subject = context.User.GetClaim(OpenIddictConstants.Claims.Subject);
         if (string.IsNullOrEmpty(subject)) return;
         var user = await users.FindByIdAsync(subject);
-        if (user is not { Status: UserStatus.Active, Audience: AccountAudience.Platform }) return;
+        if (!await AdminApiAuthorization.CurrentActorAsync(user, context.User, users, admission, CancellationToken.None)) return;
         var totpBound = await db.TotpFactors.AnyAsync(factor =>
             factor.UserId == subject && factor.RevokedAt == null && factor.ConfirmedAt != null,
             CancellationToken.None);

@@ -25,9 +25,10 @@ public sealed class AdminSessionController(PandaAuthDbContext db) : Controller
     {
         if (!AdminApiAuthorization.HasResource(User)) return Forbid();
         var subject = User.FindFirst(Claims.Subject)?.Value;
-        if (string.IsNullOrEmpty(subject) || !await db.Users.AnyAsync(
-                user => user.Id == subject && user.Status == UserStatus.Active &&
-                        user.Audience == AccountAudience.Platform, cancellationToken))
+        if (string.IsNullOrEmpty(subject)) return Forbid();
+        var users = HttpContext.RequestServices.GetRequiredService<UserService>();
+        if (!await AdminApiAuthorization.CurrentActorAsync(await users.FindByIdAsync(subject), User, users,
+                HttpContext.RequestServices.GetRequiredService<AccountAdmission>(), cancellationToken))
             return Forbid();
 
         var totpBound = await db.TotpFactors.AnyAsync(

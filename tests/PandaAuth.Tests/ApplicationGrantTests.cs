@@ -1,3 +1,6 @@
+using Microsoft.AspNetCore.Authorization;
+using PandaAuth.Server.Features.Admin;
+using PandaAuth.Server.Configuration;
 using System.Security.Claims;
 using Microsoft.Extensions.Configuration;
 using OpenIddict.Abstractions;
@@ -13,6 +16,57 @@ namespace PandaAuth.Tests;
 
 public sealed class ApplicationGrantTests
 {
+    [Fact]
+    public async Task IdentityWorkspaceRequiresExactCallbackLiveGrantRoleAndConfirmedTotp()
+    {
+        const string client = PandaAuthAdminApi.ClientId;
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config[AccountAdmission.UnifiedConfigurationKey] = "true";
+        config["Auth:EmailLogin:AccountAdminEnabled"] = "true";
+        config["Auth:ApplicationGrants:AdminShell"] = "true";
+        config[$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = "true";
+        config[$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = "true";
+        var request = new OpenIddictRequest { ClientId = client,
+            RedirectUri = AccountIdentityCallbackRegistrationCommand.LoginCallback };
+        Assert.True(ApplicationGrantValidation.IdentityCallback(config, request));
+        request.RedirectUri += "/other";
+        Assert.False(ApplicationGrantValidation.IdentityCallback(config, request));
+        using var host = TestUserStoreHost.Create(configuration: config);
+        var users = host.GetRequiredService<UserService>();
+        var db = host.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser { EmailConfirmed = true, Email = "actor@example.test", UserName = "actor",
+            Audience = AccountAudience.Public };
+        Assert.True((await users.CreateAsync(user)).Succeeded);
+        var store = host.GetRequiredService<ApplicationGrantStore>();
+        var gate = host.GetRequiredService<ApplicationGrantValidation>();
+        var token = new ClaimsPrincipal(new ClaimsIdentity([
+            new Claim("sub", user.Id), new Claim("role", PandaAuthRoles.Admin),
+            new Claim(PandaAuthClaims.SecurityVersion, AccountSecurityVersion.From(user)),
+            new Claim(PandaAuthClaims.SubjectType, PandaAuthClaims.SubjectTypes.Human)
+        ], "test")).SetPresenters(client).SetAudiences(PandaAuthAdminApi.Audience).SetScopes(PandaAuthAdminApi.Scope);
+        Assert.False(await gate.ValidateAsync(user.Id, client, null, token, default, workspace: true));
+        await store.ChangeAsync(user.Id, ApplicationGrant.IdentityAdmin, true, 0, "operator", default);
+        Assert.True(await gate.ValidateAsync(user.Id, client, null, token, default, workspace: true));
+        var handler = new AdminResourceHandler(users, host.GetRequiredService<AccountAdmission>(), db);
+        async Task<bool> Allowed()
+        {
+            var check = new AuthorizationHandlerContext([new AdminResourceRequirement()], token, null);
+            await handler.HandleAsync(check);
+            return check.HasSucceeded;
+        }
+        Assert.False(await Allowed());
+        await host.GetRequiredService<RoleService>().CreateAsync(new PandaRole { Name = PandaAuthRoles.Admin });
+        await users.AddToRoleAsync(user, PandaAuthRoles.Admin);
+        // Role changes rotate the security stamp. Simulate a freshly authenticated principal.
+        token.SetClaim(PandaAuthClaims.SecurityVersion, AccountSecurityVersion.From(user));
+        Assert.False(await Allowed());
+        db.TotpFactors.Add(new MfaTotpFactor { UserId = user.Id, ConfirmedAt = DateTimeOffset.UtcNow });
+        await db.SaveChangesAsync();
+        Assert.True(await Allowed());
+        await store.ChangeAsync(user.Id, ApplicationGrant.IdentityAdmin, false, 1, "operator", default);
+        Assert.False(await Allowed());
+    }
+
     [Theory]
     [InlineData(ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin)]
     [InlineData(ApplicationGrant.IdentityAdmin, ApplicationGrant.AccountAdmin)]

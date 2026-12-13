@@ -83,13 +83,14 @@ public sealed class AuthorizationController(
             }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         }
 
-        var independent = ApplicationGrantValidation.UsesIndependentAdmission(
+        var workspace = ApplicationGrantValidation.IdentityCallback(HttpContext.RequestServices.GetService<IConfiguration>(), request);
+        var independent = workspace || ApplicationGrantValidation.UsesIndependentAdmission(
             HttpContext.RequestServices.GetService<IConfiguration>(), request.ClientId);
         if (independent && (audience != AccountAudience.Platform || tenantContextAccessor.Current is not null))
             return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         var loginAudience = independent ? AccountAudience.Public : audience.Value;
         var (loginScheme, authResult) = await signInManager.ForAuthorizationAsync(
-            HttpContext, LoginSessionService.SchemeFor(loginAudience), request.ClientId);
+            HttpContext, LoginSessionService.SchemeFor(loginAudience), request.ClientId, workspace);
         if (authResult is not { Succeeded: true })
         {
             // prompt=none：客户端声明不得出现交互界面——未认证时按 OIDC 必须把
@@ -147,7 +148,7 @@ public sealed class AuthorizationController(
         // prompt=login / max_age 超龄：客户端要求一次比当前会话更新的认证。先注销当前会话再挑战，
         // 强制回登录页——静默放行会让过期会话继续发码，auth_time 语义失真（Fleet auth_time 契约）。
         var requiresReauthentication = request.HasPromptValue(PromptValues.Login) ||
-            !AccountEmailLogin.Satisfied(HttpContext.RequestServices.GetService<IConfiguration>(), request.ClientId, authResult.Principal, user) ||
+            !AccountEmailLogin.Satisfied(HttpContext.RequestServices.GetService<IConfiguration>(), request.ClientId, authResult.Principal, user, workspace) ||
             (!independent && audience == AccountAudience.Platform && !AccountAdmission.MatchesPlatformVersion(user, authResult.Principal)) ||
             !AccountSecurityVersion.Matches(authResult.Principal, user) ||
             ExceedsMaxAge(request.MaxAge, authenticatedAt, clock.GetUtcNow().ToUnixTimeSeconds());
@@ -158,10 +159,10 @@ public sealed class AuthorizationController(
             return ChallengeLogin(request, loginAudience);
         }
 
-        var principal = await CreatePrincipalAsync(user, request.GetScopes(), authResult.Principal, audience: audience.Value, independent: independent);
+        var principal = await CreatePrincipalAsync(user, request.GetScopes(), authResult.Principal, audience: audience.Value, independent: independent, workspace: workspace);
 
         if (!await HttpContext.RequestServices.GetRequiredService<ApplicationGrantValidation>()
-                .ValidateAsync(user.Id, request.ClientId, null, principal, HttpContext.RequestAborted))
+                .ValidateAsync(user.Id, request.ClientId, null, principal, HttpContext.RequestAborted, workspace))
             return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 
         if (audience == AccountAudience.Public && user.Audience == AccountAudience.Public &&
@@ -253,11 +254,12 @@ public sealed class AuthorizationController(
 
         var admission = HttpContext.RequestServices.GetRequiredService<AccountAdmission>();
         var audience = await admission.ResolveAsync(request.ClientId, HttpContext.RequestAborted);
-        var independent = ApplicationGrantValidation.UsesIndependentAdmission(configuration, request.ClientId);
+        var workspace = ApplicationGrantValidation.IdentityTicket(authResult.Principal);
+        var independent = workspace || ApplicationGrantValidation.UsesIndependentAdmission(configuration, request.ClientId);
         if (audience is null || !admission.Allows(user, independent ? AccountAudience.Public : audience)
             || (independent && (audience != AccountAudience.Platform || tenantContextAccessor.Current is not null
                 || authResult.Principal!.HasClaim(c => c.Type == AccountAdmission.PlatformAccessVersionClaim)))
-            || !AccountEmailLogin.Satisfied(configuration, request.ClientId, authResult.Principal, user)
+            || !AccountEmailLogin.Satisfied(configuration, request.ClientId, authResult.Principal, user, workspace)
             || (authResult.Principal!.HasClaim(AccountAdmission.PublicLoginContextClaim, "true") && audience != AccountAudience.Public)
             || (!independent && audience == AccountAudience.Platform && !AccountAdmission.MatchesPlatformVersion(user, authResult.Principal)))
             return InvalidGrant("账号不适用于此客户端。");
@@ -279,7 +281,7 @@ public sealed class AuthorizationController(
             return InvalidGrant("授权票据无效或已过期。");
 
         var principal = await CreatePrincipalAsync(user, authResult.Principal!.GetScopes(), authResult.Principal,
-            Claims.AuthenticationTime, audience.Value, independent);
+            Claims.AuthenticationTime, audience.Value, independent, workspace);
         if (!await HttpContext.RequestServices.GetRequiredService<ApplicationGrantValidation>()
                 .ValidateAsync(user.Id, request.ClientId, authResult.Principal, principal, HttpContext.RequestAborted))
             return InvalidGrant("应用授权已变更，请重新登录。");
@@ -319,7 +321,8 @@ public sealed class AuthorizationController(
     private IActionResult ChallengeLogin(OpenIddictRequest request, AccountAudience audience)
     {
         var returnUrl = BuildAuthenticationRedirectUri(request);
-        if (AccountEmailLogin.Required(HttpContext.RequestServices.GetService<IConfiguration>(), request.ClientId))
+        if (ApplicationGrantValidation.IdentityCallback(HttpContext.RequestServices.GetService<IConfiguration>(), request) ||
+            AccountEmailLogin.Required(HttpContext.RequestServices.GetService<IConfiguration>(), request.ClientId))
         {
             var token = EmailLoginContinuation.Issue(HttpContext, returnUrl, audience, request.ClientId!);
             return LocalRedirect(Request.PathBase + "/account/login" + QueryString.Create("continuation", token));
@@ -546,7 +549,7 @@ public sealed class AuthorizationController(
     // internal 而非 private：签发给 AT 的声明集合属对外契约（角色受 roles scope 约束），需要可测。
     internal async Task<ClaimsPrincipal> CreatePrincipalAsync(PandaUser user, ImmutableArray<string> scopes,
         ClaimsPrincipal? mfaSource = null, string authenticationTimeClaim = LoginSessionService.AuthenticatedAtClaim,
-        AccountAudience? audience = null, bool independent = false)
+        AccountAudience? audience = null, bool independent = false, bool workspace = false)
     {
         var context = audience ?? user.Audience;
         // Callers select only the validated login-cookie or OpenIddict-ticket claim, explicitly.
@@ -608,6 +611,9 @@ public sealed class AuthorizationController(
         //
         // 另注：本服务签发的 AT 是**加密的 JWE**（OpenIddict 注册了加密密钥），载荷不可直接解码；
         // 资源服务器应经 `/connect/introspect` 读取声明（需授予该客户端内省权限），而不是解 JWT。
+        if (workspace && scopes.Contains(Scopes.Roles) && scopes.Contains(PandaAuthAdminApi.Scope) &&
+            (await userManager.GetRolesAsync(user)).Contains(PandaAuthRoles.Admin, StringComparer.OrdinalIgnoreCase))
+            identity.AddClaim(new Claim(Claims.Role, PandaAuthRoles.Admin));
         if (context == AccountAudience.Platform && !independent)
         {
             if (scopes.Contains(Scopes.Roles))

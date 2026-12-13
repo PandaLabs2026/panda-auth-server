@@ -41,7 +41,8 @@ internal sealed class AccountAdmission(IOpenIddictApplicationManager application
         if (grants is not null && !await grants.ValidateTokenAsync(account.Id, principal, cancellationToken))
             return false;
         var presenters = principal.GetPresenters();
-        if (presenters.Length == 1 && ApplicationGrantValidation.UsesIndependentAdmission(configuration, presenters[0]))
+        if (presenters.Length == 1 && (ApplicationGrantValidation.UsesIndependentAdmission(configuration, presenters[0]) ||
+            ApplicationGrantValidation.IdentityTicket(principal)))
             return grants is not null && account.EmailConfirmed && !account.EmailActivationPending &&
                 !principal.HasClaim(c => c.Type is PlatformAccessVersionClaim or PublicLoginContextClaim);
         if (principal.HasClaim(PublicLoginContextClaim, "true"))

@@ -497,8 +497,9 @@ public sealed class AdminUsersController(
         foreach (var subject in new[] { actorId, id }.Order(StringComparer.Ordinal))
             await AccountSecurityTransaction.LockUserAsync(db, subject, ct);
         var actor = await userManager.FindByIdAsync(actorId);
-        if (actor is not { Status: UserStatus.Active, Audience: AccountAudience.Platform, EmailConfirmed: true } ||
-            !AccountSecurityVersion.Matches(User, actor) || !AccountAdmission.MatchesPlatformVersion(actor, User) ||
+        if (actor is not { EmailConfirmed: true } || !AccountSecurityVersion.Matches(User, actor) ||
+            !await AdminApiAuthorization.CurrentActorAsync(actor, User, userManager,
+                HttpContext.RequestServices.GetRequiredService<AccountAdmission>(), ct) ||
             !(await userManager.GetRolesAsync(actor)).Contains(PandaUser.AdminRole, StringComparer.OrdinalIgnoreCase))
             return StatusCode(StatusCodes.Status403Forbidden);
         var store = HttpContext.RequestServices.GetRequiredService<ApplicationGrantStore>();

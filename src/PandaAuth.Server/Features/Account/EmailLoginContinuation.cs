@@ -25,7 +25,9 @@ internal sealed record EmailLoginContinuation(string ReturnUrl, AccountAudience 
         try
         {
             var flow = JsonSerializer.Deserialize<EmailLoginContinuation>(Protector(context).Unprotect(token[Prefix.Length..]));
-            return flow is not null && AccountEmailLogin.Required(context.RequestServices.GetService<IConfiguration>(), flow.ClientId)
+            var config = context.RequestServices.GetService<IConfiguration>();
+            return flow is not null && (AccountEmailLogin.Required(config, flow.ClientId) ||
+                (flow.Audience == AccountAudience.Public && ApplicationGrantValidation.IdentityEnabled(config, flow.ClientId)))
                 ? flow : null;
         }
         catch (Exception error) when (error is CryptographicException or JsonException)

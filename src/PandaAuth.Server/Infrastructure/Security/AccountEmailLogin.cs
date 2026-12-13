@@ -22,8 +22,8 @@ internal static class AccountEmailLogin
     };
 
     internal static bool Satisfied(IConfiguration? configuration, string? clientId,
-        System.Security.Claims.ClaimsPrincipal? source, PandaUser user) =>
-        !Required(configuration, clientId) ||
+        System.Security.Claims.ClaimsPrincipal? source, PandaUser user, bool workspace = false) =>
+        (!workspace && !Required(configuration, clientId)) ||
         (user.EmailConfirmed && !user.EmailActivationPending && !string.IsNullOrWhiteSpace(user.Email)
             && user.NormalizedEmail == UserService.Normalize(user.Email.Trim())
             && source?.FindAll(Evidence).Select(c => c.Value).SequenceEqual(["true"]) == true);
