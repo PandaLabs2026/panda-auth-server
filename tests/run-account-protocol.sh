@@ -10,6 +10,23 @@ export PATH="$DOTNET_ROOT:$PATH"
 # Avoid diagnostic pipes outliving the managed resource tree.
 export DOTNET_EnableDiagnostics=0 DOTNET_CLI_USE_MSBUILD_SERVER=0
 export PANDA_AUTH_TEST_POSTGRES="Host=$PGHOST;Port=$PGPORT;Database=$PGDATABASE;Username=$PGUSER"
+# Restore the solution with -p:BambooInternetJoint=true before this isolated lane.
+if [[ $# == 1 && $1 == bamboo ]]; then
+    export BambooInternetJoint=true
+    python3 -IB scripts/verify_server.py build --no-restore
+    # Do not inherit connection overrides when creating the disposable product database.
+    env -i PATH=/usr/bin:/bin PGHOST="$PGHOST" PGPORT="$PGPORT" PGUSER="$PGUSER" PGDATABASE="$PGDATABASE" \
+        psql -Xqw -v ON_ERROR_STOP=1 <<'SQL'
+CREATE ROLE bamboo_goal_runtime LOGIN;
+CREATE ROLE bamboo_goal_migration LOGIN;
+CREATE DATABASE bamboo_goal_internet OWNER bamboo_goal_migration;
+SQL
+    export BAMBOO_INTERNET_TEST_POSTGRES="Host=$PGHOST;Port=$PGPORT;Database=bamboo_goal_internet;Username=bamboo_goal_runtime"
+    ConnectionStrings__KnowledgeMigration="Host=$PGHOST;Port=$PGPORT;Database=bamboo_goal_internet;Username=bamboo_goal_migration" \
+        dotnet ../panda-bamboo-server/src/Knowledge.Pilot/bin/Debug/net10.0/Knowledge.Pilot.dll \
+        --migrate-internet-workspaces --runtime-role bamboo_goal_runtime
+    exec python3 -IB scripts/verify_server.py test --filter 'FullyQualifiedName~BambooInternetJointTests|FullyQualifiedName~BambooSharesVerifiedSubject'
+fi
 # For identity-browser build with -p:PandaAccountBrowserJoint=true first,
 # build the sibling standalone Me and Admin frontends and supply absolute Node and Chromium paths.
 if [[ $# == 1 && $1 == identity-browser ]]; then
