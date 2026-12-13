@@ -12,6 +12,7 @@ internal static class AccountEmailLogin
     internal static bool UsesEmail(IConfiguration configuration, string nativeClientId) =>
         NativeClients(configuration).Contains(nativeClientId, StringComparer.Ordinal);
 
+    internal const string DriveDesktop = "panda-drive-desktop";
     internal const string BambooWeb = "bamboo-web";
     internal const string Evidence = "panda_verified_email_login";
 
@@ -19,6 +20,7 @@ internal static class AccountEmailLogin
     {
         "panda-account-web" => configuration?.GetValue<bool>("Auth:EmailLogin:AccountWebEnabled") == true,
         "panda-account-admin-web" => configuration?.GetValue<bool>("Auth:EmailLogin:AccountAdminEnabled") == true,
+        DriveDesktop => configuration?.GetValue<bool>("Auth:EmailLogin:DriveDesktopEnabled") == true,
         BambooWeb => configuration?.GetValue<bool>("Auth:EmailLogin:BambooWebEnabled") == true,
         _ => false
     };
@@ -32,7 +34,7 @@ internal static class AccountEmailLogin
 
     internal static bool ProtectsEmail(IConfiguration? configuration, PandaUser user) =>
         ((UsesEmail(configuration, AccountAudience.Public) || Required(configuration, "panda-account-web") ||
-          Required(configuration, BambooWeb)) &&
+          Required(configuration, BambooWeb) || Required(configuration, DriveDesktop)) &&
             AccountAdmission.Allows(user, AccountAudience.Public, configuration)) ||
         (user.Audience == AccountAudience.Platform &&
             (UsesEmail(configuration, AccountAudience.Platform) || Required(configuration, "panda-account-admin-web") || NativeClients(configuration).Length > 0));

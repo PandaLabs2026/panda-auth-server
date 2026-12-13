@@ -24,6 +24,79 @@ namespace PandaAuth.Tests;
 
 public sealed class PublicRegistrationProtocolTests
 {
+    private static (IConfiguration, IHostEnvironment) DriveRegistration(SecurityProtocolFixture fixture, string driveSecret)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
+            ["ConnectionStrings:Migration"] = fixture.ConnectionString,
+            ["Auth:PublicDriveClientRegistration:Enabled"] = "true",
+            ["Auth:PublicDriveClientRegistration:Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
+            ["Auth:PublicDriveClientRegistration:IntrospectionSecret"] = driveSecret,
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Development, DisableDefaults = true,
+        }).Environment;
+        return (config, environment);
+    }
+
+    [PostgresTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AccountLogoutInvalidatesOnlyLinkedDriveAccessToken(bool driveFirst)
+    {
+        const string me = "panda-account-web";
+        const string email = "security-admin@example.test";
+        const string secret = "synthetic-drive-introspection-protocol-secret";
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
+        {
+            [AccountAdmission.UnifiedConfigurationKey] = "true",
+            ["Auth:EmailLogin:AccountWebEnabled"] = "true",
+            ["Auth:EmailLogin:DriveDesktopEnabled"] = "true",
+            [LoginSessionService.AccountSsoKey] = "true",
+            [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
+        });
+        var (config, environment) = DriveRegistration(fixture, secret);
+        Assert.Equal(0, await PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.DriveArgument], config, environment, TextWriter.Null));
+        var logout = new Uri("http://localhost/logout");
+        await fixture.RegisterClientAsync(me, publicClient: true, logoutUri: logout);
+        await fixture.EnableTotpAsync();
+        using var browser = fixture.Browser();
+        using var other = fixture.Browser();
+        using var server = fixture.Browser();
+
+        Task<JsonElement> Drive(HttpClient client, bool silent) =>
+            fixture.IssueAsync(client, "panda-drive-desktop", "openid drive.team.sync",
+                callbackUri: new Uri("http://127.0.0.1:47652/drive/callback"),
+                userName: email, silent: silent, publicClient: true);
+
+        async Task<bool> Active(JsonElement tokens)
+        {
+            using var response = await server.PostAsync("/connect/introspect", Form(
+                ("client_id", "panda-drive-introspection"), ("client_secret", secret),
+                ("token", tokens.GetProperty("access_token").GetString()!)));
+            response.EnsureSuccessStatusCode();
+            return (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("active").GetBoolean();
+        }
+
+        var drive = driveFirst ? await Drive(browser, false) : default;
+        var account = await fixture.IssueAsync(browser, me, "openid email", userName: email, silent: driveFirst);
+        if (!driveFirst) drive = await Drive(browser, true);
+        var separate = await Drive(other, false);
+        Assert.Equal(fixture.UserId, ReadIdentity(drive).GetProperty("sub").GetString());
+        Assert.Equal(fixture.UserId, ReadIdentity(account).GetProperty("sub").GetString());
+        Assert.True(await Active(drive));
+        Assert.True(await Active(separate));
+        using var result = await browser.GetAsync("/connect/logout?client_id=" + me +
+            "&post_logout_redirect_uri=" + Uri.EscapeDataString(logout.AbsoluteUri) +
+            "&id_token_hint=" + Uri.EscapeDataString(account.GetProperty("id_token").GetString()!));
+        Assert.Equal(HttpStatusCode.Redirect, result.StatusCode);
+        Assert.False(await Active(drive));
+        Assert.True(await Active(separate));
+    }
+
     [PostgresFact]
     public async Task RegistrationMailBudgetAppliesAcrossDifferentAddresses()
     {
@@ -106,18 +179,7 @@ public sealed class PublicRegistrationProtocolTests
         const string driveSecret = "synthetic-drive-introspection-protocol-secret";
         var clientId = accountCenterRegistration ? publicMe : "registration-protocol-test";
         var redirectUri = accountCenterRegistration ? meReturn : "http://localhost/callback";
-        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
-            ["ConnectionStrings:Migration"] = fixture.ConnectionString,
-            ["Auth:PublicDriveClientRegistration:Enabled"] = "true",
-            ["Auth:PublicDriveClientRegistration:Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
-            ["Auth:PublicDriveClientRegistration:IntrospectionSecret"] = driveSecret,
-        }).Build();
-        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
-        {
-            EnvironmentName = Environments.Development, DisableDefaults = true,
-        }).Environment;
+        var (config, environment) = DriveRegistration(fixture, driveSecret);
         using (var scope = fixture.Host.Services.CreateScope())
         {
             var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();

@@ -150,7 +150,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
 
     internal async Task<JsonElement> IssueAsync(HttpClient browser, string clientId, string scopes = "openid roles offline_access",
         Func<Task>? beforeExchange = null, HttpStatusCode expected = HttpStatusCode.OK, Uri? callbackUri = null,
-        string userName = "security-admin", bool silent = false)
+        string userName = "security-admin", bool silent = false, bool publicClient = false)
     {
         var redirectUri = callbackUri?.AbsoluteUri ?? "http://localhost/callback";
         var authorize = "/connect/authorize?client_id=" + Uri.EscapeDataString(clientId) +
@@ -168,11 +168,13 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(callback.Query);
         Assert.True(query.ContainsKey("code"), "Authorization did not return a code.");
         if (beforeExchange is not null) await beforeExchange();
-        using var exchange = new FormUrlEncodedContent(new Dictionary<string, string>
+        var fields = new Dictionary<string, string>
         {
-            ["client_id"] = clientId, ["client_secret"] = Secret, ["grant_type"] = GrantTypes.AuthorizationCode,
+            ["client_id"] = clientId, ["grant_type"] = GrantTypes.AuthorizationCode,
             ["code"] = query["code"].ToString(), ["redirect_uri"] = redirectUri, ["code_verifier"] = Verifier,
-        });
+        };
+        if (!publicClient) fields["client_secret"] = Secret;
+        using var exchange = new FormUrlEncodedContent(fields);
         using var response = await browser.PostAsync("/connect/token", exchange);
         Assert.Equal(expected, response.StatusCode);
         using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
