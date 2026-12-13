@@ -3,11 +3,28 @@ using Microsoft.EntityFrameworkCore;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Domain;
 using Xunit;
+using PandaAuth.Shared;
 
 namespace PandaAuth.Tests;
 
 public sealed class EmailLoginReadinessTests
 {
+    [Fact]
+    public void PendingAndStaleReservationsBlockOncePerActiveSubject()
+    {
+        var ready = new EmailLoginReadinessCommand.Account(UserStatus.Active, AccountAudience.Public,
+            "ready@example.test", "READY@EXAMPLE.TEST", true, "READY", false);
+        var blocked = ready with { ActivationPending = true, EmailConfirmed = false };
+        var other = new EmailLoginReadinessCommand.Account(UserStatus.Frozen, AccountAudience.Public,
+            "old@example.test", ready.StoredNormalizedEmail, true, "OLD", false);
+        using var report = JsonDocument.Parse(EmailLoginReadinessCommand.Report([blocked, other]));
+        Assert.Equal(1, report.RootElement.GetProperty("activationPending").GetInt32());
+        Assert.Equal(1, report.RootElement.GetProperty("normalizationConflicts").GetInt32());
+        Assert.Equal(1, report.RootElement.GetProperty("blockedAccounts").GetInt32());
+        using var clean = JsonDocument.Parse(EmailLoginReadinessCommand.Report([ready]));
+        Assert.Equal(0, clean.RootElement.GetProperty("blockedAccounts").GetInt32());
+    }
+
     [PostgresFact]
     public async Task AuditReportsCountsWithoutRevealingIdentifiersOrChangingAccounts()
     {
@@ -24,7 +41,7 @@ public sealed class EmailLoginReadinessTests
                 new PandaUser
                 {
                     UserName = "stale", NormalizedUserName = "STALE", Email = "not-an-email",
-                    NormalizedEmail = "STALE_VALUE", Audience = AccountAudience.Public, EmailConfirmed = true,
+                    EmailActivationPending = true, NormalizedEmail = "STALE_VALUE", Audience = AccountAudience.Public, EmailConfirmed = true,
                 });
             await db.SaveChangesAsync();
         }
@@ -38,6 +55,8 @@ public sealed class EmailLoginReadinessTests
         Assert.Equal(1, result.RootElement.GetProperty("invalidEmail").GetInt32());
         Assert.Equal(1, result.RootElement.GetProperty("normalizationMismatches").GetInt32());
         Assert.Equal(1, result.RootElement.GetProperty("emailMatchesAnotherUsername").GetInt32());
+        Assert.Equal(1, result.RootElement.GetProperty("activationPending").GetInt32());
+        Assert.Equal(3, result.RootElement.GetProperty("blockedAccounts").GetInt32());
         Assert.DoesNotContain("@", output.ToString());
         Assert.DoesNotContain(fixture.UserId, output.ToString());
         await using var verification = fixture.Context();
