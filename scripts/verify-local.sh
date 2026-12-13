@@ -21,9 +21,7 @@ capacity_paths=(
 )
 python3 -I -B "$meta/scripts/capacity_preflight.py" "${capacity_mode[@]}" "${capacity_paths[@]}"
 
-dotnet restore PandaAuth.Server.slnx
-dotnet build PandaAuth.Server.slnx --no-restore
-dotnet test tests/PandaAuth.Tests/PandaAuth.Tests.csproj --no-restore
+python3 -I -B scripts/verify_server.py verify "$@"
 
 git diff --check
 echo "panda-auth-server local verification passed."
