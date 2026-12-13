@@ -199,7 +199,7 @@ public class AccountLoginTimingTests
         var hasher = new RecordingPasswordHasher();
         using var provider = TestUserStoreHost.Create(passwordHasher: hasher);
         var userManager = provider.GetRequiredService<UserService>();
-        var frozen = new PandaUser { UserName = "frozen-user", Status = UserStatus.Frozen };
+        var frozen = new PandaUser { Audience = AccountAudience.Platform, UserName = "frozen-user", Status = UserStatus.Frozen };
         Assert.True((await userManager.CreateAsync(frozen, "Sup3r$ecret-Password")).Succeeded);
 
         var controller = TestUserStoreHost.CreateAccountController(provider, hasher);

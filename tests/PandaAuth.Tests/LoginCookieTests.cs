@@ -24,7 +24,7 @@ public class LoginCookieTests
     public async Task CookieSecurityVersion_IsRequiredExactlyOnceForBothSchemes(bool restricted, string variant)
     {
         using var provider = TestUserStoreHost.Create();
-        var user = new PandaUser { UserName = "cookie-version-fixture", TwoFactorEnabled = true };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "cookie-version-fixture", TwoFactorEnabled = true };
         await provider.GetRequiredService<UserService>().CreateAsync(user, "Fixture!Password123");
         var scheme = restricted ? LoginSessionService.ReconfigurationScheme : LoginSessionService.Scheme;
         string cookie;
@@ -59,7 +59,7 @@ public class LoginCookieTests
     public async Task NewAndRotatedCookiesUseTheSameStableIdentityWithoutALegacyName()
     {
         using var provider = TestUserStoreHost.Create();
-        var user = new PandaUser { UserName = "legacy-session-label" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "legacy-session-label" };
         Assert.True((await provider.GetRequiredService<UserService>().CreateAsync(user, "Fixture!Password123")).Succeeded);
         const string scheme = LoginSessionService.Scheme;
         var format = provider.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<Microsoft.AspNetCore.Authentication.Cookies.CookieAuthenticationOptions>>()
@@ -91,7 +91,7 @@ public class LoginCookieTests
     {
         using var provider = TestUserStoreHost.Create();
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "legacy-session-fixture" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "legacy-session-fixture" };
         await users.CreateAsync(user, "Fixture!Password123");
         var cookie = await IssueAsync(provider, user);
         var format = provider.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<Microsoft.AspNetCore.Authentication.Cookies.CookieAuthenticationOptions>>()
@@ -109,7 +109,7 @@ public class LoginCookieTests
     {
         using var provider = TestUserStoreHost.Create();
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "device-fixture" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "device-fixture" };
         await users.CreateAsync(user, "Fixture!Password123");
         var first = await IssueAsync(provider, user);
         var second = await IssueAsync(provider, user);
@@ -134,7 +134,7 @@ public class LoginCookieTests
     {
         using var provider = TestUserStoreHost.Create();
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "alice" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "alice" };
         await users.CreateAsync(user, "Strong!Pass123");
         var cookie = await IssueAsync(provider, user);
 
@@ -166,7 +166,7 @@ public class LoginCookieTests
     {
         using var provider = TestUserStoreHost.Create();
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "alice" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "alice" };
         await users.CreateAsync(user, "Strong!Pass123");
         var cookie = await IssueAsync(provider, user);
         user.Status = status;
@@ -181,7 +181,7 @@ public class LoginCookieTests
         var clock = new AuthenticationClock();
         using var provider = TestUserStoreHost.Create(clock: clock);
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "alice" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "alice" };
         await users.CreateAsync(user, "Strong!Pass123");
         var cookie = await IssueAsync(provider, user);
 
@@ -216,7 +216,7 @@ public class LoginCookieTests
     {
         using var provider = TestUserStoreHost.Create();
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "legacy-reconfigure", TwoFactorEnabled = true };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "legacy-reconfigure", TwoFactorEnabled = true };
         await users.CreateAsync(user, "Strong!Pass123");
 
         using var scope = provider.CreateScope();
@@ -253,7 +253,7 @@ public class LoginCookieTests
         using var always = TestUserStoreHost.Create(
             new PandaAuth.Server.Configuration.AuthOptions { CookieSecure = ConfigurationCookieSecurePolicy.Always });
         var users = always.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "secure-alice", TwoFactorEnabled = true };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "secure-alice", TwoFactorEnabled = true };
         await users.CreateAsync(user, "Strong!Pass123");
 
         using (var scope = always.CreateScope())
@@ -269,7 +269,7 @@ public class LoginCookieTests
         }
 
         using var sameAsRequest = TestUserStoreHost.Create();
-        var plainUser = new PandaUser { UserName = "plain-alice" };
+        var plainUser = new PandaUser { Audience = AccountAudience.Platform, UserName = "plain-alice" };
         await sameAsRequest.GetRequiredService<UserService>().CreateAsync(plainUser, "Strong!Pass123");
         using (var scope = sameAsRequest.CreateScope())
         {

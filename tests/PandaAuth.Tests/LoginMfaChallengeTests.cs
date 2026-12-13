@@ -113,7 +113,7 @@ public class LoginMfaChallengeTests
     {
         using var provider = Host(enabled);
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "member-login" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "member-login" };
         await users.CreateAsync(user, "Strong!Pass123");
         if (seedFactor)
         {
@@ -361,7 +361,7 @@ public class LoginMfaChallengeTests
         db.TenantTotpPolicies.Add(state);
 
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "force-enrollment", EmailConfirmed = true };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "force-enrollment", EmailConfirmed = true };
         Assert.True((await users.CreateAsync(user, "Strong!Pass123")).Succeeded);
         var login = AccountController(provider, withMfa: true);
         login.HttpContext.Request.Scheme = "https";
@@ -477,7 +477,7 @@ public class LoginMfaChallengeTests
         ServiceProvider provider)
     {
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = $"totp-login-{Guid.NewGuid():N}" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = $"totp-login-{Guid.NewGuid():N}" };
         await users.CreateAsync(user, "Strong!Pass123");
 
         var secret = RandomNumberGenerator.GetBytes(20);

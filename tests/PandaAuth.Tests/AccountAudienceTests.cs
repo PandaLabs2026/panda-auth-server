@@ -42,9 +42,11 @@ public sealed class AccountAudienceTests
     }
 
     [Fact]
-    public void LegacyAccountDefaultsToPlatform()
+    public void NewAccountHasNoPlatformAdmission()
     {
-        Assert.Equal(AccountAudience.Platform, new PandaUser().Audience);
+        var user = new PandaUser();
+        Assert.Equal(AccountAudience.Public, user.Audience);
+        Assert.False(AccountAdmission.Allows(user.Audience, AccountAudience.Platform, unified: true));
     }
 
     [PostgresFact]

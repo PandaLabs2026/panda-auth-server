@@ -100,11 +100,13 @@ public class AccountVerificationServiceTests
         Assert.True((await service.ConsumePasswordResetAsync(user.Email!, proof, "Strong!NewPass123", audience: audience)).Succeeded);
     }
 
-    [Fact]
-    public async Task AdminInvitationActivatesOnlyItsPendingAccountAndConsumesItsOwnProof()
+    [Theory]
+    [InlineData(AccountAudience.Public)]
+    [InlineData(AccountAudience.Platform)]
+    public async Task AdminInvitationActivatesOnlyItsPendingAccountAndConsumesItsOwnProof(AccountAudience audience)
     {
         await using var host = CreateHost();
-        var invited = await SeedUserAsync(host.Provider, "invited@example.com", emailConfirmed: false);
+        var invited = await SeedUserAsync(host.Provider, "invited@example.com", emailConfirmed: false, audience: audience);
         var legacy = await SeedUserAsync(host.Provider, "legacy@example.com", emailConfirmed: false);
         using var scope = host.Provider.CreateScope();
         var service = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
@@ -128,6 +130,7 @@ public class AccountVerificationServiceTests
 
         var activated = (await users.FindByIdAsync(invited.Id))!;
         Assert.Equal(invited.Id, activated.Id);
+        Assert.Equal(audience, activated.Audience);
         Assert.True(activated.EmailConfirmed);
         Assert.False(activated.EmailActivationPending);
         Assert.True(await users.CheckPasswordAsync(activated, "Activated!Pass123"));

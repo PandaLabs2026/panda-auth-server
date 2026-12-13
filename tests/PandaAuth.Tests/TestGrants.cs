@@ -58,7 +58,7 @@ internal static class TestGrants
                 var roles = provider.GetRequiredService<RoleService>();
                 if (!await roles.RoleExistsAsync(PandaUser.AdminRole))
                     await roles.CreateAsync(new PandaRole { Name = PandaUser.AdminRole });
-                var user = new PandaUser { UserName = $"grant-actor-{Guid.NewGuid():N}", EmailConfirmed = true };
+                var user = new PandaUser { Audience = AccountAudience.Platform, UserName = $"grant-actor-{Guid.NewGuid():N}", EmailConfirmed = true };
                 await users.CreateAsync(user, password);
                 await users.AddToRoleAsync(user, PandaUser.AdminRole);
                 actor.User = user;

@@ -719,7 +719,7 @@ namespace PandaAuth.Server.Migrations
                     b.Property<int>("Audience")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("integer")
-                        .HasDefaultValue(0);
+                        .HasDefaultValue(1);
 
                     b.Property<string>("ConcurrencyStamp")
                         .IsConcurrencyToken()

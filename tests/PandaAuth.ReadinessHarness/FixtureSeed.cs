@@ -38,7 +38,7 @@ public static class FixtureSeed
         {
             var name = settings.UserName(index);
             if (await users.FindByNameAsync(name) is not null) continue;
-            var user = new PandaUser { UserName = name, Email = name + "@example.invalid", EmailConfirmed = true };
+            var user = new PandaUser { Audience = AccountAudience.Platform, UserName = name, Email = name + "@example.invalid", EmailConfirmed = true };
             if (!(await users.CreateAsync(user, settings.Password)).Succeeded) throw new InvalidOperationException("readiness_user_seed_failed");
         }
         var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();

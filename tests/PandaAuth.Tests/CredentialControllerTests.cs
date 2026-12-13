@@ -111,7 +111,7 @@ public class CredentialControllerTests
     {
         var user = new PandaUser
         {
-            UserName = email,
+            Audience = AccountAudience.Platform, UserName = email,
             Email = email,
             Status = status,
             EmailConfirmed = emailConfirmed,
@@ -388,7 +388,7 @@ public class CredentialControllerTests
         using (var setup = fixture.Host.Services.CreateScope())
         {
             var users = setup.ServiceProvider.GetRequiredService<UserService>();
-            var user = new PandaUser { UserName = name, Email = oldEmail, EmailConfirmed = true };
+            var user = new PandaUser { Audience = AccountAudience.Platform, UserName = name, Email = oldEmail, EmailConfirmed = true };
             Assert.True((await users.CreateAsync(user, fixture.AdminPassword)).Succeeded);
             subject = user.Id;
             passwordHash = user.PasswordHash;

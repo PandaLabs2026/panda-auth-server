@@ -81,7 +81,7 @@ public static class ControlledActors
                 var totpSecret=RandomNumberGenerator.GetBytes(20);
                 for(var index=0;index<3;index++)
                 {
-                    var user=new PandaUser{Id=subjects[index],UserName=names[index],
+                    var user=new PandaUser{Audience=AccountAudience.Platform,Id=subjects[index],UserName=names[index],
                         Email=index==0?names[index]:names[index]+"@example.invalid",EmailConfirmed=true};
                     Require((await users.CreateAsync(user,password)).Succeeded);
                     if(index==0)

@@ -13,7 +13,7 @@ public class AuthorizationMfaClaimsTests
     {
         using var provider = TestUserStoreHost.Create();
         var users = provider.GetRequiredService<PandaAuth.Server.Infrastructure.Security.UserService>();
-        var user = new PandaUser { UserName = "admin" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "admin" };
         await users.CreateAsync(user, "Strong!Pass123");
         var controller = TestUserStoreHost.CreateAuthorizationController(provider);
         var source = await TestUserStoreHost.AuthenticatedPrincipalAsync(provider, user, MfaClaimTypes.Totp);

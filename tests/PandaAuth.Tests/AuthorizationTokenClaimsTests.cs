@@ -202,6 +202,7 @@ public class AuthorizationTokenClaimsTests
         var userManager = provider.GetRequiredService<UserService>();
         var user = new PandaUser
         {
+            Audience = AccountAudience.Platform,
             UserName = "alice@example.com",
             Email = "alice@example.com",
             Status = UserStatus.Active,

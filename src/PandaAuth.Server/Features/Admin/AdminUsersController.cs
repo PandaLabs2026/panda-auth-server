@@ -174,6 +174,9 @@ public sealed class AdminUsersController(
         if (request is null)
             return Problem(statusCode: StatusCodes.Status400BadRequest, title: "请求体不能为空");
 
+        var unified = AccountAdmission.IsUnified(configuration);
+        if (unified && request.GrantAdminRole)
+            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "请在账号激活后单独授予管理权限。");
         var activateByEmail = request.ActivateByEmail;
         var email = string.IsNullOrWhiteSpace(request.Email) ? null : request.Email.Trim();
         if (activateByEmail)
@@ -183,7 +186,9 @@ public sealed class AdminUsersController(
             if (!string.IsNullOrEmpty(request.Password) || !string.IsNullOrEmpty(request.UserName) || request.GrantAdminRole)
                 return Problem(statusCode: StatusCodes.Status400BadRequest, title: "邮件激活由本人设置密码，激活后再授予管理员角色");
         }
-        else if (AccountEmailLogin.UsesEmail(configuration, AccountAudience.Platform))
+        else if (AccountEmailLogin.UsesEmail(configuration, AccountAudience.Platform) ||
+            AccountEmailLogin.Required(configuration, "panda-account-web") ||
+            AccountEmailLogin.Required(configuration, "panda-account-admin-web"))
         {
             return Problem(statusCode: StatusCodes.Status409Conflict, title: "此实例需要使用邮件激活建号");
         }
@@ -200,6 +205,7 @@ public sealed class AdminUsersController(
 
         var user = new PandaUser
         {
+            Audience = !unified && request.GrantAdminRole ? AccountAudience.Platform : AccountAudience.Public,
             UserName = activateByEmail ? email : request.UserName.Trim(),
             Email = email,
             EmailConfirmed = false,

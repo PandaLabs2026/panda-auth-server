@@ -239,6 +239,7 @@ public static class DbSeeder
 
         var admin = new PandaUser
         {
+            Audience = AccountAudience.Platform,
             UserName = options.Email,
             Email = options.Email,
             EmailConfirmed = true,

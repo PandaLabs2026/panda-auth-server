@@ -41,7 +41,7 @@ public class AdminUsersControllerTests
     private static async Task<PandaUser> SeedUserAsync(ServiceProvider provider, string userName, string? email = null, UserStatus status = UserStatus.Active)
     {
         var manager = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = userName, Email = email, Status = status };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = userName, Email = email, Status = status };
         await manager.CreateAsync(user, "Passw0rd!1234");
         return user;
     }
@@ -59,7 +59,8 @@ public class AdminUsersControllerTests
         Assert.Null(created.Password);
         Assert.Equal("invited@example.test", created.Email);
         var account = await provider.GetRequiredService<UserService>().FindByIdAsync(created.Id);
-        Assert.True(account!.EmailActivationPending);
+        Assert.Equal(AccountAudience.Public, account!.Audience);
+        Assert.True(account.EmailActivationPending);
         Assert.False(account.EmailConfirmed);
     }
 
@@ -89,6 +90,23 @@ public class AdminUsersControllerTests
         Assert.Equal("0", parameters.GetProperty("expectedVersion").GetString());
         Assert.Equal("true", parameters.GetProperty("enabled").GetString());
         Assert.Empty(provider.GetRequiredService<PandaAuthDbContext>().ApplicationGrants);
+    }
+
+    [Fact]
+    public async Task UnifiedCreationRejectsInitialAdminRoleAndRequiresInvitationInEmailMode()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config[AccountAdmission.UnifiedConfigurationKey] = "true";
+        config["Auth:EmailLogin:AccountWebEnabled"] = "true";
+        var (controller, provider, _) = Create(config);
+        using var owned = provider;
+        foreach (var grant in new[] { true, false })
+        {
+            var request = new AdminCreateUserRequest("new-user", "new@example.test", null, null, grant);
+            var result = Assert.IsType<ObjectResult>(await controller.Create(request, default));
+            Assert.Equal(grant ? 400 : 409, result.StatusCode);
+        }
+        Assert.Empty(provider.GetRequiredService<PandaAuthDbContext>().Users);
     }
 
     private static AdminPageResult<AdminUserSummary> PageOf(IActionResult result)

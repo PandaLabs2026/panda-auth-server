@@ -145,7 +145,7 @@ public class AuthorizationTimeClaimsTests
 
     private static async Task<PandaUser> UserAsync(IServiceProvider provider)
     {
-        var user = new PandaUser { UserName = "time-user" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "time-user" };
         Assert.True((await provider.GetRequiredService<UserService>().CreateAsync(user)).Succeeded);
         return user;
     }
