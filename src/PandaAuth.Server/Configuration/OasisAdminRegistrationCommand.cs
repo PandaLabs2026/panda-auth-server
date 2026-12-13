@@ -245,7 +245,10 @@ internal static class OasisAdminRegistrationCommand
 
     private static bool ValidDatabase(NpgsqlConnectionStringBuilder connection, IHostEnvironment environment)
     {
-        if (connection.Host is not ("127.0.0.1" or "localhost") || !string.IsNullOrEmpty(connection.Options)
+        if (connection.Host is not ("127.0.0.1" or "localhost") &&
+            !(environment.IsDevelopment() && ManagedPostgresFixture.IsManagedFixture(connection)))
+            return false;
+        if (!string.IsNullOrEmpty(connection.Options)
             || !string.IsNullOrEmpty(connection.SearchPath))
             return false;
 
