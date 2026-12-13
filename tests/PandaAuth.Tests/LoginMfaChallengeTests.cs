@@ -163,6 +163,29 @@ public class LoginMfaChallengeTests
         Assert.Null(service.Read(expired));
     }
 
+    [Theory]
+    [InlineData(false, "Index")]
+    [InlineData(true, "Blocked")]
+    public async Task ChallengePage_UsesCurrentFactorsForDisplayAndAdmission(bool revoked, string viewName)
+    {
+        using var provider = Host(true);
+        var (_, user, _) = await SeedUserWithTotpFactorAsync(provider);
+        var controller = ChallengeController(provider, ChallengeContext(provider, user));
+        if (revoked)
+        {
+            var db = provider.GetRequiredService<PandaAuthDbContext>();
+            (await db.TotpFactors.SingleAsync()).RevokedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+        }
+
+        var view = Assert.IsType<ViewResult>(await controller.Index("/connect/authorize", default));
+        Assert.Equal(viewName, view.ViewName);
+        var model = Assert.IsType<LoginMfaChallengeViewModel>(view.Model);
+        Assert.Equal(!revoked, model.HasTotp);
+        Assert.False(model.HasRecoveryCodes);
+        Assert.Equal("/connect/authorize", model.ReturnUrl);
+    }
+
     [Fact]
     public async Task ChallengePage_WithoutPendingCookie_RedirectsToLogin()
     {

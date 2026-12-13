@@ -34,19 +34,14 @@ public sealed class LoginMfaChallengeController(
             return Redirect("/account/login");
         }
         returnUrl = challenge!.ReturnUrl ?? returnUrl;
-        var factors = await mfa.ListFactorsAsync(user.Id, cancellationToken);
-        if (!factors.Any(factor => factor.Type == "totp"))
+        var model = await ChallengeModelAsync(user.Id, returnUrl, cancellationToken);
+        if (!model.HasTotp && !model.HasRecoveryCodes)
         {
-            // 无可验证因子：退役 passkey 不构成挑战依据。有恢复码则保留自救通道；
-            // 两者皆无则明确阻塞（静默放行等于把 MFA 账号降级为仅密码）。
-            var hasRecoveryCodes = await HasRecoveryCodesAsync(user.Id, cancellationToken);
-            if (!hasRecoveryCodes)
-            {
-                challenges.Clear(HttpContext);
-                return View("Blocked", new LoginMfaChallengeViewModel { ReturnUrl = SafeReturnUrl(returnUrl) });
-            }
+            // Retired factors cannot satisfy MFA. Block when recovery is also unavailable.
+            challenges.Clear(HttpContext);
+            return View("Blocked", model);
         }
-        return await ChallengeViewAsync(user.Id, returnUrl);
+        return View("Index", model);
     }
 
     [HttpPost("totp")]
@@ -154,14 +149,20 @@ public sealed class LoginMfaChallengeController(
     /// <summary>断言失败后重绘挑战页；因子可用性按当前实际状态重查，避免把不存在的因子入口展示给用户。</summary>
     private async Task<IActionResult> ChallengeViewAsync(string userId, string? returnUrl, string? message = null)
     {
-        var factors = await mfa.ListFactorsAsync(userId, CancellationToken.None);
         if (message is not null) ModelState.AddModelError(string.Empty, message);
-        return View("Index", new LoginMfaChallengeViewModel
+        return View("Index", await ChallengeModelAsync(userId, returnUrl, HttpContext.RequestAborted));
+    }
+
+    private async Task<LoginMfaChallengeViewModel> ChallengeModelAsync(
+        string userId, string? returnUrl, CancellationToken cancellationToken)
+    {
+        var factors = await mfa.ListFactorsAsync(userId, cancellationToken);
+        return new LoginMfaChallengeViewModel
         {
             ReturnUrl = SafeReturnUrl(returnUrl),
             HasTotp = factors.Any(factor => factor.Type == "totp"),
-            HasRecoveryCodes = await HasRecoveryCodesAsync(userId, CancellationToken.None),
-        });
+            HasRecoveryCodes = await HasRecoveryCodesAsync(userId, cancellationToken),
+        };
     }
 
     private string SafeReturnUrl(string? returnUrl) => Url.IsLocalUrl(returnUrl) ? returnUrl! : "/me/";
