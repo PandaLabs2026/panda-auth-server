@@ -513,6 +513,9 @@ public sealed class AuthorizationController(
             {
                 await HttpContext.RequestServices.GetRequiredService<PandaAuth.Server.Features.SessionState.SessionRevocationService>()
                     .RevokeAsync(PandaAuthSessionApi.SsoPartition, hintedSid!, HttpContext.RequestAborted);
+                // A redirect alone does not prove that shared logout was enabled.
+                if (HttpMethods.IsPost(Request.Method) && request.ClientId == "panda-account-admin-web")
+                    Response.Headers["X-Panda-Sso-Revoked"] = "1";
             }
         }
 

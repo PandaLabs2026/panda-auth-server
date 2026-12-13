@@ -19,14 +19,8 @@ public sealed class UnifiedAccountAdmissionTests
     private const string PlatformClient = "unified-platform";
     private const string Scopes = "openid roles email offline_access";
 
-    [PostgresFact]
-    public async Task EmailSessionSupportsIndependentAdminWorkspacesAndSelectiveRevocation()
-    {
-        const string shell = "panda-account-admin-web";
-        const string me = "panda-account-web";
-        const string email = "security-admin@example.test";
-        var callback = new Uri(AccountIdentityCallbackRegistrationCommand.LoginCallback);
-        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
+    private static Task<SecurityProtocolFixture> AccountFixtureAsync() =>
+        SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
         {
             [AccountAdmission.UnifiedConfigurationKey] = "true",
             ["Auth:EmailLogin:AccountWebEnabled"] = "true",
@@ -37,6 +31,80 @@ public sealed class UnifiedAccountAdmissionTests
             [LoginSessionService.AccountSsoKey] = "true",
             [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
         });
+
+    [PostgresTheory]
+    [InlineData("panda-account-admin-web")]
+    [InlineData("panda-account-web")]
+    public async Task LogoutRevokesBothAccountClientsOnlyForTheOriginalSession(string logoutClient)
+    {
+        const string shell = "panda-account-admin-web";
+        const string me = "panda-account-web";
+        const string email = "security-admin@example.test";
+        const string scopes = "openid email offline_access";
+        var logout = new Uri("http://localhost/logout");
+        await using var fixture = await AccountFixtureAsync();
+        await fixture.RegisterClientAsync(me, publicClient: true, logoutUri: logout);
+        await fixture.RegisterClientAsync(shell, logoutUri: logout);
+        await fixture.EnableTotpAsync();
+        using var scope = fixture.Host.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
+        Assert.NotNull(await store.ChangeAsync(fixture.UserId, ApplicationGrant.AccountAdmin, true, 0, "operator", default));
+
+        using var browser = fixture.Browser();
+        using var other = fixture.Browser();
+        var admin = await fixture.IssueAsync(browser, shell, scopes, userName: email);
+        var personal = await fixture.IssueAsync(browser, me, scopes, silent: true);
+        var independent = await fixture.IssueAsync(other, me, scopes, userName: email);
+        var otherAdmin = await fixture.IssueAsync(other, shell, scopes, silent: true);
+        var hint = (logoutClient == shell ? admin : personal).GetProperty("id_token").GetString()!;
+        var url = "/connect/logout?client_id=" + logoutClient + "&post_logout_redirect_uri=" +
+            Uri.EscapeDataString(logout.AbsoluteUri) + "&id_token_hint=" + Uri.EscapeDataString(hint);
+        if (logoutClient == shell)
+        {
+            using var backchannel = fixture.Browser();
+            using var form = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["client_id"] = shell, ["post_logout_redirect_uri"] = logout.AbsoluteUri, ["id_token_hint"] = hint,
+            });
+            using var ack = await backchannel.PostAsync("/connect/logout", form);
+            Assert.Equal(HttpStatusCode.Redirect, ack.StatusCode);
+            Assert.Equal(logout.AbsoluteUri, ack.Headers.Location!.OriginalString);
+            Assert.Equal("1", Assert.Single(ack.Headers.GetValues("X-Panda-Sso-Revoked")));
+            using var rejected = await RefreshAsync(browser, me, personal);
+            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        }
+        using var result = await browser.GetAsync(url);
+        Assert.Equal(HttpStatusCode.Redirect, result.StatusCode);
+        Assert.Equal(logout.AbsolutePath, result.Headers.Location!.AbsolutePath);
+        foreach (var (client, tokens) in new[] { (me, personal), (shell, admin) })
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+            request.Headers.Authorization = Bearer(tokens);
+            using var response = await browser.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            using var refresh = await RefreshAsync(browser, client, tokens);
+            Assert.Equal(HttpStatusCode.BadRequest, refresh.StatusCode);
+            Assert.Equal("invalid_grant", (await refresh.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
+            using var silent = await browser.GetAsync(AuthorizeUrl(client) + "&prompt=none");
+            Assert.Contains("error=login_required", silent.Headers.Location!.OriginalString);
+        }
+
+        // A delayed end-session redirect must never sign out a different login.
+        using var replay = await other.GetAsync(url);
+        Assert.Equal(HttpStatusCode.Redirect, replay.StatusCode);
+        foreach (var tokens in new[] { independent, otherAdmin })
+            Assert.Equal(fixture.UserId, (await GetUserInfoAsync(other, tokens)).GetProperty("sub").GetString());
+        await fixture.IssueAsync(other, shell, scopes, silent: true);
+    }
+
+    [PostgresFact]
+    public async Task EmailSessionSupportsIndependentAdminWorkspacesAndSelectiveRevocation()
+    {
+        const string shell = "panda-account-admin-web";
+        const string me = "panda-account-web";
+        const string email = "security-admin@example.test";
+        var callback = new Uri(AccountIdentityCallbackRegistrationCommand.LoginCallback);
+        await using var fixture = await AccountFixtureAsync();
         await fixture.RegisterClientAsync(me, publicClient: true);
         await fixture.RegisterClientAsync(shell);
         await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience, callback);

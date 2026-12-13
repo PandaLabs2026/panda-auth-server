@@ -84,7 +84,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         catch { await fixture.DisposeAsync(); throw; }
     }
 
-    internal async Task RegisterClientAsync(string clientId, string? scopeName = null, string? audience = null, Uri? callbackUri = null, bool publicClient = false)
+    internal async Task RegisterClientAsync(string clientId, string? scopeName = null, string? audience = null, Uri? callbackUri = null, bool publicClient = false, Uri? logoutUri = null)
     {
         using var scope = Host.Services.CreateScope();
         if (scopeName is not null)
@@ -111,6 +111,11 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
             },
             Requirements = { Requirements.Features.ProofKeyForCodeExchange },
         };
+        if (logoutUri is not null)
+        {
+            descriptor.Permissions.Add(Permissions.Endpoints.EndSession);
+            descriptor.PostLogoutRedirectUris.Add(logoutUri);
+        }
         if (scopeName is not null) descriptor.Permissions.Add(Permissions.Prefixes.Scope + scopeName);
         if (publicClient) descriptor.Properties[AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement("public");
         await scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>().CreateAsync(descriptor);
