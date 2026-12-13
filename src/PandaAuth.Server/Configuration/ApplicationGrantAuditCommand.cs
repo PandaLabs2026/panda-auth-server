@@ -1,0 +1,110 @@
+using System.Text.Json;
+using Npgsql;
+using PandaAuth.Server.Domain;
+using PandaAuth.Shared;
+
+namespace PandaAuth.Server.Configuration;
+
+internal static class ApplicationGrantAuditCommand
+{
+    internal const string Name = "--audit-application-grants";
+    internal const string Issuer = "https://auth.pandacloud.cc/";
+    internal sealed record Subject(string Id, bool Eligible, bool Platform, bool Admin,
+        long? BusinessVersion, bool BusinessEnabled, long? IdentityVersion, bool IdentityEnabled);
+    internal sealed record Difference(string Subject, string Application, string[] Permissions,
+        bool LegacyAccess, bool GrantEnabled, long Version, string Decision);
+
+    internal static Dictionary<string, string[]> Operators(string input)
+    {
+        using var document = JsonDocument.Parse(input);
+        var root = document.RootElement;
+        if (root.EnumerateObject().Count() != 2 || root.GetProperty("issuer").GetString() != Issuer)
+            throw new InvalidDataException();
+        var result = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        foreach (var entry in root.GetProperty("operators").EnumerateObject())
+        {
+            var permissions = entry.Value.GetString()?.Split(',', StringSplitOptions.TrimEntries |
+                StringSplitOptions.RemoveEmptyEntries).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+            if (entry.Name.Length is 0 or > 255 || entry.Name.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_')
+                || permissions is not { Length: > 0 } || permissions.Any(p => p is not ("read" or "edit" or "publish" or "provision"))
+                || !result.TryAdd(entry.Name, permissions)) throw new InvalidDataException();
+        }
+        return result;
+    }
+
+    internal static List<Difference> Compare(IEnumerable<Subject> users, Dictionary<string, string[]> operators)
+    {
+        var rows = new List<Difference>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var user in users)
+        {
+            seen.Add(user.Id);
+            Add(ApplicationGrant.AccountAdmin, operators.GetValueOrDefault(user.Id) ?? [], user.BusinessVersion, user.BusinessEnabled);
+            Add(ApplicationGrant.IdentityAdmin, user.Admin ? [PandaAuthRoles.Admin] : [], user.IdentityVersion, user.IdentityEnabled);
+
+            void Add(string key, string[] permissions, long? version, bool enabled)
+            {
+                if (permissions.Length == 0 && version is null) return;
+                var legacy = user.Eligible && user.Platform && permissions.Length != 0;
+                var decision = (legacy, enabled) switch
+                {
+                    (true, true) => "matched",
+                    (true, false) when version is null => "candidate",
+                    (true, false) => "review-revocation",
+                    (false, true) => "unexpected-grant",
+                    _ when permissions.Length != 0 => "review-ineligible",
+                    _ => "revoked"
+                };
+                rows.Add(new(user.Id, key, permissions, legacy, enabled, version ?? 0, decision));
+            }
+        }
+        foreach (var (id, permissions) in operators.Where(pair => !seen.Contains(pair.Key)))
+            rows.Add(new(id, ApplicationGrant.AccountAdmin, permissions, false, false, 0, "unknown-subject"));
+        return rows.OrderBy(r => r.Subject, StringComparer.Ordinal).ThenBy(r => r.Application, StringComparer.Ordinal).ToList();
+    }
+
+    internal static async Task<int> RunAsync(string? connectionString, TextReader input, TextWriter output)
+    {
+        if (string.IsNullOrWhiteSpace(connectionString)) return 1;
+        try
+        {
+            var operators = Operators(await input.ReadToEndAsync());
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var tx = await connection.BeginTransactionAsync();
+            await using var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, tx);
+            await readOnly.ExecuteNonQueryAsync();
+            await using var query = new NpgsqlCommand("""
+                SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending"
+                    AND NULLIF(btrim(u."Email"), '') IS NOT NULL, u."Audience" = $2,
+                    EXISTS (SELECT 1 FROM panda_user_roles ur JOIN panda_roles r ON r."Id" = ur."RoleId"
+                            WHERE ur."UserId" = u."Id" AND r."NormalizedName" = $3),
+                    b."Version", COALESCE(b."Enabled", false), i."Version", COALESCE(i."Enabled", false)
+                FROM panda_users u
+                LEFT JOIN panda_application_grants b ON b."UserId" = u."Id" AND b."ApplicationKey" = $4
+                LEFT JOIN panda_application_grants i ON i."UserId" = u."Id" AND i."ApplicationKey" = $5
+                """, connection, tx);
+            query.Parameters.AddWithValue((int)UserStatus.Active);
+            query.Parameters.AddWithValue((int)AccountAudience.Platform);
+            query.Parameters.AddWithValue(PandaAuthRoles.Admin.ToUpperInvariant());
+            query.Parameters.AddWithValue(ApplicationGrant.AccountAdmin);
+            query.Parameters.AddWithValue(ApplicationGrant.IdentityAdmin);
+            await using var reader = await query.ExecuteReaderAsync();
+            var users = new List<Subject>();
+            while (await reader.ReadAsync())
+                users.Add(new(reader.GetString(0), reader.GetBoolean(1), reader.GetBoolean(2), reader.GetBoolean(3),
+                    reader.IsDBNull(4) ? null : reader.GetInt64(4), reader.GetBoolean(5),
+                    reader.IsDBNull(6) ? null : reader.GetInt64(6), reader.GetBoolean(7)));
+            var differences = Compare(users, operators);
+            var review = differences.Count(row => row.Decision is not ("matched" or "revoked"));
+            await output.WriteLineAsync(JsonSerializer.Serialize(new { issuer = Issuer, accounts = users.Count, review, differences }));
+            return review == 0 && users.Count > 0 ? 0 : 2;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException or InvalidOperationException
+            or KeyNotFoundException or NpgsqlException or ArgumentException or TimeoutException)
+        {
+            await output.WriteLineAsync("application-grant-audit-failed");
+            return 1;
+        }
+    }
+}

@@ -143,6 +143,15 @@ static async Task RunServerAsync(string[] args)
         return;
     }
 
+    if (args.Contains(ApplicationGrantAuditCommand.Name, StringComparer.Ordinal))
+    {
+        Environment.ExitCode = args.Length == 1 && Environment.GetEnvironmentVariable("Auth__Issuer") == ApplicationGrantAuditCommand.Issuer
+            ? await ApplicationGrantAuditCommand.RunAsync(
+                Environment.GetEnvironmentVariable("PANDA_AUTH_GRANT_AUDIT_CONNECTION"), Console.In, Console.Out)
+            : 1;
+        return;
+    }
+
     if (args.Contains(EmailLoginReadinessCommand.Name, StringComparer.Ordinal))
     {
         Environment.ExitCode = args.Length == 1
