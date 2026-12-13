@@ -10,6 +10,11 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
 {
     internal const string VersionClaim = "panda_application_grant_version";
 
+    internal static bool UsesIndependentAdmission(IConfiguration? config, string? client) =>
+        client == "panda-account-admin-web" && AccountAdmission.IsUnified(config) &&
+        AccountEmailLogin.Required(config, client) &&
+        config?.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}") == true;
+
     private static string? Application(string? client) => client switch
     {
         PandaAuthAdminApi.ClientId => ApplicationGrant.IdentityAdmin,
@@ -30,7 +35,9 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
         if (source is not null && versions.Length != 1) return false;
         var current = await store.ReadAsync(subject, key, ct);
         if (!current.Enabled || current.Version <= 0) return false;
-        var value = key + ":" + current.Version.ToString(CultureInfo.InvariantCulture);
+        // Separate pre-cutover tickets from credentials issued without platform membership.
+        var prefix = UsesIndependentAdmission(configuration, client) ? "independent:" : "";
+        var value = prefix + key + ":" + current.Version.ToString(CultureInfo.InvariantCulture);
         if (source is not null && versions[0].Value != value) return false;
         if (destination?.Identity is ClaimsIdentity identity)
             identity.AddClaim(new Claim(VersionClaim, value).SetDestinations(OpenIddictConstants.Destinations.AccessToken));

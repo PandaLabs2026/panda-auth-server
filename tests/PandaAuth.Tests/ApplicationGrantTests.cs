@@ -14,6 +14,38 @@ namespace PandaAuth.Tests;
 public sealed class ApplicationGrantTests
 {
     [Fact]
+    public async Task AccountAdminUsesVerifiedIdentityAndLiveGrantWithoutPlatformMembership()
+    {
+        const string client = "panda-account-admin-web";
+        const string key = ApplicationGrant.AccountAdmin;
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config[AccountAdmission.UnifiedConfigurationKey] = "true";
+        config["Auth:EmailLogin:AccountAdminEnabled"] = "true";
+        config[$"Auth:ApplicationGrants:Enforce:{key}"] = "true";
+        using var host = TestUserStoreHost.Create(configuration: config);
+        var db = host.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser { Audience = AccountAudience.Public, EmailConfirmed = true,
+            Email = "test@example.test", NormalizedEmail = "TEST@EXAMPLE.TEST", PlatformAccessVersion = 4 };
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+        var admission = host.GetRequiredService<AccountAdmission>();
+        var gate = host.GetRequiredService<ApplicationGrantValidation>();
+        var store = host.GetRequiredService<ApplicationGrantStore>();
+        var token = new ClaimsPrincipal(new ClaimsIdentity()).SetPresenters(client);
+        Assert.False(await gate.ValidateAsync(user.Id, client, null, token, default));
+        await store.ChangeAsync(user.Id, key, true, 0, "operator", default);
+        Assert.True(await gate.ValidateAsync(user.Id, client, null, token, default));
+        Assert.True(await admission.AllowsTokenAsync(user, token, default));
+        Assert.False(admission.Allows(user, AccountAudience.Platform));
+        Assert.False(await gate.ValidateAsync(user.Id, PandaAuthAdminApi.ClientId, token, null, default));
+        config["Auth:EmailLogin:AccountAdminEnabled"] = "false";
+        Assert.False(await admission.AllowsTokenAsync(user, token, default));
+        config["Auth:EmailLogin:AccountAdminEnabled"] = "true";
+        await store.ChangeAsync(user.Id, key, false, 1, "operator", default);
+        Assert.False(await admission.AllowsTokenAsync(user, token, default));
+    }
+
+    [Fact]
     public async Task RevocationAndRegrantInvalidateOldVersionWithoutChangingOtherApplication()
     {
         using var host = TestUserStoreHost.Create();
