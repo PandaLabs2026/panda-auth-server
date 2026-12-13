@@ -209,30 +209,37 @@ async function identityAdmin(users = '/admin/identity/users') {
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(users)}`), 'Account shell return');
   if (users === '/admin/organizations') return;
   await waitFor(() => evaluate(`(() => {
+    if (document.body.innerText.includes('browser-role-target@example.test')) return true;
     const link = [...document.querySelectorAll('a')].find(x => x.textContent.trim() === '验证身份管理权限');
     if (!link) return false;
     link.click(); return true;
   })()`), 'identity authorization');
   await rendered('browser-role-target@example.test');
-  await waitFor(() => evaluate(`(() => {
-    const row = [...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'));
-    const button = row?.querySelector('button');
-    if (!button) return false;
-    button.click(); return true;
-  })()`), 'open target roles');
-  await visible('input[type=checkbox]');
-  await waitFor(() => evaluate(`(() => {
-    const label = [...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'reader');
-    if (!label) return false;
-    label.querySelector('input').click(); return true;
-  })()`), 'select role');
-  await clickLabel('前往安全确认');
+  if (emailOnly) {
+    assert.equal(await evaluate("document.body.innerText.includes('订单与权益')"), false);
+    await clickLabel('授予业务运营');
+  } else {
+    await waitFor(() => evaluate(`(() => {
+      const row = [...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'));
+      const button = row?.querySelector('button');
+      if (!button) return false;
+      button.click(); return true;
+    })()`), 'open target roles');
+    await visible('input[type=checkbox]');
+    await waitFor(() => evaluate(`(() => {
+      const label = [...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'reader');
+      if (!label) return false;
+      label.querySelector('input').click(); return true;
+    })()`), 'select role');
+    await clickLabel('前往安全确认');
+  }
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/security/admin-action' &&
     !document.querySelector('#action-confirm')?.hidden && document.querySelector('#action-confirm') !== null`), 'issuer action confirmation');
+  if (emailOnly) await rendered('授予业务运营准入权限');
   await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
   await fill('#action-password', password);
   await submit('#action-totp');
-  await rendered('角色变更已提交。');
+  await rendered(emailOnly ? '应用授权已更新。' : '角色变更已提交。');
   assert.equal(await evaluate('location.hash'), '');
   assert.match(await evaluate('document.querySelector("main code")?.textContent ?? document.querySelector("code").textContent'), /^[a-f\d-]{36}$/i);
 

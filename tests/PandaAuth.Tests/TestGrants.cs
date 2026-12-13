@@ -34,7 +34,7 @@ internal static class TestGrants
             db,
             provider.GetRequiredService<UserService>(),
             provider.GetRequiredService<IPasswordHasher>(),
-            time);
+            time, provider);
     }
 
     /// <summary>

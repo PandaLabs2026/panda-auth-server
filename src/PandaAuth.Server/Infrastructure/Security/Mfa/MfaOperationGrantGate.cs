@@ -52,7 +52,7 @@ public static class MfaOperationGrantGate
         }
 
         var valid = Guid.TryParse(headerValue, out var grantId) && await grants.ConsumeAsync(
-            operatorId, grantId, operation, targetId, parameters, cancellationToken);
+            operatorId, grantId, operation, targetId, parameters, cancellationToken, controller.User);
         if (valid)
         {
             await RecordAsync(securityEvents, controller, "mfa.grant_consumed", operatorId, operation, targetId, null, cancellationToken);

@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Configuration;
+using PandaAuth.Shared;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -18,6 +20,42 @@ namespace PandaAuth.Tests;
 /// </summary>
 public class MfaOperationGrantTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkspaceGrantCannotSurviveWithdrawalAndRegrant(bool regrant)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config[AccountAdmission.UnifiedConfigurationKey] = "true";
+        config["Auth:EmailLogin:AccountAdminEnabled"] = "true";
+        config["Auth:ApplicationGrants:AdminShell"] = "true";
+        config[$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = "true";
+        config[$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = "true";
+        using var provider = TestUserStoreHost.Create(configuration: config);
+        var (user, secret) = await SeedTotpUserAsync(provider);
+        user.Audience = AccountAudience.Public;
+        Assert.True((await provider.GetRequiredService<UserService>().UpdateAsync(user)).Succeeded);
+        var store = provider.GetRequiredService<ApplicationGrantStore>();
+        const string key = ApplicationGrant.IdentityAdmin;
+        Assert.NotNull(await store.ChangeAsync(user.Id, key, true, 0, "bootstrap", default));
+        var actor = new ClaimsPrincipal(new ClaimsIdentity([
+            new Claim("sub", user.Id), new Claim(PandaAuthClaims.SecurityVersion, AccountSecurityVersion.From(user)),
+        ], "test"));
+        Assert.True(await provider.GetRequiredService<ApplicationGrantValidation>()
+            .ValidateAsync(user.Id, PandaAuthAdminApi.ClientId, null, actor, default, workspace: true));
+        var grants = TestGrants.Create(provider);
+        var (issued, _) = await grants.IssueAsync(user.Id, MfaOperations.AdminUpdateRoles, "target", null,
+            TotpCode(secret), "Strong!Pass123", default, actor.FindFirstValue(ApplicationGrantValidation.VersionClaim));
+        Assert.NotNull(issued);
+        if (regrant)
+        {
+            Assert.NotNull(await store.ChangeAsync(user.Id, key, false, 1, "bootstrap", default));
+            Assert.NotNull(await store.ChangeAsync(user.Id, key, true, 2, "bootstrap", default));
+        }
+        Assert.Equal(!regrant, await grants.ConsumeAsync(user.Id, issued.GrantId,
+            MfaOperations.AdminUpdateRoles, "target", null, default, actor));
+    }
+
     [Fact]
     public async Task Issue_WithValidTotpAndPassword_Succeeds_AndReplayOfSameCodeIsRejected()
     {
@@ -215,7 +253,7 @@ public class MfaOperationGrantTests
         var roles = provider.GetRequiredService<RoleService>();
         if (!await roles.RoleExistsAsync(PandaUser.AdminRole))
             Assert.True((await roles.CreateAsync(new PandaRole { Name = PandaUser.AdminRole })).Succeeded);
-        var user = new PandaUser { UserName = $"grant-admin-{Guid.NewGuid():N}", EmailConfirmed = true };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = $"grant-admin-{Guid.NewGuid():N}", EmailConfirmed = true };
         Assert.True((await users.CreateAsync(user, "Strong!Pass123")).Succeeded);
         Assert.True((await users.AddToRoleAsync(user, PandaUser.AdminRole)).Succeeded);
 

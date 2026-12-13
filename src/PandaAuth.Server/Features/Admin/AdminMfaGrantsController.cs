@@ -50,7 +50,8 @@ public sealed class AdminMfaGrantsController(
 
         var (issued, error) = await grants.IssueAsync(
             subject, request.Operation, request.TargetId, request.Parameters,
-            request.TotpCode, request.CurrentPassword, cancellationToken);
+            request.TotpCode, request.CurrentPassword, cancellationToken,
+            User.FindFirst(ApplicationGrantValidation.VersionClaim)?.Value);
         if (issued is null) return MfaOperationGrantGate.IssueError(error);
 
         if (securityEvents is not null)

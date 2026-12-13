@@ -82,7 +82,8 @@ public sealed class MfaOperationGrantService(
     PandaAuthDbContext db,
     UserService users,
     IPasswordHasher passwordHasher,
-    TimeProvider clock)
+    TimeProvider clock,
+    IServiceProvider? services = null)
 {
     public static readonly TimeSpan GrantLifetime = TimeSpan.FromMinutes(5);
 
@@ -112,7 +113,7 @@ public sealed class MfaOperationGrantService(
         IReadOnlyDictionary<string, string?>? parameters,
         string totpCode,
         string? currentPassword,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? applicationVersion = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(operatorId);
         ArgumentException.ThrowIfNullOrWhiteSpace(targetId);
@@ -146,7 +147,7 @@ public sealed class MfaOperationGrantService(
             targetId,
             HashParameters(parameters),
             AccountSecurityVersion.From(user),
-            MfaOperations.IsAdminOperation(operation) ? user.PlatformAccessVersion : 0));
+            MfaOperations.IsAdminOperation(operation) ? user.PlatformAccessVersion : 0, applicationVersion));
         var grantId = await challenges.CreateAsync(
             PurposeOf(operation), operatorId, payload, GrantLifetime, cancellationToken);
         return (new MfaGrantIssued(grantId, clock.GetUtcNow().Add(GrantLifetime)), MfaGrantIssueError.None);
@@ -163,7 +164,7 @@ public sealed class MfaOperationGrantService(
         string operation,
         string targetId,
         IReadOnlyDictionary<string, string?>? parameters,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, ClaimsPrincipal? actor = null)
     {
         var consumed = await challenges.ConsumeAsync(grantId, PurposeOf(operation), operatorId, cancellationToken);
         if (consumed is null) return false;
@@ -185,13 +186,28 @@ public sealed class MfaOperationGrantService(
         }
 
         var user = await users.FindByIdAsync(operatorId);
-        return user is not null && string.Equals(payload.SecurityVersion, CurrentSecurityVersion(user), StringComparison.Ordinal) &&
-            (!MfaOperations.IsAdminOperation(operation) ||
-             (user.Audience == AccountAudience.Platform && payload.PlatformAccessVersion == user.PlatformAccessVersion));
+        if (user is null || !string.Equals(payload.SecurityVersion, CurrentSecurityVersion(user), StringComparison.Ordinal))
+            return false;
+        if (!MfaOperations.IsAdminOperation(operation)) return true;
+
+        var versions = actor?.FindAll(ApplicationGrantValidation.VersionClaim).ToArray() ?? [];
+        if (versions.Length > 1 || versions.SingleOrDefault()?.Value != payload.ApplicationVersion) return false;
+        if (payload.ApplicationVersion is not null)
+        {
+            if (actor is null || actor.FindFirstValue("sub") != operatorId ||
+                !AccountSecurityVersion.Matches(actor, user) ||
+                services?.GetService<ApplicationGrantValidation>() is not { } gate ||
+                !await gate.ValidateAsync(operatorId, PandaAuth.Shared.PandaAuthAdminApi.ClientId, actor, null, cancellationToken))
+                return false;
+            if (ApplicationGrantValidation.IdentityTicket(actor))
+                return user.EmailConfirmed && !user.EmailActivationPending &&
+                    (await users.GetRolesAsync(user)).Contains(PandaUser.AdminRole, StringComparer.OrdinalIgnoreCase);
+        }
+        return user.Audience == AccountAudience.Platform && payload.PlatformAccessVersion == user.PlatformAccessVersion;
     }
 
     private static string CurrentSecurityVersion(PandaUser? user)
         => user is null ? string.Empty : AccountSecurityVersion.From(user);
 }
 
-internal sealed record OperationGrantPayload(string TargetId, string ParamsHash, string SecurityVersion, long PlatformAccessVersion = 0);
+internal sealed record OperationGrantPayload(string TargetId, string ParamsHash, string SecurityVersion, long PlatformAccessVersion = 0, string? ApplicationVersion = null);

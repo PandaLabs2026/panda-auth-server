@@ -83,7 +83,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         var prepared = await challenges.ConsumeAsync(action.Id, Prepared, action.Actor, ct);
         if (prepared is null) return StatusCode(409);
         var (issued, error) = await grants.IssueAsync(action.Actor, action.Operation, action.TargetId,
-            action.GrantParameters, input.TotpCode, input.CurrentPassword, ct);
+            action.GrantParameters, input.TotpCode, input.CurrentPassword, ct, action.GrantVersion);
         if (issued is null) return MfaOperationGrantGate.IssueError(error);
 
         var expiry = prepared.ExpiresAt < issued.ExpiresAt ? prepared.ExpiresAt : issued.ExpiresAt;
@@ -132,7 +132,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         if (request is null || tickets.ReadForWorkspace(User, request.Ticket) is not { Operation: MfaOperations.AdminRotateSecret } action
             || action.ShellSession != request.ShellSession || !tickets.ReadRotationGrant(action, request.Rotation, out var grant)
             || !await IsEligibleAdminAsync(action)) return StatusCode(403);
-        if (!await grants.ConsumeAsync(action.Actor, grant, action.Operation, action.TargetId, null, ct)) return StatusCode(409);
+        if (!await grants.ConsumeAsync(action.Actor, grant, action.Operation, action.TargetId, null, ct, User)) return StatusCode(409);
 
         await using var change = await AccountSecurityTransaction.BeginAsync(db, ct);
         var response = await AdminClientsController.RotateAuthorizedAsync(this, applications, adminAudit, audit, logger,

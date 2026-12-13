@@ -71,8 +71,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task IdentityRoleChangeUsesTheIssuerAndSurvivesBrowserReturn() =>
         RunJointAsync(unified: true, emailOnly: false, identityAdmin: true);
 
+    [PostgresFact]
+    public Task IdentityOnlyOperatorGrantsBusinessAccessThroughAccount() =>
+        RunJointAsync(unified: true, emailOnly: true, identityAdmin: true);
+
     private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null)
     {
+        var independent = identityAdmin && emailOnly;
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
         var isolatedOnly = hostedSecurity || identityAdmin;
         var billing = new Uri(isolatedOnly ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
@@ -100,8 +105,16 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             ["ProvisioningDirectory:OasisToken"] = organizations ? Required("JOINT_TARGET") : null!,
             ["Auth:Issuer"] = Issuer, ["Auth:HttpsRequired"] = "true",
             [AccountAdmission.UnifiedConfigurationKey] = unified.ToString(),
-            ["Auth:EmailLogin:PublicEnabled"] = emailOnly.ToString(),
-            ["Auth:EmailLogin:PlatformEnabled"] = emailOnly.ToString(),
+            ["Auth:EmailLogin:AccountAdminEnabled"] = independent.ToString(),
+            ["Auth:EmailLogin:AccountWebEnabled"] = independent.ToString(),
+            ["Auth:ApplicationGrants:AdminShell"] = independent.ToString(),
+            ["Auth:ApplicationGrants:Operators"] = independent ? OperatorSubject : "",
+            [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = independent.ToString(),
+            [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = independent.ToString(),
+            [LoginSessionService.AccountSsoKey] = independent.ToString(),
+            [PandaAuthSessionApi.SharedLogoutEnabled] = independent.ToString(),
+            ["Auth:EmailLogin:PublicEnabled"] = (emailOnly && !independent).ToString(),
+            ["Auth:EmailLogin:PlatformEnabled"] = (emailOnly && !independent).ToString(),
             [AuthorizationController.SuppressLegacyNameKey] = emailOnly.ToString(),
             [PublicRegistrationController.EnabledConfiguration] = "true",
             ["Auth:PublicRegistration:ClientAllowlist"] = Client,
@@ -122,9 +135,17 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             await auth.EnableTotpAsync();
             using var setup = auth.Host.Services.CreateScope();
             var users = setup.ServiceProvider.GetRequiredService<UserService>();
+            if (independent)
+            {
+                var actor = (await users.FindByIdAsync(OperatorSubject))!;
+                actor.Audience = AccountAudience.Public;
+                Assert.True((await users.UpdateAsync(actor)).Succeeded);
+                var store = setup.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
+                Assert.NotNull(await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, true, 0, "bootstrap", default));
+            }
             var roles = setup.ServiceProvider.GetRequiredService<RoleService>();
             Assert.True((await roles.CreateAsync(new PandaRole { Name = "reader" })).Succeeded);
-            var target = new PandaUser { Email = "browser-role-target@example.test", UserName = "browser-role-target" };
+            var target = new PandaUser { Email = "browser-role-target@example.test", EmailConfirmed = independent, UserName = "browser-role-target" };
             Assert.True((await users.CreateAsync(target, auth.AdminPassword)).Succeeded);
             roleTarget = target.Id;
         }
@@ -176,6 +197,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await using var admin = new WebApplicationFactory<AccountAdmin::Program>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment(Environments.Development).UseContentRoot(Required("PANDA_ACCOUNT_ADMIN_ROOT"));
+            builder.UseSetting("Admin:RequireApplicationGrants", independent.ToString());
+            builder.UseSetting("Admin:SharedLogoutEnabled", independent.ToString());
             builder.UseSetting("Admin:PublicOrigin", AccountOrigin);
             builder.UseSetting("Admin:OperationsOrigin", billing.AbsoluteUri);
             builder.UseSetting("Admin:OperationsToken", isolatedOnly ? new string('f', 64) : Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
@@ -322,6 +345,16 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         if (identityAdmin)
         {
             await using var db = auth.Context();
+            if (independent)
+            {
+                Assert.True(await db.ApplicationGrants.AnyAsync(g => g.UserId == roleTarget &&
+                    g.ApplicationKey == ApplicationGrant.AccountAdmin && g.Enabled && g.Version == 1));
+                Assert.Equal(1, await db.SecurityEvents.CountAsync(e => e.UserId == roleTarget &&
+                    e.ActorUserId == OperatorSubject && e.EventType == "application.granted"));
+                Assert.False(await db.ApplicationGrants.AnyAsync(g => g.UserId == OperatorSubject &&
+                    g.ApplicationKey == ApplicationGrant.AccountAdmin));
+                return;
+            }
             Assert.Equal(1, await db.AdminAuditLogs.CountAsync(row => row.TargetId == roleTarget && row.Action == AdminAuditAction.UserUpdateRoles));
         }
     }
