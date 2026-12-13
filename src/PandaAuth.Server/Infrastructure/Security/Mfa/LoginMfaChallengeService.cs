@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Authentication.Cookies;
 using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
 using PandaAuth.Server.Domain;
@@ -25,6 +26,10 @@ public sealed class LoginMfaChallengeService(IDataProtectionProvider protection,
     /// <summary>挑战有效期：窗口内未完成断言即回到登录页重新认证。</summary>
     public static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
 
+    // A PKCE authorization return URL can push the protected payload over
+    // the browser's per-cookie limit. Protect the entire ticket before splitting.
+    private static readonly ChunkingCookieManager Cookies = new();
+
     private static readonly JsonSerializerOptions PayloadOptions = new(JsonSerializerDefaults.General);
 
     private readonly IDataProtector _protector =
@@ -41,7 +46,7 @@ public sealed class LoginMfaChallengeService(IDataProtectionProvider protection,
     private void Issue(HttpContext context, LoginMfaChallenge challenge)
     {
         var payload = _protector.Protect(JsonSerializer.Serialize(challenge, PayloadOptions));
-        context.Response.Cookies.Append(CookieName, payload, new CookieOptions
+        Cookies.AppendResponseCookie(context, CookieName, payload, new CookieOptions
         {
             HttpOnly = true,
             SameSite = SameSiteMode.Lax,
@@ -56,7 +61,8 @@ public sealed class LoginMfaChallengeService(IDataProtectionProvider protection,
     /// <summary>读取并校验 pending 挑战；cookie 缺失、无法解保护或超期均返回 null（fail-closed）。</summary>
     public LoginMfaChallenge? Read(HttpContext context)
     {
-        if (!context.Request.Cookies.TryGetValue(CookieName, out var payload) || string.IsNullOrEmpty(payload))
+        var payload = Cookies.GetRequestCookie(context, CookieName);
+        if (string.IsNullOrEmpty(payload))
             return null;
         LoginMfaChallenge? challenge;
         try
@@ -78,7 +84,7 @@ public sealed class LoginMfaChallengeService(IDataProtectionProvider protection,
         return challenge;
     }
 
-    public void Clear(HttpContext context) => context.Response.Cookies.Delete(CookieName, new CookieOptions
+    public void Clear(HttpContext context) => Cookies.DeleteCookie(context, CookieName, new CookieOptions
     {
         HttpOnly = true,
         SameSite = SameSiteMode.Lax,

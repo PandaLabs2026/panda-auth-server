@@ -135,6 +135,36 @@ public class LoginMfaChallengeTests
     }
 
     [Fact]
+    public void LongAuthorizationChallengeRequiresAllChunksAndClearsThemTogether()
+    {
+        var service = new LoginMfaChallengeService(EphemeralProtection(), TimeProvider.System);
+        var issue = new DefaultHttpContext();
+        issue.Request.Scheme = "https";
+        var target = "/connect/authorize?state=" + new string('a', 3600);
+        service.Issue(issue, Guid.NewGuid().ToString(), "stamp", returnUrl: target, emailLogin: true);
+        var parts = issue.Response.Headers.SetCookie.Select(value => value!.Split(';')[0]).ToArray();
+        Assert.True(parts.Length >= 3);
+        Assert.All(issue.Response.Headers.SetCookie, header =>
+        {
+            Assert.True(header!.Length <= 4096);
+            Assert.Contains("httponly", header, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("secure", header, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("path=/account", header, StringComparison.OrdinalIgnoreCase);
+        });
+        var partial = new DefaultHttpContext();
+        partial.Request.Headers.Cookie = string.Join("; ", parts[..^1]);
+        Assert.Null(service.Read(partial));
+        var complete = new DefaultHttpContext();
+        complete.Request.Scheme = "https";
+        complete.Request.Headers.Cookie = string.Join("; ", parts);
+        Assert.Equal(target, service.Read(complete)?.ReturnUrl);
+        service.Clear(complete);
+        foreach (var part in parts)
+            Assert.Contains(complete.Response.Headers.SetCookie, header =>
+                header!.StartsWith(part.Split('=')[0] + "=;", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void PendingChallengeCookie_RejectsTamperedPayloadAndExpiry()
     {
         var time = new StubTimeProvider(DateTimeOffset.UtcNow);
