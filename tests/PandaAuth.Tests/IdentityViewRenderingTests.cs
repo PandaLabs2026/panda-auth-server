@@ -7,6 +7,24 @@ public sealed class IdentityViewRenderingTests
 {
     [Theory]
     [InlineData("login")]
+    [InlineData("login-error")]
+    [InlineData("challenge")]
+    [InlineData("forgot")]
+    public async Task AccountBrowserViews_KeepFormsAndUseAccountIdentity(string page)
+    {
+        await using var app = IdentityPreview.Build(RepositoryRoot(), host => host.UseTestServer());
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+        var html = await client.GetStringAsync("https://account.pandacloud.cc/fixture/" + page);
+        Assert.Contains("<title>Panda Account | Panda Labs</title>", html);
+        Assert.Contains("/me/pandaaccount-logo-horizontal.png", html);
+        Assert.DoesNotContain("PandaAuth", html, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("__RequestVerificationToken", html);
+        if (page == "login") Assert.Contains("action=\"/account/login\"", html);
+    }
+
+    [Theory]
+    [InlineData("login")]
     [InlineData("challenge")]
     [InlineData("recovery")]
     [InlineData("blocked")]
