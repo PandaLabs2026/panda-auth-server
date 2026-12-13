@@ -137,6 +137,29 @@ public sealed class UnifiedAccountAdmissionTests
             return response.StatusCode;
         }
         Assert.Equal(HttpStatusCode.OK, await Probe());
+        var ordinary = new PandaUser { UserName = "unassigned", Email = "unassigned@example.test" };
+        Assert.True((await users.CreateAsync(ordinary)).Succeeded);
+        async Task<JsonElement> DirectoryEntry(string id)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, PandaAuthAdminApi.UsersV2 + "?query=" + id);
+            request.Headers.Authorization = Bearer(identity);
+            using var response = await browser.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var directory = await response.Content.ReadFromJsonAsync<JsonElement>();
+            var item = Assert.Single(directory.GetProperty("items").EnumerateArray());
+            Assert.Equal(id, item.GetProperty("id").GetString());
+            Assert.False(item.TryGetProperty("userName", out _));
+            Assert.False(item.TryGetProperty("audience", out _));
+            return item;
+        }
+        var entry = await DirectoryEntry(ordinary.Id);
+        Assert.Empty(entry.GetProperty("applications").EnumerateArray());
+        Assert.Empty(entry.GetProperty("identityRoles").EnumerateArray());
+        Assert.False(entry.GetProperty("emailConfirmed").GetBoolean());
+        entry = await DirectoryEntry(user.Id);
+        Assert.Equal(ApplicationGrant.IdentityAdmin, Assert.Single(entry.GetProperty("applications").EnumerateArray()).GetString());
+        Assert.Equal(PandaAuthRoles.Admin, Assert.Single(entry.GetProperty("identityRoles").EnumerateArray()).GetString());
+        Assert.True(entry.GetProperty("emailConfirmed").GetBoolean());
         await Change(ApplicationGrant.AccountAdmin, true, 0);
         Assert.False((await GetUserInfoAsync(browser, identityOnly)).GetProperty("account_business_access").GetBoolean());
         var both = await fixture.IssueAsync(browser, shell, "openid email offline_access", silent: true);

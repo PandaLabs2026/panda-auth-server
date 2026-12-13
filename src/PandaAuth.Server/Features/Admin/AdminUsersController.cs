@@ -140,8 +140,27 @@ public sealed class AdminUsersController(
         var items = await ordered.ThenBy(row => row.User.Id)
             .Skip(PaginationOffset.Calculate(pageNumber, size)).Take(size)
             .Select(row => new AdminUserSummaryV2(
-                row.User.Id, row.User.Email, row.DisplayName, row.User.Status, row.User.CreatedAt))
+                row.User.Id, row.User.Email, row.DisplayName, row.User.Status, row.User.CreatedAt)
+                { EmailConfirmed = row.User.EmailConfirmed })
             .ToListAsync(cancellationToken);
+        if (items.Count > 0)
+        {
+            var ids = items.Select(item => item.Id).ToArray();
+            var assignments = await db.ApplicationGrants.AsNoTracking()
+                .Where(g => ids.Contains(g.UserId) && g.Enabled && g.Version > 0)
+                .Select(g => new { g.UserId, g.ApplicationKey }).ToListAsync(cancellationToken);
+            var memberships = await (from membership in db.UserRoles
+                join role in db.Roles on membership.RoleId equals role.Id
+                where ids.Contains(membership.UserId) && role.Name != null
+                select new { membership.UserId, role.Name }).ToListAsync(cancellationToken);
+            var applications = assignments.ToLookup(g => g.UserId, g => g.ApplicationKey);
+            var roles = memberships.ToLookup(m => m.UserId, m => m.Name!);
+            items = items.Select(item => item with
+            {
+                Applications = applications[item.Id].Order(StringComparer.Ordinal).ToArray(),
+                IdentityRoles = roles[item.Id].Order(StringComparer.Ordinal).ToArray(),
+            }).ToList();
+        }
         return Ok(new AdminPageResult<AdminUserSummaryV2>(items, total, pageNumber, size));
     }
 
