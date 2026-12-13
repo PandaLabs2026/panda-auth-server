@@ -14,6 +14,7 @@
 
   const headers = { "X-Panda-Admin-Action": ticket };
   const names = {
+    "admin.users.set-application-grant": "变更应用授权",
     "admin.users.update-roles": "变更用户角色",
     "admin.clients.rotate-secret": "轮换客户端密钥",
   };
@@ -25,7 +26,14 @@
       if (!response.ok) throw new Error();
       const detail = await response.json();
       if (!Object.hasOwn(names, detail.operation) || typeof detail.csrf !== "string") throw new Error();
-      document.getElementById("action-name").textContent = names[detail.operation];
+      let name = names[detail.operation];
+      if (detail.operation === "admin.users.set-application-grant") {
+        const apps = { "account-admin": "业务运营", "identity-admin": "身份管理" };
+        const change = detail.change;
+        if (!change || !Object.hasOwn(apps, change.applicationKey) || typeof change.enabled !== "boolean") throw new Error();
+        name = (change.enabled ? "授予" : "撤销") + apps[change.applicationKey] + "准入权限";
+      }
+      document.getElementById("action-name").textContent = name;
       document.getElementById("action-target").textContent = detail.targetId;
       if (Array.isArray(detail.roles)) {
         const roles = document.getElementById("action-roles");

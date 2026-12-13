@@ -60,6 +60,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             action.Operation,
             action.TargetId,
             action.Roles,
+            action.Change,
             passwordRequired = MfaOperations.RequiresPassword(action.Operation),
             csrf = antiforgery.GetAndStoreTokens(HttpContext).RequestToken,
         });
@@ -114,7 +115,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             return StatusCode(409);
         return action.Operation == MfaOperations.AdminRotateSecret
             ? Ok(new { rotation = tickets.SealRotationGrant(action, grant), actionId = action.Id, action.Operation, action.TargetId })
-            : Ok(new { grantId = grant, actionId = action.Id, action.Operation, action.TargetId, action.Roles });
+            : Ok(new { grantId = grant, actionId = action.Id, action.Operation, action.TargetId, action.Roles, action.Change });
     }
 
     [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme,

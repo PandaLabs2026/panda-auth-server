@@ -146,18 +146,25 @@ public sealed class AdminUsersController(
         if (items.Count > 0)
         {
             var ids = items.Select(item => item.Id).ToArray();
+            var actor = User.FindFirstValue(Claims.Subject) ?? "";
+            var editable = MayManageGrants(actor) && ApplicationGrantValidation.IdentityTicket(User);
             var assignments = await db.ApplicationGrants.AsNoTracking()
-                .Where(g => ids.Contains(g.UserId) && g.Enabled && g.Version > 0)
-                .Select(g => new { g.UserId, g.ApplicationKey }).ToListAsync(cancellationToken);
+                .Where(g => ids.Contains(g.UserId) && g.Version > 0)
+                .Select(g => new { g.UserId, g.ApplicationKey, g.Enabled, g.Version }).ToListAsync(cancellationToken);
             var memberships = await (from membership in db.UserRoles
                 join role in db.Roles on membership.RoleId equals role.Id
                 where ids.Contains(membership.UserId) && role.Name != null
                 select new { membership.UserId, role.Name }).ToListAsync(cancellationToken);
-            var applications = assignments.ToLookup(g => g.UserId, g => g.ApplicationKey);
+            var applications = assignments.ToLookup(g => g.UserId);
             var roles = memberships.ToLookup(m => m.UserId, m => m.Name!);
             items = items.Select(item => item with
             {
-                Applications = applications[item.Id].Order(StringComparer.Ordinal).ToArray(),
+                Applications = applications[item.Id].Where(g => g.Enabled).Select(g => g.ApplicationKey)
+                    .Order(StringComparer.Ordinal).ToArray(),
+                EditableGrantVersions = editable && actor != item.Id
+                    ? new[] { ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin }.ToDictionary(
+                        key => key, key => applications[item.Id].SingleOrDefault(g => g.ApplicationKey == key)?.Version ?? 0)
+                    : null,
                 IdentityRoles = roles[item.Id].Order(StringComparer.Ordinal).ToArray(),
             }).ToList();
         }
@@ -476,7 +483,9 @@ public sealed class AdminUsersController(
 
     public sealed record ApplicationGrantRequest(string? ApplicationKey, bool? Enabled, long? ExpectedVersion);
 
-    private bool MayManageGrants(string actor) =>
+    private bool MayManageGrants(string actor) => MayManageGrants(configuration, actor);
+
+    internal static bool MayManageGrants(IConfiguration? configuration, string actor) =>
         !string.IsNullOrWhiteSpace(actor) &&
         configuration?["Auth:ApplicationGrants:Operators"]?.Split(',',
             StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)

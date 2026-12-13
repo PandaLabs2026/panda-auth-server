@@ -196,6 +196,9 @@ if (settings.ActionChannelSecret is not null)
     app.MapPost(api + "/actions/user-roles", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
         await actions.PrepareAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
         .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(8192));
+    app.MapPost(api + "/actions/application-grant", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
+        await actions.PrepareGrantAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
+        .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(4096));
     app.MapPost(api + "/actions/client-secret", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
         await actions.PrepareRotationAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
         .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(4096));

@@ -10,12 +10,20 @@ using PandaAuth.Shared;
 namespace PandaAuth.Server.Features.Admin;
 
 public sealed record HostedAdminActionRequest(string Operation, string TargetId,
-    string[]? Roles, string ShellSession, string ReturnState);
+    string[]? Roles, string ShellSession, string ReturnState, AdminApplicationChange? Change = null);
 
 internal sealed record HostedAdminAction(Guid Id, string Operation, string TargetId,
-    string[]? Roles, string Actor, string LoginSession, string ShellSession, string ReturnState, string? GrantVersion = null)
+    string[]? Roles, string Actor, string LoginSession, string ShellSession, string ReturnState, string? GrantVersion = null,
+    AdminApplicationChange? Change = null)
 {
-    public Dictionary<string, string?>? GrantParameters => Roles is null
+    public Dictionary<string, string?>? GrantParameters => Change is not null
+        ? new()
+        {
+            ["applicationKey"] = Change.ApplicationKey,
+            ["enabled"] = Change.Enabled ? "true" : "false",
+            ["expectedVersion"] = Change.ExpectedVersion.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        }
+        : Roles is null
         ? null : new() { ["roles"] = string.Join(",", Roles) };
 }
 
@@ -53,6 +61,7 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
             || request.ReturnState.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_'))
             return null;
 
+        if (request.Operation != MfaOperations.AdminSetApplicationGrant && request.Change is not null) return null;
         string[]? roles = null;
         if (request.Operation == MfaOperations.AdminUpdateRoles)
         {
@@ -63,6 +72,14 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
                 return null;
             roles = request.Roles.Order(StringComparer.Ordinal).ToArray();
         }
+        else if (request.Operation == MfaOperations.AdminSetApplicationGrant)
+        {
+            if (!WorkspaceEnabled || !AdminUsersController.MayManageGrants(configuration, subject) ||
+                subject == request.TargetId || request.Roles is not null ||
+                request.Change is not { ExpectedVersion: >= 0,
+                    ApplicationKey: PandaAuthAdminApi.AccountAdminApplication or PandaAuthAdminApi.IdentityAdminApplication })
+                return null;
+        }
         else if (request.Operation != MfaOperations.AdminRotateSecret || request.Roles is not null)
         {
             return null;
@@ -71,7 +88,7 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
         var versions = actor.FindAll(ApplicationGrantValidation.VersionClaim).ToArray();
         if (versions.Length > 1 || WorkspaceEnabled != ApplicationGrantValidation.IdentityTicket(actor)) return null;
         return new HostedAdminAction(Guid.Empty, request.Operation, request.TargetId,
-            roles, subject, login.ToString("N"), request.ShellSession, request.ReturnState, versions.SingleOrDefault()?.Value);
+            roles, subject, login.ToString("N"), request.ShellSession, request.ReturnState, versions.SingleOrDefault()?.Value, request.Change);
     }
 
     internal string Seal(HostedAdminAction action) =>
