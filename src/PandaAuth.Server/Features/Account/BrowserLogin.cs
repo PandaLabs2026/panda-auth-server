@@ -6,6 +6,25 @@ public static class BrowserLogin
     public static bool IsAccount(HttpRequest request) =>
         request.IsHttps && request.Host.Equals(new HostString("account.pandacloud.cc"));
 
+    // Carry the opaque transaction through recovery. Only AccountController may
+    // unprotect it and decide whether the original authorization can resume.
+    public static string? RecoveryReturn(HttpRequest request, string? continuation, string? returnUrl)
+        => IsEmailToken(continuation) ? PathFor(request) + "?continuation=" + continuation : returnUrl;
+
+    public static bool IsRecoveryLogin(HttpRequest request, string? target)
+    {
+        var prefix = PathFor(request) + "?continuation=";
+        return target is not null && target.StartsWith(prefix, StringComparison.Ordinal) &&
+            IsEmailToken(target[prefix.Length..]);
+    }
+
+    private static bool IsEmailToken(string? token) =>
+        token is not null && EmailLoginContinuation.IsEmail(token) && token.Length > EmailLoginContinuation.Prefix.Length &&
+        token[EmailLoginContinuation.Prefix.Length..].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+
+    public static string RecoveryLogin(HttpRequest request, bool publicRoute, string? target)
+        => IsRecoveryLogin(request, target) ? target! : PathFor(request, publicRoute, returnUrl: target);
+
     public static string PathFor(HttpRequest request, bool publicRoute = false, bool email = false,
         string? returnUrl = null)
     {

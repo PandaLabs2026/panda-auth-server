@@ -74,8 +74,12 @@ public sealed class IdentityPreviewController : Controller
             ModelState.AddModelError(string.Empty, "无法完成本次操作，请检查输入后重试。Long validation message with no account information.");
             page = page[..^6];
         }
+        if (page == "email-login") ViewData["EmailLogin"] = true;
         const string target = "/me/security?tab=totp";
         (string View, object Model)? sample = page switch {
+            "email-login" => ("Account/Login", new LoginViewModel { ReturnUrl = target, Continuation = "email.test_1" }),
+            "email-forgot" => ("Credential/ForgotPassword", new ForgotPasswordViewModel { ReturnUrl = "/login?continuation=email.test_1" }),
+            "email-reset" => ("Credential/ResetPassword", new ResetPasswordViewModel { ReturnUrl = "/login?continuation=email.test_1" }),
             "login" => ("Account/Login", new LoginViewModel { ReturnUrl = target }),
             "challenge" => ("LoginMfaChallenge/Index", new LoginMfaChallengeViewModel { HasTotp = true, HasRecoveryCodes = true, ReturnUrl = target }),
             "recovery" => ("LoginMfaChallenge/Index", new LoginMfaChallengeViewModel { HasRecoveryCodes = true, ReturnUrl = target }),

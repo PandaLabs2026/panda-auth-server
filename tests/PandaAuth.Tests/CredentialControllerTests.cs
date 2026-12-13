@@ -161,6 +161,25 @@ public class CredentialControllerTests
     }
 
     [Fact]
+    public async Task ResetPassword_ReturnsToEmailLoginWithoutDiscardingContinuation()
+    {
+        var (controller, _, sender, _, users) = await CreateAsync();
+        const string email = "continue@example.com";
+        const string target = "/login?continuation=email.test_1";
+        controller.Request.Scheme = "https";
+        controller.Request.Host = new("account.pandacloud.cc");
+        await SeedUserAsync(users, email);
+        await controller.ForgotPassword(new ForgotPasswordViewModel { Email = email, ReturnUrl = target }, default);
+        var form = Assert.IsType<ResetPasswordViewModel>(Assert.IsType<ViewResult>(controller.ResetPassword()).Model);
+        Assert.Equal(target, form.ReturnUrl);
+        var result = await controller.ResetPassword(new ResetPasswordViewModel
+        {
+            Email = form.Email, ReturnUrl = form.ReturnUrl, Token = sender.TakeToken(), NewPassword = "NewPass!2026x"
+        }, default);
+        Assert.Equal(target, Assert.IsType<LocalRedirectResult>(result).Url);
+    }
+
+    [Fact]
     public async Task ResetPassword_CorrectCode_SwapsPassword_RevokesTokens_RefreshesStamp()
     {
         var (controller, provider, sender, revoker, users) = await CreateAsync();
@@ -483,9 +502,11 @@ public class CredentialControllerTests
     }
 
     [PostgresTheory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task EmailActivation_RequiresAntiforgeryAndDoesNotIssueLoginCookie(bool hasLegacyName)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task EmailActivation_RequiresAntiforgeryAndDoesNotIssueLoginCookie(bool hasLegacyName, bool legacyPlatform)
     {
         const string email = "activate@example.test";
         const string start = "/account/activate";
@@ -495,7 +516,7 @@ public class CredentialControllerTests
         {
             services.AddSingleton<IEmailSender>(sender);
             services.AddSingleton<IPwnedPasswordChecker>(new StubPwnedChecker());
-        }, new Dictionary<string, string> { ["Auth:EmailLogin:PlatformEnabled"] = "true" });
+        }, new Dictionary<string, string> { ["Auth:EmailLogin:PlatformEnabled"] = "true", ["Auth:EmailLogin:PublicEnabled"] = "true" });
 
         string subject;
         using (var setup = fixture.Host.Services.CreateScope())
@@ -505,6 +526,7 @@ public class CredentialControllerTests
             {
                 Email = email, UserName = email, EmailActivationPending = true,
             };
+            if (legacyPlatform) account.Audience = AccountAudience.Platform;
             Assert.True((await users.CreateAsync(account, "Temporary!Password123")).Succeeded);
             subject = account.Id;
             if (!hasLegacyName)
@@ -538,7 +560,8 @@ public class CredentialControllerTests
             ("Email", email), ("Token", proof), ("NewPassword", "Activated!Pass123"),
             ("__RequestVerificationToken", PublicRegistrationProtocolTests.Field(form, "__RequestVerificationToken"))));
         Assert.Equal(HttpStatusCode.Redirect, activated.StatusCode);
-        Assert.StartsWith("/account/login", activated.Headers.Location!.OriginalString);
+        var loginPath = legacyPlatform ? "/account/login" : "/account/public/login";
+        Assert.StartsWith(loginPath, activated.Headers.Location!.OriginalString);
         if (activated.Headers.TryGetValues("Set-Cookie", out var cookies))
             Assert.DoesNotContain(cookies, cookie => cookie.StartsWith("PandaAuth.", StringComparison.Ordinal));
 
@@ -551,14 +574,14 @@ public class CredentialControllerTests
         Assert.False(user.EmailActivationPending);
         Assert.True(await store.CheckPasswordAsync(user, "Activated!Pass123"));
 
-        using var loginPage = await browser.GetAsync("/account/login");
+        using var loginPage = await browser.GetAsync(activated.Headers.Location);
         var loginHtml = await loginPage.Content.ReadAsStringAsync();
-        using var login = await browser.PostAsync("/account/login/email", PublicRegistrationProtocolTests.Form(
+        using var login = await browser.PostAsync(loginPath + "/email", PublicRegistrationProtocolTests.Form(
             ("UserName", email), ("Password", "Activated!Pass123"),
             ("__RequestVerificationToken", PublicRegistrationProtocolTests.Field(loginHtml, "__RequestVerificationToken"))));
         Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
         Assert.Contains(login.Headers.GetValues("Set-Cookie"),
-            cookie => cookie.StartsWith(LoginSessionService.Scheme + "=", StringComparison.Ordinal));
+            cookie => cookie.StartsWith((legacyPlatform ? LoginSessionService.Scheme : LoginSessionService.PublicScheme) + "=", StringComparison.Ordinal));
     }
 
     [PostgresFact]

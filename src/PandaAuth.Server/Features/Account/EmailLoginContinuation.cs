@@ -8,7 +8,7 @@ namespace PandaAuth.Server.Features.Account;
 
 internal sealed record EmailLoginContinuation(string ReturnUrl, AccountAudience Audience, string ClientId)
 {
-    private const string Prefix = "email.";
+    internal const string Prefix = "email.";
     internal static bool IsEmail(string? value) => value?.StartsWith(Prefix, StringComparison.Ordinal) == true;
 
     private static ITimeLimitedDataProtector Protector(HttpContext context) =>

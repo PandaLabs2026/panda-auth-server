@@ -6,6 +6,38 @@ namespace PandaAuth.Tests;
 
 public sealed class IdentityViewRenderingTests
 {
+    [Fact]
+    public async Task EmailRecoveryLinksKeepTheOriginalLoginTransaction()
+    {
+        await using var app = IdentityPreview.Build(RepositoryRoot(), host => host.UseTestServer());
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+        client.BaseAddress = new Uri("https://account.pandacloud.cc/fixture/");
+        var login = await client.GetStringAsync("email-login");
+        const string target = "/login?continuation=email.test_1";
+        var query = "?returnUrl=" + Uri.EscapeDataString(target);
+        Assert.Contains("/account/forgot-password" + query, login);
+        Assert.Contains("/account/activate" + query, login);
+        Assert.Contains("href=\"" + target + "\"", await client.GetStringAsync("email-forgot"));
+        var reset = await client.GetStringAsync("email-reset");
+        Assert.Contains("href=\"" + target + "\"", reset);
+        Assert.Contains("/account/forgot-password" + query, reset);
+    }
+
+    [Theory]
+    [InlineData("//other.invalid/login?continuation=email.test")]
+    [InlineData("/login?continuation=email.test&flow=public")]
+    [InlineData("/login?continuation=email.")]
+    [InlineData("/login?continuation=email.test%23fragment")]
+    [InlineData("/account/login?continuation=email.test")]
+    public void RecoveryNeverDirectlyRedirectsToArbitraryInput(string target)
+    {
+        var request = new Microsoft.AspNetCore.Http.DefaultHttpContext().Request;
+        request.Scheme = "https";
+        request.Host = new("account.pandacloud.cc");
+        Assert.False(BrowserLogin.IsRecoveryLogin(request, target));
+    }
+
     [Theory]
     [InlineData(false, false, "/login")]
     [InlineData(false, true, "/login?flow=email")]
