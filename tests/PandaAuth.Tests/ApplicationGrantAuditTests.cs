@@ -1,3 +1,9 @@
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Configuration;
 using Xunit;
 
@@ -32,5 +38,46 @@ public sealed class ApplicationGrantAuditTests
     {
         Assert.Throws<InvalidDataException>(() => ApplicationGrantAuditCommand.Operators(
             "{\"issuer\":\"" + issuer + "\",\"operators\":{" + operators + "}}"));
+    }
+
+    [PostgresFact]
+    public async Task ReconcileRequiresExactFirstGrantAndUnchangedBusinessPermissions()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser { Audience = AccountAudience.Platform, Email = "migration@example.test",
+            EmailConfirmed = true, UserName = "migration", NormalizedUserName = "MIGRATION" };
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+        var connection = db.Database.GetConnectionString();
+        object Snapshot(string? permission) => new
+        {
+            issuer = ApplicationGrantAuditCommand.Issuer,
+            operators = permission is null ? new Dictionary<string, string>() :
+                new Dictionary<string, string> { [user.Id] = permission }
+        };
+        var report = new StringWriter();
+        Assert.Equal(2, await ApplicationGrantAuditCommand.RunAsync(connection,
+            new StringReader(JsonSerializer.Serialize(Snapshot("read"))), report));
+        var baseline = JsonSerializer.Deserialize<JsonElement>(report.ToString());
+        Assert.Equal("candidate", baseline.GetProperty("differences")[0].GetProperty("Decision").GetString());
+
+        Task<int> Verify(string? permission) => ApplicationGrantAuditCommand.RunAsync(connection,
+            new StringReader(JsonSerializer.Serialize(new { baseline, current = Snapshot(permission) })),
+            TextWriter.Null, verify: true);
+        Assert.Equal(2, await Verify(null));
+        Assert.Equal(2, await Verify("read"));
+        var store = new ApplicationGrantStore(db, TimeProvider.System);
+        async Task Change(bool enabled, long version) =>
+            Assert.NotNull(await store.ChangeAsync(user.Id, ApplicationGrant.AccountAdmin, enabled, version, "operator", default));
+        await Change(true, 0);
+        Assert.Equal(0, await Verify("read"));
+        Assert.Equal(2, await Verify("read,publish"));
+        await Change(false, 1);
+        Assert.Equal(2, await Verify("read"));
+        await Change(true, 2);
+        Assert.Equal(2, await Verify("read"));
+        Assert.Equal(3, await db.SecurityEvents.CountAsync());
     }
 }

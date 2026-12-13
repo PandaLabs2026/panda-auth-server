@@ -8,6 +8,7 @@ namespace PandaAuth.Server.Configuration;
 internal static class ApplicationGrantAuditCommand
 {
     internal const string Name = "--audit-application-grants";
+    internal const string Verify = "--verify-application-grants";
     internal const string Issuer = "https://auth.pandacloud.cc/";
     internal sealed record Subject(string Id, bool Eligible, bool Platform, bool Admin,
         long? BusinessVersion, bool BusinessEnabled, long? IdentityVersion, bool IdentityEnabled);
@@ -63,12 +64,43 @@ internal static class ApplicationGrantAuditCommand
         return rows.OrderBy(r => r.Subject, StringComparer.Ordinal).ThenBy(r => r.Application, StringComparer.Ordinal).ToList();
     }
 
-    internal static async Task<int> RunAsync(string? connectionString, TextReader input, TextWriter output)
+    // A clean current snapshot alone cannot detect simultaneous loss of both access sources.
+    internal static bool Reconciled(JsonElement baseline, int accounts, List<Difference> current)
+    {
+        if (baseline.GetProperty("issuer").GetString() != Issuer || accounts <= 0 ||
+            baseline.GetProperty("accounts").GetInt32() != accounts) return false;
+        var before = baseline.GetProperty("differences").Deserialize<List<Difference>>() ?? throw new InvalidDataException();
+        if (before.Count != current.Count ||
+            baseline.GetProperty("review").GetInt32() != before.Count(row => row?.Decision == "candidate")) return false;
+        var remaining = current.ToDictionary(row => (row.Subject, row.Application));
+        foreach (var row in before)
+        {
+            if (row is null || row.Permissions is null ||
+                !remaining.Remove((row.Subject, row.Application), out var after) ||
+                !row.Permissions.SequenceEqual(after.Permissions) || row.LegacyAccess != after.LegacyAccess)
+                return false;
+            if (row.Decision == "candidate")
+            {
+                if (row.Version != 0 || row.GrantEnabled || !row.LegacyAccess ||
+                    after.Decision != "matched" || after.Version != 1 || !after.GrantEnabled) return false;
+            }
+            else if (row.Decision is not ("matched" or "revoked") || row.Version <= 0 ||
+                row.Decision != after.Decision || row.Version != after.Version || row.GrantEnabled != after.GrantEnabled)
+                return false;
+        }
+        return true;
+    }
+
+    internal static async Task<int> RunAsync(string? connectionString, TextReader input, TextWriter output,
+        bool verify = false)
     {
         if (string.IsNullOrWhiteSpace(connectionString)) return 1;
         try
         {
-            var operators = Operators(await input.ReadToEndAsync());
+            using var document = JsonDocument.Parse(await input.ReadToEndAsync(), new JsonDocumentOptions { AllowDuplicateProperties = false });
+            var root = document.RootElement;
+            if (verify && root.EnumerateObject().Count() != 2) throw new InvalidDataException();
+            var operators = Operators((verify ? root.GetProperty("current") : root).GetRawText());
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
             await using var tx = await connection.BeginTransactionAsync();
@@ -97,11 +129,17 @@ internal static class ApplicationGrantAuditCommand
                     reader.IsDBNull(6) ? null : reader.GetInt64(6), reader.GetBoolean(7)));
             var differences = Compare(users, operators);
             var review = differences.Count(row => row.Decision is not ("matched" or "revoked"));
+            if (verify)
+            {
+                var reconciled = Reconciled(root.GetProperty("baseline"), users.Count, differences);
+                await output.WriteLineAsync(JsonSerializer.Serialize(new { reconciled, accounts = users.Count, review, differences }));
+                return reconciled && review == 0 ? 0 : 2;
+            }
             await output.WriteLineAsync(JsonSerializer.Serialize(new { issuer = Issuer, accounts = users.Count, review, differences }));
             return review == 0 && users.Count > 0 ? 0 : 2;
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException or InvalidOperationException
-            or KeyNotFoundException or NpgsqlException or ArgumentException or TimeoutException)
+            or FormatException or KeyNotFoundException or NpgsqlException or ArgumentException or TimeoutException)
         {
             await output.WriteLineAsync("application-grant-audit-failed");
             return 1;
