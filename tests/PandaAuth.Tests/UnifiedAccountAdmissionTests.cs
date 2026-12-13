@@ -1,3 +1,4 @@
+using PandaAuth.Server.Configuration;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -17,6 +18,76 @@ public sealed class UnifiedAccountAdmissionTests
     private const string PublicClient = "unified-public";
     private const string PlatformClient = "unified-platform";
     private const string Scopes = "openid roles email offline_access";
+
+    [PostgresFact]
+    public async Task EmailSessionSupportsIndependentAdminWorkspacesAndSelectiveRevocation()
+    {
+        const string shell = "panda-account-admin-web";
+        const string me = "panda-account-web";
+        const string email = "security-admin@example.test";
+        var callback = new Uri(AccountIdentityCallbackRegistrationCommand.LoginCallback);
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
+        {
+            [AccountAdmission.UnifiedConfigurationKey] = "true",
+            ["Auth:EmailLogin:AccountWebEnabled"] = "true",
+            ["Auth:EmailLogin:AccountAdminEnabled"] = "true",
+            ["Auth:ApplicationGrants:AdminShell"] = "true",
+            [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = "true",
+            [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = "true",
+            [LoginSessionService.AccountSsoKey] = "true",
+            [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
+        });
+        await fixture.RegisterClientAsync(me, publicClient: true);
+        await fixture.RegisterClientAsync(shell);
+        await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience, callback);
+        await fixture.EnableTotpAsync();
+        using var scope = fixture.Host.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserService>();
+        var user = (await users.FindByIdAsync(fixture.UserId))!;
+        user.Audience = AccountAudience.Public;
+        Assert.True((await users.UpdateAsync(user)).Succeeded);
+        var store = scope.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
+        async Task Change(string key, bool enabled, long version) =>
+            Assert.NotNull(await store.ChangeAsync(user.Id, key, enabled, version, "operator", default));
+        using var browser = fixture.Browser();
+        var personal = await fixture.IssueAsync(browser, me, "openid email offline_access", userName: email);
+        using var denied = await browser.GetAsync(AuthorizeUrl(shell) + "&prompt=none");
+        Assert.Contains("error=access_denied", denied.Headers.Location!.OriginalString);
+        await Change(ApplicationGrant.IdentityAdmin, true, 0);
+        var identityOnly = await fixture.IssueAsync(browser, shell, "openid email offline_access", silent: true);
+        var info = await GetUserInfoAsync(browser, identityOnly);
+        Assert.False(info.GetProperty("account_business_access").GetBoolean());
+        Assert.True(info.GetProperty("account_identity_access").GetBoolean());
+        Assert.False(info.TryGetProperty("provisioning_mfa", out _));
+        var identity = await fixture.IssueAsync(browser, PandaAuthAdminApi.ClientId,
+            "openid roles " + PandaAuthAdminApi.Scope, callbackUri: callback, silent: true);
+        async Task<HttpStatusCode> Probe()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/admin-api/session");
+            request.Headers.Authorization = Bearer(identity);
+            using var response = await browser.SendAsync(request);
+            return response.StatusCode;
+        }
+        Assert.Equal(HttpStatusCode.OK, await Probe());
+        await Change(ApplicationGrant.AccountAdmin, true, 0);
+        Assert.False((await GetUserInfoAsync(browser, identityOnly)).GetProperty("account_business_access").GetBoolean());
+        var both = await fixture.IssueAsync(browser, shell, "openid email offline_access", silent: true);
+        info = await GetUserInfoAsync(browser, both);
+        Assert.True(info.GetProperty("account_business_access").GetBoolean());
+        Assert.True(info.GetProperty("account_identity_access").GetBoolean());
+        await Change(ApplicationGrant.IdentityAdmin, false, 1);
+        Assert.Contains(await Probe(), new[] { HttpStatusCode.Unauthorized, HttpStatusCode.Forbidden });
+        using var refreshed = await RefreshAsync(browser, shell, both);
+        Assert.Equal(HttpStatusCode.OK, refreshed.StatusCode);
+        var remaining = await refreshed.Content.ReadFromJsonAsync<JsonElement>();
+        info = await GetUserInfoAsync(browser, remaining);
+        Assert.True(info.GetProperty("account_business_access").GetBoolean());
+        Assert.False(info.GetProperty("account_identity_access").GetBoolean());
+        await Change(ApplicationGrant.AccountAdmin, false, 1);
+        using var revoked = await RefreshAsync(browser, shell, remaining);
+        Assert.Equal(HttpStatusCode.BadRequest, revoked.StatusCode);
+        Assert.Equal(user.Id, (await GetUserInfoAsync(browser, personal)).GetProperty("sub").GetString());
+    }
 
     [PostgresFact]
     public async Task RegisteredCurrentEmailConsumerRejectsBearerFromBeforeEmailChange()

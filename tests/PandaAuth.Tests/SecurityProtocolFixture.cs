@@ -145,14 +145,21 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
 
     internal async Task<JsonElement> IssueAsync(HttpClient browser, string clientId, string scopes = "openid roles offline_access",
         Func<Task>? beforeExchange = null, HttpStatusCode expected = HttpStatusCode.OK, Uri? callbackUri = null,
-        string userName = "security-admin")
+        string userName = "security-admin", bool silent = false)
     {
         var redirectUri = callbackUri?.AbsoluteUri ?? "http://localhost/callback";
         var authorize = "/connect/authorize?client_id=" + Uri.EscapeDataString(clientId) +
             "&redirect_uri=" + Uri.EscapeDataString(redirectUri) + "&response_type=code&scope=" + Uri.EscapeDataString(scopes) +
             "&state=security-state&nonce=security-nonce&code_challenge_method=S256&code_challenge=" +
             Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(SHA256.HashData(Encoding.ASCII.GetBytes(Verifier)));
-        var callback = await CompleteAuthorizationAsync(browser, authorize, userName);
+        Uri callback;
+        if (silent)
+        {
+            using var redirected = await browser.GetAsync(authorize + "&prompt=none");
+            Assert.Equal(HttpStatusCode.Redirect, redirected.StatusCode);
+            callback = redirected.Headers.Location!;
+        }
+        else callback = await CompleteAuthorizationAsync(browser, authorize, userName);
         var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(callback.Query);
         Assert.True(query.ContainsKey("code"), "Authorization did not return a code.");
         if (beforeExchange is not null) await beforeExchange();
@@ -183,7 +190,9 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         var continuation = Regex.Match(html, "name=\"Continuation\"[^>]*value=\"([^\"]+)\"");
         if (continuation.Success) fields["Continuation"] = WebUtility.HtmlDecode(continuation.Groups[1].Value);
         using var form = new FormUrlEncodedContent(fields);
-        using var login = await browser.PostAsync(new Uri(browser.BaseAddress!, challenge.Headers.Location!).AbsolutePath, form);
+        var action = Regex.Match(html, """<form[^>]*action="(/account/(?:public/)?login(?:/email)?)"(?=[ >])""");
+        Assert.True(action.Success, "Expected a local login form.");
+        using var login = await browser.PostAsync(action.Groups[1].Value, form);
         Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
         if (login.Headers.Location!.OriginalString.StartsWith("/account/mfa/challenge", StringComparison.Ordinal))
         {
