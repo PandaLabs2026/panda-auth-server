@@ -49,7 +49,7 @@ public sealed class UnifiedAccountAdmissionTests
     private static async Task VerifySharedSessionAsync(string product, string first, string second)
     {
         await using var fixture = await AccountFixtureAsync(product);
-        var logout = new Uri("http://localhost/logout");
+        var logout = new Uri(product == "oasis-shared-web" ? "https://oasis.example/" : "http://localhost/logout");
         foreach (var client in new[] { first, second })
             await fixture.RegisterClientAsync(client, publicClient: true, logoutUri: logout);
         await fixture.EnableTotpAsync();
@@ -68,6 +68,20 @@ public sealed class UnifiedAccountAdmissionTests
             Assert.False(idToken.TryGetClaim(PandaAuthPublicRegistration.ResultClaim, out _));
         }
         var hint = original.GetProperty("id_token").GetString()!;
+        if (first == "oasis-shared-web")
+        {
+            using var backchannel = fixture.Browser();
+            using var form = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["client_id"] = first, ["post_logout_redirect_uri"] = logout.AbsoluteUri, ["id_token_hint"] = hint,
+            });
+            using var ack = await backchannel.PostAsync("/connect/logout", form);
+            Assert.Equal(HttpStatusCode.Redirect, ack.StatusCode);
+            Assert.Equal(logout.AbsoluteUri, ack.Headers.Location!.OriginalString);
+            Assert.Equal("1", Assert.Single(ack.Headers.GetValues("X-Panda-Sso-Revoked")));
+            using var denied = await RefreshAsync(browser, second, shared);
+            Assert.Equal(HttpStatusCode.BadRequest, denied.StatusCode);
+        }
         using var result = await browser.GetAsync("/connect/logout?client_id=" + first +
             "&post_logout_redirect_uri=" + Uri.EscapeDataString(logout.AbsoluteUri) +
             "&id_token_hint=" + Uri.EscapeDataString(hint));
