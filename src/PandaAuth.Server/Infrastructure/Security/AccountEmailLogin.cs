@@ -12,11 +12,27 @@ internal static class AccountEmailLogin
     internal static bool UsesEmail(IConfiguration configuration, string nativeClientId) =>
         NativeClients(configuration).Contains(nativeClientId, StringComparer.Ordinal);
 
+    internal const string Evidence = "panda_verified_email_login";
+
+    internal static bool Required(IConfiguration? configuration, string? clientId) => clientId switch
+    {
+        "panda-account-web" => configuration?.GetValue<bool>("Auth:EmailLogin:AccountWebEnabled") == true,
+        "panda-account-admin-web" => configuration?.GetValue<bool>("Auth:EmailLogin:AccountAdminEnabled") == true,
+        _ => false
+    };
+
+    internal static bool Satisfied(IConfiguration? configuration, string? clientId,
+        System.Security.Claims.ClaimsPrincipal? source, PandaUser user) =>
+        !Required(configuration, clientId) ||
+        (user.EmailConfirmed && !user.EmailActivationPending && !string.IsNullOrWhiteSpace(user.Email)
+            && user.NormalizedEmail == UserService.Normalize(user.Email.Trim())
+            && source?.FindAll(Evidence).Select(c => c.Value).SequenceEqual(["true"]) == true);
+
     internal static bool ProtectsEmail(IConfiguration? configuration, PandaUser user) =>
-        (UsesEmail(configuration, AccountAudience.Public) &&
+        ((UsesEmail(configuration, AccountAudience.Public) || Required(configuration, "panda-account-web")) &&
             AccountAdmission.Allows(user, AccountAudience.Public, configuration)) ||
         (user.Audience == AccountAudience.Platform &&
-            (UsesEmail(configuration, AccountAudience.Platform) || NativeClients(configuration).Length > 0));
+            (UsesEmail(configuration, AccountAudience.Platform) || Required(configuration, "panda-account-admin-web") || NativeClients(configuration).Length > 0));
 
     // Existing database versions require a unique username even for accounts created in email mode.
     internal static string CompatibilityUserName(PandaUser user) => "account-" + user.Id;

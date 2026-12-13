@@ -118,15 +118,15 @@ internal static class TestUserStoreHost
         };
 
     internal static async Task<ClaimsPrincipal> AuthenticatedPrincipalAsync(
-        ServiceProvider provider, PandaUser user, string? mfaMethod = null)
+        ServiceProvider provider, PandaUser user, string? mfaMethod = null, bool emailLogin = false)
     {
         using var issueScope = provider.CreateScope();
         var context = new DefaultHttpContext { RequestServices = issueScope.ServiceProvider };
         context.Request.Scheme = "https";
         context.Request.Host = new HostString("localhost");
         var sessions = issueScope.ServiceProvider.GetRequiredService<LoginSessionService>();
-        if (mfaMethod is null) await sessions.SignInAsync(context, user, false);
-        else await sessions.SignInWithMfaAsync(context, user, mfaMethod);
+        if (mfaMethod is null) await sessions.SignInAsync(context, user, false, emailLogin: emailLogin);
+        else await sessions.SignInWithMfaAsync(context, user, mfaMethod, emailLogin: emailLogin);
 
         using var verificationScope = provider.CreateScope();
         var verification = new DefaultHttpContext { RequestServices = verificationScope.ServiceProvider };

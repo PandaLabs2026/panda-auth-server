@@ -78,7 +78,7 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
             HttpOnly = true, Secure = Request.IsHttps, SameSite = SameSiteMode.Lax, MaxAge = TimeSpan.FromMinutes(5),
             Path = Request.PathBase.Add("/connect/authorize").Value,
         });
-        await HttpContext.RequestServices.GetRequiredService<LoginSessionService>().SignInAsync(HttpContext, account, false);
+        await HttpContext.RequestServices.GetRequiredService<LoginSessionService>().SignInAsync(HttpContext, account, false, emailLogin: true);
         return LocalRedirect(transaction.ReturnUrl);
     }
 

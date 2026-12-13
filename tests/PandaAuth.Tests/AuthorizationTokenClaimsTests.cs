@@ -1,4 +1,6 @@
 using System.Security.Claims;
+using Microsoft.Extensions.Configuration;
+using PandaAuth.Server.Infrastructure.Security.Mfa;
 using PandaAuth.Server.Infrastructure.Security;
 using Microsoft.Extensions.DependencyInjection;
 using OpenIddict.Abstractions;
@@ -155,6 +157,35 @@ public class AuthorizationTokenClaimsTests
         Assert.True((await claims.RemoveRoleClaimAsync(role.Id, roleClaim.Id)).Succeeded);
         Assert.Empty(await claims.GetUserClaimsAsync(user.Id));
         Assert.Empty(await claims.GetRoleClaimsAsync(role.Id));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(MfaClaimTypes.Totp)]
+    public async Task EmailEvidenceIsPrivateAndSurvivesExchange(string? method)
+    {
+        const string client = "panda-account-admin-web";
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:EmailLogin:AccountAdminEnabled"] = "true",
+        }).Build();
+        using var provider = TestUserStoreHost.Create(configuration: config);
+        var controller = TestUserStoreHost.CreateAuthorizationController(provider);
+        var user = new PandaUser { UserName = "user", Email = "user@example.test",
+            EmailConfirmed = true, Audience = AccountAudience.Platform };
+        Assert.True((await provider.GetRequiredService<UserService>().CreateAsync(user)).Succeeded);
+        var legacy = await TestUserStoreHost.AuthenticatedPrincipalAsync(provider, user, method);
+        Assert.False(AccountEmailLogin.Satisfied(config, client, legacy, user));
+        var login = await TestUserStoreHost.AuthenticatedPrincipalAsync(provider, user, method, emailLogin: true);
+        var code = await controller.CreatePrincipalAsync(user, [Scopes.OpenId], login);
+        var refresh = await controller.CreatePrincipalAsync(user, [Scopes.OpenId], code, Claims.AuthenticationTime);
+        foreach (var ticket in new[] { login, code, refresh })
+        {
+            Assert.True(AccountEmailLogin.Satisfied(config, client, ticket, user));
+            Assert.Empty(Assert.Single(ticket.FindAll(AccountEmailLogin.Evidence)).GetDestinations());
+        }
+        user.EmailConfirmed = false;
+        Assert.False(AccountEmailLogin.Satisfied(config, client, refresh, user));
     }
 
     private static async Task<PandaUser> SeedUserWithRolesAsync(IServiceProvider provider, params string[] roles)

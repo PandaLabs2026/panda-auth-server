@@ -31,10 +31,10 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     public Task<LoginOutcome> CheckPasswordSignInAsync(PandaUser user, string password, bool lockoutOnFailure)
         => users.VerifyLoginAsync(user, password, lockoutOnFailure);
 
-    public async Task SignInAsync(HttpContext context, PandaUser user, bool isPersistent, AccountAudience? audience = null)
+    public async Task SignInAsync(HttpContext context, PandaUser user, bool isPersistent, AccountAudience? audience = null, bool emailLogin = false)
     {
         var sessionAudience = audience ?? user.Audience;
-        var principal = await BuildPrincipalAsync(user, sessionAudience, method: null);
+        var principal = await BuildPrincipalAsync(user, sessionAudience, method: null, emailLogin);
         await context.SignInAsync(SchemeFor(sessionAudience), principal, new AuthenticationProperties { IsPersistent = isPersistent });
     }
 
@@ -42,7 +42,7 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     /// 登录路径 MFA 挑战成功后的签入：会话自诞生起携带 MFA 事实（Method/VerifiedAt），
     /// 不经过「先签入再 MarkMfaAsync 轮换」的两步窗口。
     /// </summary>
-    public async Task SignInWithMfaAsync(HttpContext context, PandaUser user, string method, AccountAudience? audience = null)
+    public async Task SignInWithMfaAsync(HttpContext context, PandaUser user, string method, AccountAudience? audience = null, bool emailLogin = false)
     {
         // RecoveryCode 自 AUTH-DELIVERY-002 起可作为登录挑战的完成方式（Passkey 退役后的
         // 存量账号自救通道）：签入的 amr=recovery_code 只满足普通写操作窗，高风险操作
@@ -52,7 +52,7 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             throw new ArgumentOutOfRangeException(nameof(method));
         }
         var sessionAudience = audience ?? user.Audience;
-        var principal = await BuildPrincipalAsync(user, sessionAudience, method);
+        var principal = await BuildPrincipalAsync(user, sessionAudience, method, emailLogin);
         await context.SignInAsync(SchemeFor(sessionAudience), principal, new AuthenticationProperties { IsPersistent = false });
     }
 
@@ -63,7 +63,7 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         _ => throw new ArgumentOutOfRangeException(nameof(audience)),
     };
 
-    private async Task<ClaimsPrincipal> BuildPrincipalAsync(PandaUser user, AccountAudience audience, string? method)
+    private async Task<ClaimsPrincipal> BuildPrincipalAsync(PandaUser user, AccountAudience audience, string? method, bool emailLogin)
     {
         // Fetch again after optimistic retries; never issue a ticket from stale account state.
         var current = await users.ReloadAsync(user.Id);
@@ -79,6 +79,8 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             new(AuthenticatedAtClaim, clock.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)),
             new(PandaAuthClaims.SsoSessionId, Guid.NewGuid().ToString("N")),
         };
+        if (emailLogin && current.EmailConfirmed && !current.EmailActivationPending)
+            claims.Add(new Claim(AccountEmailLogin.Evidence, "true"));
         if (audience == AccountAudience.Platform)
             claims.Add(AccountAdmission.PlatformVersionClaim(current));
         if (method is not null)

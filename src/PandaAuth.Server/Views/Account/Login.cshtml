@@ -3,7 +3,7 @@
     ViewData["Title"] = "登录";
     var legacyPublic = Context.Request.Path.StartsWithSegments("/account/public/login");
     var useEmail = ViewData["EmailLogin"] is true;
-    var isPublic = legacyPublic || Model.Continuation is not null;
+    var isPublic = legacyPublic || ViewData["PublicLogin"] is true;
     var loginPath = BrowserLogin.PathFor(Context.Request, legacyPublic, useEmail);
     var recoveryPath = isPublic ? "/account/public/forgot-password" : "/account/forgot-password";
     if (isPublic)

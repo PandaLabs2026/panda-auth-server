@@ -142,6 +142,7 @@ public sealed class AuthorizationController(
         // prompt=login / max_age 超龄：客户端要求一次比当前会话更新的认证。先注销当前会话再挑战，
         // 强制回登录页——静默放行会让过期会话继续发码，auth_time 语义失真（Fleet auth_time 契约）。
         var requiresReauthentication = request.HasPromptValue(PromptValues.Login) ||
+            !AccountEmailLogin.Satisfied(HttpContext.RequestServices.GetService<IConfiguration>(), request.ClientId, authResult.Principal, user) ||
             (audience == AccountAudience.Platform && !AccountAdmission.MatchesPlatformVersion(user, authResult.Principal)) ||
             !AccountSecurityVersion.Matches(authResult.Principal, user) ||
             ExceedsMaxAge(request.MaxAge, authenticatedAt, clock.GetUtcNow().ToUnixTimeSeconds());
@@ -244,6 +245,7 @@ public sealed class AuthorizationController(
         var admission = HttpContext.RequestServices.GetRequiredService<AccountAdmission>();
         var audience = await admission.ResolveAsync(request.ClientId, HttpContext.RequestAborted);
         if (audience is null || !admission.Allows(user, audience)
+            || !AccountEmailLogin.Satisfied(configuration, request.ClientId, authResult.Principal, user)
             || (authResult.Principal!.HasClaim(AccountAdmission.PublicLoginContextClaim, "true") && audience != AccountAudience.Public)
             || (audience == AccountAudience.Platform && !AccountAdmission.MatchesPlatformVersion(user, authResult.Principal)))
             return InvalidGrant("账号不适用于此客户端。");
@@ -302,6 +304,11 @@ public sealed class AuthorizationController(
     private IActionResult ChallengeLogin(OpenIddictRequest request, AccountAudience audience)
     {
         var returnUrl = BuildAuthenticationRedirectUri(request);
+        if (AccountEmailLogin.Required(HttpContext.RequestServices.GetService<IConfiguration>(), request.ClientId))
+        {
+            var token = EmailLoginContinuation.Issue(HttpContext, returnUrl, audience, request.ClientId!);
+            return LocalRedirect(Request.PathBase + "/account/login" + QueryString.Create("continuation", token));
+        }
         if (audience == AccountAudience.Public &&
             AccountAdmission.IsUnified(HttpContext.RequestServices.GetService<IConfiguration>()))
         {
@@ -505,6 +512,8 @@ public sealed class AuthorizationController(
             TokenValidationParameters.DefaultAuthenticationType, Claims.Name, Claims.Role);
 
         identity.AddClaim(new Claim(Claims.Subject, user.Id));
+        if (mfaSource?.HasClaim(AccountEmailLogin.Evidence, "true") == true)
+            identity.AddClaim(new Claim(AccountEmailLogin.Evidence, "true"));
         if (context == AccountAudience.Public)
             identity.AddClaim(new Claim(AccountAdmission.PublicLoginContextClaim, "true", ClaimValueTypes.Boolean));
         else
@@ -583,6 +592,7 @@ public sealed class AuthorizationController(
             Claims.Email when context == AccountAudience.Public => [Destinations.AccessToken, Destinations.IdentityToken],
             Claims.EmailVerified when context == AccountAudience.Public => [Destinations.IdentityToken],
             AccountAdmission.PublicLoginContextClaim => [Destinations.AccessToken, Destinations.IdentityToken],
+            AccountEmailLogin.Evidence => [],
             _ => [Destinations.AccessToken],
         });
         return principal;

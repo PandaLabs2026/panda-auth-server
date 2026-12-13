@@ -102,6 +102,50 @@ public class AccountLoginTimingTests
         Assert.Empty(provider.GetRequiredService<PandaAuthDbContext>().LoginLogs);
     }
 
+    [Theory]
+    [InlineData("panda-account-web", "AccountWebEnabled", AccountAudience.Public)]
+    [InlineData("panda-account-admin-web", "AccountAdminEnabled", AccountAudience.Platform)]
+    public async Task AccountEmailChallenge_BindsClientAndReturnUrlAndNeverFallsBack(
+        string clientId, string setting, AccountAudience audience)
+    {
+        var hasher = new RecordingPasswordHasher();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:EmailLogin:" + setting] = "true",
+        }).Build();
+        using var provider = TestUserStoreHost.Create(passwordHasher: hasher, configuration: configuration);
+        var users = provider.GetRequiredService<UserService>();
+        var credentials = UnknownUser("owner@example.test");
+        var user = new PandaUser { UserName = "legacy", Audience = audience, Email = credentials.UserName, EmailConfirmed = true };
+        Assert.True((await users.CreateAsync(user, credentials.Password)).Succeeded);
+        Assert.False(AccountEmailLogin.UsesEmail(configuration, audience));
+        Assert.False(AccountEmailLogin.Required(configuration, "bamboo-web"));
+        Assert.False(AccountEmailLogin.Required(configuration, clientId == "panda-account-web"
+            ? "panda-account-admin-web" : "panda-account-web"));
+        Assert.False(AccountEmailLogin.Satisfied(configuration, clientId, null, user));
+        var controller = TestUserStoreHost.CreateAccountController(provider, hasher);
+        var target = "/connect/authorize?client_id=" + clientId;
+        var token = EmailLoginContinuation.Issue(controller.HttpContext, target, audience, clientId);
+        Assert.IsType<BadRequestResult>(await controller.Login(continuation: token + "bad"));
+        var view = Assert.IsType<ViewResult>(await controller.Login(continuation: token));
+        Assert.Equal(true, view.ViewData["EmailLogin"]);
+        Assert.Equal(audience == AccountAudience.Public, view.ViewData["PublicLogin"]);
+        LoginViewModel Form(string name) => new()
+        {
+            Continuation = token, ReturnUrl = "/wrong", UserName = name, Password = credentials.Password,
+        };
+        controller.Request.Path = "/account/login";
+        Assert.IsType<BadRequestResult>(await controller.Login(Form("legacy"), CancellationToken.None));
+        controller.Request.Path = "/account/login/email";
+        Assert.IsType<ViewResult>(await controller.Login(Form("legacy"), CancellationToken.None));
+        controller = TestUserStoreHost.CreateAccountController(provider, hasher);
+        controller.Request.Path = "/account/login/email";
+        var result = await controller.Login(Form(credentials.UserName), CancellationToken.None);
+        Assert.Equal(target, Assert.IsType<LocalRedirectResult>(result).Url);
+        configuration["Auth:EmailLogin:" + setting] = "false";
+        Assert.IsType<BadRequestResult>(await controller.Login(Form(credentials.UserName), CancellationToken.None));
+    }
+
     private static LoginViewModel UnknownUser(string userName = "ghost-user") => new()
     {
         UserName = userName,

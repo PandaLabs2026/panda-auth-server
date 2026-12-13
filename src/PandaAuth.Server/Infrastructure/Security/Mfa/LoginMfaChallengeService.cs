@@ -5,7 +5,7 @@ using PandaAuth.Server.Infrastructure.Security;
 
 namespace PandaAuth.Server.Infrastructure.Security.Mfa;
 
-public sealed record LoginMfaChallenge(string UserId, string SecurityStamp, DateTimeOffset IssuedAt, string? EnrollmentReturnUrl = null, long EnrollmentRevision = 0, AccountAudience? Audience = null, long PlatformAccessVersion = 0, string? ReturnUrl = null)
+public sealed record LoginMfaChallenge(string UserId, string SecurityStamp, DateTimeOffset IssuedAt, string? EnrollmentReturnUrl = null, long EnrollmentRevision = 0, AccountAudience? Audience = null, long PlatformAccessVersion = 0, string? ReturnUrl = null, bool EmailLogin = false)
 {
     internal bool Allows(PandaUser user, LoginSessionService sessions) =>
         sessions.Allows(user, Audience ?? user.Audience) &&
@@ -31,12 +31,12 @@ public sealed class LoginMfaChallengeService(IDataProtectionProvider protection,
         protection.CreateProtector("PandaAuth.LoginMfaChallenge.v1");
 
     public void Issue(HttpContext context, string userId, string securityStamp, AccountAudience? audience = null,
-        long platformAccessVersion = 0, string? returnUrl = null)
+        long platformAccessVersion = 0, string? returnUrl = null, bool emailLogin = false)
         => Issue(context, new LoginMfaChallenge(userId, securityStamp, clock.GetUtcNow(), Audience: audience,
-            PlatformAccessVersion: platformAccessVersion, ReturnUrl: returnUrl));
+            PlatformAccessVersion: platformAccessVersion, ReturnUrl: returnUrl, EmailLogin: emailLogin));
 
-    internal void IssueEnrollment(HttpContext context, string userId, string securityStamp, string returnUrl, long revision, AccountAudience? audience = null, long platformAccessVersion = 0)
-        => Issue(context, new LoginMfaChallenge(userId, securityStamp, clock.GetUtcNow(), returnUrl, revision, audience, platformAccessVersion));
+    internal void IssueEnrollment(HttpContext context, string userId, string securityStamp, string returnUrl, long revision, AccountAudience? audience = null, long platformAccessVersion = 0, bool emailLogin = false)
+        => Issue(context, new LoginMfaChallenge(userId, securityStamp, clock.GetUtcNow(), returnUrl, revision, audience, platformAccessVersion, EmailLogin: emailLogin));
 
     private void Issue(HttpContext context, LoginMfaChallenge challenge)
     {
