@@ -15,6 +15,40 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
         AccountEmailLogin.Required(config, client) &&
         config?.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}") == true;
 
+    internal bool UsesShell(string? client) => UsesIndependentAdmission(configuration, client) &&
+        configuration!.GetValue<bool>("Auth:ApplicationGrants:AdminShell") &&
+        configuration!.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}");
+
+    internal readonly record struct ShellAccess(long Business, long Identity)
+    {
+        internal bool Any => Business > 0 || Identity > 0;
+        internal string Ticket => FormattableString.Invariant($"shell:{Business}:{Identity}");
+    }
+
+    // Never add a newly granted application to an existing session. A revoked side
+    // drops out independently, including after a revoke/regrant between requests.
+    internal async Task<ShellAccess> ShellAsync(string subject, ClaimsPrincipal? source, CancellationToken ct)
+    {
+        var issued = default(ShellAccess);
+        if (source is not null)
+        {
+            var claims = source.FindAll(VersionClaim).ToArray();
+            if (claims.Length != 1 || claims[0].Value.Split(':') is not ["shell", var business, var identity] ||
+                !long.TryParse(business, NumberStyles.None, CultureInfo.InvariantCulture, out var b) ||
+                !long.TryParse(identity, NumberStyles.None, CultureInfo.InvariantCulture, out var i)) return default;
+            issued = new(b, i);
+            if (issued.Ticket != claims[0].Value || !issued.Any) return default;
+        }
+        var versions = await store.AdminVersionsAsync(subject, ct);
+        long Current(string application, long previous)
+        {
+            var value = versions.GetValueOrDefault(application);
+            return source is null || value == previous ? value : 0;
+        }
+        return new(Current(ApplicationGrant.AccountAdmin, issued.Business),
+            Current(ApplicationGrant.IdentityAdmin, issued.Identity));
+    }
+
     private static string? Application(string? client) => client switch
     {
         PandaAuthAdminApi.ClientId => ApplicationGrant.IdentityAdmin,
@@ -27,6 +61,14 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
     internal async Task<bool> ValidateAsync(string subject, string? client, ClaimsPrincipal? source,
         ClaimsPrincipal? destination, CancellationToken ct)
     {
+        if (UsesShell(client))
+        {
+            var access = await ShellAsync(subject, source, ct);
+            if (!access.Any) return false;
+            if (destination?.Identity is ClaimsIdentity shell)
+                shell.AddClaim(new Claim(VersionClaim, access.Ticket).SetDestinations(OpenIddictConstants.Destinations.AccessToken));
+            return true;
+        }
         var key = Application(client);
         var versions = source?.FindAll(VersionClaim).ToArray() ?? [];
         if (key is null) return versions.Length == 0;

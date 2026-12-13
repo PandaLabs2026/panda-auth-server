@@ -16,6 +16,12 @@ internal sealed class ApplicationGrantStore(PandaAuthDbContext db, TimeProvider 
             .Where(g => g.UserId == subject && g.ApplicationKey == application)
             .Select(g => new ApplicationGrantState(g.Enabled, g.Version)).SingleOrDefaultAsync(ct);
 
+    internal async Task<Dictionary<string, long>> AdminVersionsAsync(string subject, CancellationToken ct) =>
+        await db.ApplicationGrants.AsNoTracking()
+            .Where(g => g.UserId == subject && g.Enabled && g.Version > 0 &&
+                (g.ApplicationKey == ApplicationGrant.AccountAdmin || g.ApplicationKey == ApplicationGrant.IdentityAdmin))
+            .ToDictionaryAsync(g => g.ApplicationKey, g => g.Version, ct);
+
     internal async Task<ApplicationGrantState?> ChangeAsync(string subject, string application, bool enabled,
         long expectedVersion, string actor, CancellationToken ct)
     {

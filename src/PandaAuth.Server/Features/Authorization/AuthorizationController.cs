@@ -410,8 +410,22 @@ public sealed class AuthorizationController(
             [Claims.Subject] = subjects[0].Value,
         };
 
+        var business = true;
+        if (independent)
+        {
+            var grants = HttpContext.RequestServices.GetRequiredService<ApplicationGrantValidation>();
+            if (grants.UsesShell(presenters[0]))
+            {
+                var access = await grants.ShellAsync(user.Id, principal, HttpContext.RequestAborted);
+                if (!access.Any) return UserinfoError(Errors.InvalidToken);
+                business = access.Business > 0;
+                response["account_business_access"] = business;
+                response["account_identity_access"] = access.Identity > 0;
+            }
+        }
+
         // A positive, short-lived fact for the platform BFF only. This carries no business grant.
-        if (presenters.Length == 1 && presenters[0] == "panda-account-admin-web" &&
+        if (business && presenters.Length == 1 && presenters[0] == "panda-account-admin-web" &&
             tenantContextAccessor.Current is null && subjectTypes.Length == 1 &&
             (independent || (user.Audience == AccountAudience.Platform && AccountAdmission.MatchesPlatformVersion(user, principal))) &&
             !principal.HasClaim(AccountAdmission.PublicLoginContextClaim, "true") && AccountSecurityVersion.Matches(principal, user) &&

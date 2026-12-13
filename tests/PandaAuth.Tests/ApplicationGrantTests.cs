@@ -13,6 +13,50 @@ namespace PandaAuth.Tests;
 
 public sealed class ApplicationGrantTests
 {
+    [Theory]
+    [InlineData(ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin)]
+    [InlineData(ApplicationGrant.IdentityAdmin, ApplicationGrant.AccountAdmin)]
+    public async Task ShellRetainsOnlyOriginallyIssuedAndStillCurrentApplications(string first, string second)
+    {
+        const string client = "panda-account-admin-web";
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config[AccountAdmission.UnifiedConfigurationKey] = "true";
+        config["Auth:EmailLogin:AccountAdminEnabled"] = "true";
+        config["Auth:ApplicationGrants:AdminShell"] = "true";
+        config[$"Auth:ApplicationGrants:Enforce:{first}"] = "true";
+        config[$"Auth:ApplicationGrants:Enforce:{second}"] = "true";
+        using var host = TestUserStoreHost.Create(configuration: config);
+        var db = host.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser { EmailConfirmed = true };
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+        var gate = host.GetRequiredService<ApplicationGrantValidation>();
+        var store = host.GetRequiredService<ApplicationGrantStore>();
+        ClaimsPrincipal Ticket() => new ClaimsPrincipal(new ClaimsIdentity()).SetPresenters(client);
+        var single = Ticket();
+        Assert.False(await gate.ValidateAsync(user.Id, client, null, single, default));
+        await store.ChangeAsync(user.Id, first, true, 0, "operator", default);
+        Assert.True(await gate.ValidateAsync(user.Id, client, null, single, default));
+        await store.ChangeAsync(user.Id, second, true, 0, "operator", default);
+        var original = await gate.ShellAsync(user.Id, single, default);
+        Assert.Equal(first == ApplicationGrant.AccountAdmin, original.Business > 0);
+        Assert.Equal(first == ApplicationGrant.IdentityAdmin, original.Identity > 0);
+        var both = Ticket();
+        Assert.True(await gate.ValidateAsync(user.Id, client, null, both, default));
+        Assert.Equal(new ApplicationGrantValidation.ShellAccess(1, 1), await gate.ShellAsync(user.Id, both, default));
+        await store.ChangeAsync(user.Id, first, false, 1, "operator", default);
+        await store.ChangeAsync(user.Id, first, true, 2, "operator", default);
+        Assert.False(await gate.ValidateTokenAsync(user.Id, single, default));
+        var refreshed = Ticket();
+        Assert.True(await gate.ValidateAsync(user.Id, client, both, refreshed, default));
+        var remaining = await gate.ShellAsync(user.Id, refreshed, default);
+        Assert.Equal(second == ApplicationGrant.AccountAdmin, remaining.Business > 0);
+        Assert.Equal(second == ApplicationGrant.IdentityAdmin, remaining.Identity > 0);
+        Assert.False(await gate.ValidateAsync(user.Id, PandaAuthAdminApi.ClientId, refreshed, null, default));
+        config["Auth:ApplicationGrants:AdminShell"] = "false";
+        Assert.False(await gate.ValidateTokenAsync(user.Id, refreshed, default));
+    }
+
     [Fact]
     public async Task AccountAdminUsesVerifiedIdentityAndLiveGrantWithoutPlatformMembership()
     {
