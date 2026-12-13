@@ -55,6 +55,8 @@ internal static class TestUserStoreHost
         services.AddScoped<LoginAuditWriter>();
         services.AddScoped<ClaimsPolicyService>();
         services.AddScoped<AccountAdmission>();
+        services.AddScoped<ApplicationGrantStore>();
+        services.AddScoped<ApplicationGrantValidation>();
         services.AddScoped<ExternalIdentityService>();
         services.AddScoped<SecurityEventWriter>();
         services.AddScoped<TenantTotpPolicyService>();

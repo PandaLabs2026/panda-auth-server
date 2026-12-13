@@ -1,3 +1,7 @@
+using System.Security.Claims;
+using Microsoft.Extensions.Configuration;
+using OpenIddict.Abstractions;
+using PandaAuth.Shared;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using PandaAuth.Server.Domain;
@@ -43,6 +47,40 @@ public sealed class ApplicationGrantTests
         Assert.Equal(new ApplicationGrantState(true, 1), await grants.ReadAsync(user.Id, other, default));
         Assert.Equal(4, await db.SecurityEvents.CountAsync());
         Assert.Equal(AccountAudience.Public, user.Audience);
+    }
+
+    [Theory]
+    [InlineData("panda-account-admin-web", ApplicationGrant.AccountAdmin)]
+    [InlineData(PandaAuthAdminApi.ClientId, ApplicationGrant.IdentityAdmin)]
+    public async Task TicketsCannotOutliveRevocationOrMoveBetweenClients(string client, string key)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        using var host = TestUserStoreHost.Create(configuration: config);
+        var db = host.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser { EmailConfirmed = true };
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+        var store = host.GetRequiredService<ApplicationGrantStore>();
+        var gate = host.GetRequiredService<ApplicationGrantValidation>();
+        var legacy = new ClaimsPrincipal(new ClaimsIdentity()).SetPresenters(client);
+        Assert.True(await gate.ValidateTokenAsync(user.Id, legacy, default));
+        var setting = $"Auth:ApplicationGrants:Enforce:{key}";
+        config[setting] = "true";
+        Assert.False(await gate.ValidateTokenAsync(user.Id, legacy, default));
+        var code = new ClaimsPrincipal(new ClaimsIdentity()).SetPresenters(client);
+        Assert.False(await gate.ValidateAsync(user.Id, client, null, code, default));
+        await store.ChangeAsync(user.Id, key, true, 0, "operator", default);
+        Assert.True(await gate.ValidateAsync(user.Id, client, null, code, default));
+        var refresh = new ClaimsPrincipal(new ClaimsIdentity()).SetPresenters(client);
+        Assert.True(await gate.ValidateAsync(user.Id, client, code, refresh, default));
+        Assert.True(await gate.ValidateTokenAsync(user.Id, refresh, default));
+        Assert.False(await gate.ValidateAsync(user.Id, "bamboo-web", refresh, null, default));
+        await store.ChangeAsync(user.Id, key, false, 1, "operator", default);
+        Assert.False(await gate.ValidateTokenAsync(user.Id, refresh, default));
+        config[setting] = "false";
+        await store.ChangeAsync(user.Id, key, true, 2, "operator", default);
+        Assert.False(await gate.ValidateTokenAsync(user.Id, refresh, default));
+        Assert.False(await gate.ValidateAsync(user.Id, client, code, null, default));
     }
 
     [Fact]

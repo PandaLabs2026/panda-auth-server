@@ -155,6 +155,10 @@ public sealed class AuthorizationController(
 
         var principal = await CreatePrincipalAsync(user, request.GetScopes(), authResult.Principal, audience: audience.Value);
 
+        if (!await HttpContext.RequestServices.GetRequiredService<ApplicationGrantValidation>()
+                .ValidateAsync(user.Id, request.ClientId, null, principal, HttpContext.RequestAborted))
+            return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+
         if (audience == AccountAudience.Public && user.Audience == AccountAudience.Public &&
             PublicRegistrationController.EnabledFor(HttpContext.RequestServices.GetRequiredService<IConfiguration>(), request.ClientId) &&
             Request.Cookies.TryGetValue(PublicRegistrationController.ResultCookie, out var receipt))
@@ -268,6 +272,9 @@ public sealed class AuthorizationController(
 
         var principal = await CreatePrincipalAsync(user, authResult.Principal!.GetScopes(), authResult.Principal,
             Claims.AuthenticationTime, audience.Value);
+        if (!await HttpContext.RequestServices.GetRequiredService<ApplicationGrantValidation>()
+                .ValidateAsync(user.Id, request.ClientId, authResult.Principal, principal, HttpContext.RequestAborted))
+            return InvalidGrant("应用授权已变更，请重新登录。");
         if (request.IsAuthorizationCodeGrantType() && audience == AccountAudience.Public && user.Audience == AccountAudience.Public &&
             authResult.Principal.GetClaim(PandaAuthPublicRegistration.ResultClaim) is { } registrationResult &&
             Guid.TryParseExact(registrationResult, "N", out _))

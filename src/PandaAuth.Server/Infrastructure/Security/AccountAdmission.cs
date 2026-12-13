@@ -6,7 +6,7 @@ using PandaAuth.Server.Domain;
 
 namespace PandaAuth.Server.Infrastructure.Security;
 
-internal sealed class AccountAdmission(IOpenIddictApplicationManager applications, IConfiguration? configuration = null)
+internal sealed class AccountAdmission(IOpenIddictApplicationManager applications, IConfiguration? configuration = null, ApplicationGrantValidation? grants = null)
 {
     internal const string RegistrationProperty = "panda_public_registration";
     internal const string UnifiedConfigurationKey = "Auth:UnifiedAccountAdmission:Enabled";
@@ -38,6 +38,8 @@ internal sealed class AccountAdmission(IOpenIddictApplicationManager application
 
     internal async Task<bool> AllowsTokenAsync(PandaUser account, ClaimsPrincipal principal, CancellationToken cancellationToken)
     {
+        if (grants is not null && !await grants.ValidateTokenAsync(account.Id, principal, cancellationToken))
+            return false;
         if (principal.HasClaim(PublicLoginContextClaim, "true"))
             return Allows(account, AccountAudience.Public);
 
