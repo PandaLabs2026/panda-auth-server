@@ -1,3 +1,4 @@
+using PandaAuth.Server.Infrastructure.Security;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -53,6 +54,28 @@ public sealed class SsoSessionApiTests
         if (forbidden) Assert.IsType<ForbidResult>(result); else Assert.IsType<BadRequestResult>(result);
         Assert.Empty(db.SessionRevocations);
     }
+    [Fact]
+    public async Task StandaloneAccountCanRevokeOnlyWithUnifiedSsoAndSharedLogoutEnabled()
+    {
+        await using var db = Database();
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config[LoginSessionService.AccountSsoKey] = "true";
+        config[AccountAdmission.UnifiedConfigurationKey] = "true";
+        var controller = new SessionStateController(new(db, TimeProvider.System), config)
+        { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = Principal("panda-account-session-api") } } };
+        var sid = Guid.NewGuid().ToString("N");
+        Assert.Equal(503, Assert.IsType<StatusCodeResult>(await controller.RevokeSso(new(sid), default)).StatusCode);
+        config[PandaAuthSessionApi.SharedLogoutEnabled] = "true";
+        controller.HttpContext.User = Principal(PandaAuthSessionApi.PublicMeClientId);
+        Assert.IsType<ForbidResult>(await controller.RevokeSso(new(sid), default));
+        Assert.Empty(db.SessionRevocations);
+        controller.HttpContext.User = Principal("panda-account-session-api");
+        Assert.IsType<NoContentResult>(await controller.RevokeSso(new(sid), default));
+        var admin = Controller(db, PandaAuthSessionApi.AdminClientId);
+        var result = Assert.IsType<OkObjectResult>((await admin.CheckSso(new(sid), default)).Result);
+        Assert.True(Assert.IsType<SessionStateCheckResponse>(result.Value).Revoked);
+    }
+
     private static PandaAuthDbContext Database() => new(new DbContextOptionsBuilder<PandaAuthDbContext>()
         .UseInMemoryDatabase(Guid.NewGuid().ToString("N")).Options);
     private static ClaimsPrincipal Principal(string client) => new(new ClaimsIdentity([new Claim("client_id", client)], "verified"));

@@ -63,7 +63,11 @@ public sealed class SessionStateController(SessionRevocationService revocations,
         [FromBody] SessionStateRevokeRequest? request, CancellationToken cancellationToken)
     {
         Response.Headers.CacheControl = "no-store";
-        if (!TryGetClientId(out var clientId) || clientId is not (PandaAuthSessionApi.AdminClientId or PandaAuthSessionApi.MeClientId))
+        if (!TryGetClientId(out var clientId)) return Forbid();
+        var standalone = clientId == PublicWebClientRegistrationCommand.AccountSessionClient &&
+            configuration?.GetValue<bool>(LoginSessionService.AccountSsoKey) == true &&
+            AccountAdmission.IsUnified(configuration);
+        if (!standalone && clientId is not (PandaAuthSessionApi.AdminClientId or PandaAuthSessionApi.MeClientId))
             return Forbid();
         if (!TryGetSsoId(request?.SessionId, out var sid)) return BadRequest();
         if (configuration?.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled) != true)
