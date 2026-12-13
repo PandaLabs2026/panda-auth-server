@@ -1,3 +1,4 @@
+using PandaAuth.Server.Features.Account;
 using Microsoft.AspNetCore.TestHost;
 using PandaAuth.Server.IdentityViewTests;
 using Xunit;
@@ -5,6 +6,24 @@ namespace PandaAuth.Tests;
 
 public sealed class IdentityViewRenderingTests
 {
+    [Theory]
+    [InlineData(false, false, "/login")]
+    [InlineData(false, true, "/login?flow=email")]
+    [InlineData(true, false, "/login?flow=public")]
+    [InlineData(true, true, "/login?flow=public-email")]
+    public void AccountLoginUrl_PreservesExistingHandlersAndEncodesReturn(bool isPublic, bool email, string expected)
+    {
+        var request = new Microsoft.AspNetCore.Http.DefaultHttpContext().Request;
+        request.Scheme = "https";
+        request.Host = new("account.pandacloud.cc");
+        Assert.Equal(expected, BrowserLogin.PathFor(request, isPublic, email));
+        Assert.Equal(expected + (expected.Contains('?') ? "&" : "?") + "returnUrl=%2Fme%3Fa%3D1%26b%3D2",
+            BrowserLogin.PathFor(request, isPublic, email, "/me?a=1&b=2"));
+        request.Host = new("auth.pandacloud.cc");
+        Assert.Equal((isPublic ? "/account/public/login" : "/account/login") + (email ? "/email" : ""),
+            BrowserLogin.PathFor(request, isPublic, email));
+    }
+
     [Theory]
     [InlineData("login")]
     [InlineData("login-error")]
@@ -20,7 +39,9 @@ public sealed class IdentityViewRenderingTests
         Assert.Contains("/me/pandaaccount-logo-horizontal.png", html);
         Assert.DoesNotContain("PandaAuth", html, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("__RequestVerificationToken", html);
-        if (page == "login") Assert.Contains("action=\"/account/login\"", html);
+        Assert.DoesNotContain("/account/login", html);
+        if (page.StartsWith("login", StringComparison.Ordinal)) Assert.Contains("action=\"/login\"", html);
+        else Assert.Contains("href=\"/login", html);
     }
 
     [Theory]

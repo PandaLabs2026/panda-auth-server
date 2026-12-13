@@ -4,8 +4,7 @@
     var legacyPublic = Context.Request.Path.StartsWithSegments("/account/public/login");
     var useEmail = ViewData["EmailLogin"] is true;
     var isPublic = legacyPublic || Model.Continuation is not null;
-    var loginPath = legacyPublic ? "/account/public/login" : "/account/login";
-    if (useEmail) loginPath += "/email";
+    var loginPath = BrowserLogin.PathFor(Context.Request, legacyPublic, useEmail);
     var recoveryPath = isPublic ? "/account/public/forgot-password" : "/account/forgot-password";
     if (isPublic)
         ViewData["PublicIdentityName"] = "Panda Labs";
