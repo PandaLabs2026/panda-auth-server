@@ -214,6 +214,7 @@ public sealed class AdminUsersController(
         }
         else if (AccountEmailLogin.UsesEmail(configuration, AccountAudience.Platform) ||
             AccountEmailLogin.Required(configuration, "panda-account-web") ||
+            AccountEmailLogin.Required(configuration, AccountEmailLogin.BambooWeb) ||
             AccountEmailLogin.Required(configuration, "panda-account-admin-web"))
         {
             return Problem(statusCode: StatusCodes.Status409Conflict, title: "此实例需要使用邮件激活建号");

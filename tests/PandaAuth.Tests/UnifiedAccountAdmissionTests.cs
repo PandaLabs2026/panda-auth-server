@@ -19,11 +19,12 @@ public sealed class UnifiedAccountAdmissionTests
     private const string PlatformClient = "unified-platform";
     private const string Scopes = "openid roles email offline_access";
 
-    private static Task<SecurityProtocolFixture> AccountFixtureAsync() =>
+    private static Task<SecurityProtocolFixture> AccountFixtureAsync(bool bamboo = false) =>
         SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
         {
             [AccountAdmission.UnifiedConfigurationKey] = "true",
             ["Auth:EmailLogin:AccountWebEnabled"] = "true",
+            ["Auth:EmailLogin:BambooWebEnabled"] = bamboo.ToString(),
             ["Auth:EmailLogin:AccountAdminEnabled"] = "true",
             ["Auth:ApplicationGrants:AdminShell"] = "true",
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = "true",
@@ -31,6 +32,44 @@ public sealed class UnifiedAccountAdmissionTests
             [LoginSessionService.AccountSsoKey] = "true",
             [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
         });
+
+    [PostgresTheory]
+    [InlineData("bamboo-web", "panda-account-web")]
+    [InlineData("panda-account-web", "bamboo-web")]
+    public async Task BambooSharesVerifiedSubjectAndLogoutWithoutGrantingProductOrAdminRights(string first, string second)
+    {
+        await using var fixture = await AccountFixtureAsync(bamboo: true);
+        var logout = new Uri("http://localhost/logout");
+        foreach (var client in new[] { first, second })
+            await fixture.RegisterClientAsync(client, publicClient: true, logoutUri: logout);
+        await fixture.EnableTotpAsync();
+        using var browser = fixture.Browser();
+        using var other = fixture.Browser();
+        const string email = "security-admin@example.test";
+        var original = await fixture.IssueAsync(browser, first, Scopes, userName: email);
+        var shared = await fixture.IssueAsync(browser, second, Scopes, silent: true);
+        var separate = await fixture.IssueAsync(other, second, Scopes, userName: email);
+        foreach (var tokens in new[] { original, shared })
+        {
+            var identity = await GetUserInfoAsync(browser, tokens);
+            Assert.Equal(fixture.UserId, identity.GetProperty("sub").GetString());
+            Assert.False(identity.TryGetProperty("role", out _));
+            var idToken = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(tokens.GetProperty("id_token").GetString());
+            Assert.False(idToken.TryGetClaim(PandaAuthPublicRegistration.ResultClaim, out _));
+        }
+        var hint = original.GetProperty("id_token").GetString()!;
+        using var result = await browser.GetAsync("/connect/logout?client_id=" + first +
+            "&post_logout_redirect_uri=" + Uri.EscapeDataString(logout.AbsoluteUri) +
+            "&id_token_hint=" + Uri.EscapeDataString(hint));
+        Assert.Equal(HttpStatusCode.Redirect, result.StatusCode);
+        using var rejected = await RefreshAsync(browser, second, shared);
+        Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+        request.Headers.Authorization = Bearer(shared);
+        using var response = await browser.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Equal(fixture.UserId, (await GetUserInfoAsync(other, separate)).GetProperty("sub").GetString());
+    }
 
     [PostgresTheory]
     [InlineData("panda-account-admin-web")]
