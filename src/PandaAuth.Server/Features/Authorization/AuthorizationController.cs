@@ -83,8 +83,8 @@ public sealed class AuthorizationController(
             }), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         }
 
-        var loginScheme = LoginSessionService.SchemeFor(audience.Value);
-        var authResult = await HttpContext.AuthenticateAsync(loginScheme);
+        var (loginScheme, authResult) = await signInManager.ForAuthorizationAsync(
+            HttpContext, LoginSessionService.SchemeFor(audience.Value), request.ClientId);
         if (authResult is not { Succeeded: true })
         {
             // prompt=none：客户端声明不得出现交互界面——未认证时按 OIDC 必须把
@@ -491,7 +491,15 @@ public sealed class AuthorizationController(
             await signInManager.SignOutAsync(HttpContext, scheme);
         }
 
-        if (scheme == LoginSessionService.PublicScheme)
+        if (signInManager.AccountSsoEnabled && Guid.TryParseExact(hintedSid, "N", out _))
+        {
+            var other = scheme == LoginSessionService.PublicScheme ? LoginSessionService.Scheme : LoginSessionService.PublicScheme;
+            var alternate = await HttpContext.AuthenticateAsync(other);
+            if (alternate.Succeeded && alternate.Principal!.FindFirstValue(PandaAuthClaims.SsoSessionId) == hintedSid)
+                await HttpContext.SignOutAsync(other);
+        }
+
+        if (scheme == LoginSessionService.PublicScheme && !signInManager.AccountSsoEnabled)
             return SignOut(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 
         // 登出兜底清理 MFA 会话残留：pending 挑战 cookie（5 分钟 TTL 内可凭验证码重入完成登录）

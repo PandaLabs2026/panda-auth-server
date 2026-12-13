@@ -28,6 +28,50 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     public const string StampClaim = "panda_security_stamp";
     public const string AuthenticatedAtClaim = "panda_authenticated_at";
 
+    internal const string AccountSsoKey = "Auth:SessionState:AccountSsoEnabled";
+    private const string BaseSession = "panda_account_base_session";
+
+    internal bool AccountSsoEnabled => configuration?.GetValue<bool>(AccountSsoKey) == true &&
+        configuration.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled) &&
+        AccountAdmission.IsUnified(configuration);
+
+    private static string OtherScheme(string scheme) => scheme == Scheme ? PublicScheme : Scheme;
+
+    // Reuse the validated sign-in only. The authorization endpoint still checks the target
+    // audience, grant, scope, authentication age and security version before issuing a code.
+    internal async Task<(string Scheme, AuthenticateResult Ticket)> ForAuthorizationAsync(
+        HttpContext context, string scheme, string? clientId)
+    {
+        var direct = await context.AuthenticateAsync(scheme);
+        if (!AccountSsoEnabled || !AccountEmailLogin.Required(configuration, clientId))
+            return (scheme, direct);
+
+        var other = OtherScheme(scheme);
+        var alternate = await context.AuthenticateAsync(other);
+        if (direct.Succeeded && alternate.Succeeded &&
+            direct.Principal!.FindFirstValue(PandaAuthClaims.SsoSessionId) !=
+            alternate.Principal!.FindFirstValue(PandaAuthClaims.SsoSessionId))
+            return (scheme, AuthenticateResult.NoResult());
+
+        if (direct.Succeeded) return (scheme, direct);
+        if (alternate.Succeeded && alternate.Principal!.HasClaim(BaseSession, "true") &&
+            alternate.Principal.HasClaim(AccountEmailLogin.Evidence, "true"))
+            return (other, alternate);
+        return (scheme, direct);
+    }
+
+    private async Task ReplaceBrowserSessionAsync(HttpContext context, ClaimsPrincipal principal)
+    {
+        if (!AccountSsoEnabled) return;
+        foreach (var scheme in new[] { Scheme, PublicScheme })
+        {
+            var existing = await context.AuthenticateAsync(scheme);
+            if (!existing.Succeeded) continue;
+            if (principal.HasClaim(BaseSession, "true") || existing.Principal!.HasClaim(BaseSession, "true"))
+                await SignOutAsync(context, scheme);
+        }
+    }
+
     public Task<LoginOutcome> CheckPasswordSignInAsync(PandaUser user, string password, bool lockoutOnFailure)
         => users.VerifyLoginAsync(user, password, lockoutOnFailure);
 
@@ -35,6 +79,7 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     {
         var sessionAudience = audience ?? user.Audience;
         var principal = await BuildPrincipalAsync(user, sessionAudience, method: null, emailLogin);
+        await ReplaceBrowserSessionAsync(context, principal);
         await context.SignInAsync(SchemeFor(sessionAudience), principal, new AuthenticationProperties { IsPersistent = isPersistent });
     }
 
@@ -53,6 +98,7 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         }
         var sessionAudience = audience ?? user.Audience;
         var principal = await BuildPrincipalAsync(user, sessionAudience, method, emailLogin);
+        await ReplaceBrowserSessionAsync(context, principal);
         await context.SignInAsync(SchemeFor(sessionAudience), principal, new AuthenticationProperties { IsPersistent = false });
     }
 
@@ -81,7 +127,9 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         };
         if (emailLogin && current.EmailConfirmed && !current.EmailActivationPending)
             claims.Add(new Claim(AccountEmailLogin.Evidence, "true"));
-        if (audience == AccountAudience.Platform)
+        if (AccountSsoEnabled && emailLogin && current.EmailConfirmed)
+            claims.Add(new Claim(BaseSession, "true"));
+        if (audience == AccountAudience.Platform || (AccountSsoEnabled && emailLogin && current.Audience == AccountAudience.Platform))
             claims.Add(AccountAdmission.PlatformVersionClaim(current));
         if (method is not null)
         {
