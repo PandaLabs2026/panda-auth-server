@@ -1,6 +1,6 @@
 @{
     // Presentation only. The issuer, login audience and callback come from the authorization transaction.
-    var accountPage = Context.Request.IsHttps && Context.Request.Host.Equals(new HostString("account.pandacloud.cc"));
+    var accountPage = BrowserLogin.IsAccount(Context.Request);
     var publicName = accountPage ? "Panda Account" : ViewData["PublicIdentityName"] as string;
 }
 <!DOCTYPE html>
