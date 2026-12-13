@@ -191,6 +191,7 @@ public sealed class CloudConfigProtocolTests
             await using var provider = services.BuildServiceProvider();
             Assert.True((await provider.GetRequiredService<UserService>().CreateAsync(new PandaUser
             {
+                Audience = AccountAudience.Platform,
                 UserName = "config-fixture-user", Email = "config-fixture@example.test", EmailConfirmed = true,
             }, _password)).Succeeded);
             await DbSeeder.SeedAsync(provider);

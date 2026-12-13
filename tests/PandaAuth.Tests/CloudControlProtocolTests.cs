@@ -163,7 +163,7 @@ public sealed class CloudControlProtocolTests
                 var users=new ServiceCollection().AddLogging();users.AddSingleton(Options.Create(new AuthOptions()));
                 users.AddDbContext<PandaAuthDbContext>(options=>options.UseNpgsql(connection).UseOpenIddict());users.AddUserStore();
                 await using var userProvider=users.BuildServiceProvider();
-                var user=new PandaUser {UserName="cloud-control-user",Email="cloud-control@example.test",EmailConfirmed=true};
+                var user=new PandaUser { Audience = AccountAudience.Platform, UserName="cloud-control-user",Email="cloud-control@example.test",EmailConfirmed=true};
                 var userStore=userProvider.GetRequiredService<UserService>();
                 Assert.True((await userStore.CreateAsync(user,Password)).Succeeded);
                 if(consoleBrowser)

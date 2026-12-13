@@ -32,7 +32,7 @@ public class PortalClientLogoutProtocolTests
             { AllowAutoRedirect = false, BaseAddress = new Uri(PortalClientRequest.Issuer) });
         var password = "Aa!9" + Convert.ToHexString(RandomNumberGenerator.GetBytes(20));
         await using (var scope = factory.Services.CreateAsyncScope())
-            Assert.True((await scope.ServiceProvider.GetRequiredService<UserService>().CreateAsync(new PandaUser { UserName = "logout-fixture-user" }, password)).Succeeded);
+            Assert.True((await scope.ServiceProvider.GetRequiredService<UserService>().CreateAsync(new PandaUser { Audience = AccountAudience.Platform, UserName = "logout-fixture-user" }, password)).Succeeded);
         var loginPage = await browser.GetAsync("/account/login");
         var hidden = Regex.Match(await loginPage.Content.ReadAsStringAsync(), "name=\"__RequestVerificationToken\"[^>]*value=\"([^\"]+)\"");
         Assert.True(hidden.Success);

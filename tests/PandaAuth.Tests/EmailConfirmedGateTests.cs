@@ -59,7 +59,7 @@ public class EmailConfirmedGateTests
         // 刻意保留登录能力：重发确认邮件/点击确认链接都在登录后的自助流程里，锁登录会形成死锁。
         using var provider = TestUserStoreHost.Create();
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "unconfirmed-login", Email = "unconfirmed@example.com" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "unconfirmed-login", Email = "unconfirmed@example.com" };
         await users.CreateAsync(user, CorrectPassword);
 
         var controller = TestUserStoreHost.CreateAccountController(
@@ -100,6 +100,7 @@ public class EmailConfirmedGateTests
         var users = provider.GetRequiredService<UserService>();
         var user = new PandaUser
         {
+            Audience = AccountAudience.Platform,
             UserName = $"gate-{emailConfirmed}-{Guid.NewGuid():N}",
             Email = "gate@example.com",
             EmailConfirmed = emailConfirmed,

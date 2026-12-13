@@ -135,7 +135,7 @@ internal static class TestUserStoreHost
         verification.Request.Scheme = "https";
         verification.Request.Host = new HostString("localhost");
         verification.Request.Headers.Cookie = context.Response.Headers.SetCookie.Single()!.Split(';')[0];
-        var ticket = await verification.AuthenticateAsync(LoginSessionService.Scheme);
+        var ticket = await verification.AuthenticateAsync(LoginSessionService.SchemeFor(user.Audience));
         if (!ticket.Succeeded) throw new InvalidOperationException("Test login cookie did not authenticate.");
         return ticket.Principal!;
     }

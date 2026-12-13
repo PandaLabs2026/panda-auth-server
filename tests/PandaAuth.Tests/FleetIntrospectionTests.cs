@@ -196,7 +196,7 @@ public class FleetIntrospectionTests
             await using var provider = services.BuildServiceProvider();
             await using var scope = provider.CreateAsyncScope();
             Assert.True((await scope.ServiceProvider.GetRequiredService<UserService>().CreateAsync(
-                new PandaUser { UserName = "fleet-time-user", Email = "fixture@example.test", EmailConfirmed = true }, _password)).Succeeded);
+                new PandaUser { Audience = AccountAudience.Platform, UserName = "fleet-time-user", Email = "fixture@example.test", EmailConfirmed = true }, _password)).Succeeded);
             var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
             await applications.CreateAsync(new OpenIddictApplicationDescriptor
             {

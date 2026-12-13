@@ -272,7 +272,7 @@ public class MfaHardeningTests
         ServiceProvider provider)
     {
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = $"hardening-{Guid.NewGuid():N}" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = $"hardening-{Guid.NewGuid():N}" };
         await users.CreateAsync(user, CorrectPassword);
 
         var secret = System.Security.Cryptography.RandomNumberGenerator.GetBytes(20);
