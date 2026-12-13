@@ -75,7 +75,11 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task IdentityOnlyOperatorGrantsBusinessAccessThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true);
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null)
+    [PostgresFact]
+    public Task PersonalLoginReusesSessionForIdentityAdminAndLogsOutBoth() =>
+        RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, personalFirst: true);
+
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false)
     {
         var independent = identityAdmin && emailOnly;
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
@@ -84,7 +88,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var hostedAssets = hostedSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
         if (hostedAssets is not null) Assert.True(File.Exists(Path.Combine(hostedAssets, "index.html")));
         Assert.True(billing.IsLoopback);
-        if (!identityAdmin && !organizations) Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
+        if (independent || (!identityAdmin && !organizations)) Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
         var mail = new PublicRegistrationProtocolTests.RegistrationMail();
         var clock = new FixtureClock();
         var journey = new ConcurrentQueue<string>();
@@ -159,6 +163,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseEnvironment(Environments.Development).UseContentRoot(Path.Combine(webRoot, "src/PandaAuth.Me"));
             builder.UseSetting("Auth:Issuer", Issuer);
             builder.UseSetting("Auth:IdpInternalBaseAddress", Issuer);
+            builder.UseSetting(PandaAuthSessionApi.SharedLogoutEnabled, independent.ToString());
             builder.UseSetting("Auth:PublicAccounts", "true");
             builder.UseSetting("Auth:ClientId", Client);
             builder.UseSetting("Auth:ClientSecret", SecurityProtocolFixture.Secret);
@@ -188,7 +193,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     http => http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing))));
             });
         });
-        using var webTransport = identityAdmin || organizations ? null : new HttpMessageInvoker(web.Server.CreateHandler());
+        using var webTransport = (identityAdmin && !independent) || organizations ? null : new HttpMessageInvoker(web.Server.CreateHandler());
         using var adminKeys = new FixtureDirectory();
         using var adminBackchannel = new HttpClient(new RouteAuthBackchannel(authTransport, billing)
         {
@@ -332,7 +337,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -463,7 +468,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst)
     {
         using var process = new Process
         {
@@ -476,7 +481,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     port.ToString(System.Globalization.CultureInfo.InvariantCulture), certificatePin,
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
-                    organizations ? "organizations" : identityAdmin ? "identity-admin" : hostedSecurity ? "hosted-security" : string.Empty,
+                    personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : hostedSecurity ? "hosted-security" : string.Empty,
                 },
             },
         };

@@ -147,7 +147,7 @@ try {
       await clickLabel('开通记录');
       await rendered(platformSubject);
     }
-  } else if (journeyMode === 'identity-admin') {
+  } else if (journeyMode === 'identity-admin' || journeyMode === 'personal-first') {
     // The identity assertions use text and controls, not the appearance of web fonts.
     await command('Network.setBlockedURLs', { urls: ['*.woff2'] });
     await identityAdmin();
@@ -199,13 +199,24 @@ try {
 }
 
 async function identityAdmin(users = '/admin/identity/users') {
-  await command('Page.navigate', { url: origin + '/admin/challenge?returnUrl=' + encodeURIComponent(users) });
+  const personalFirst = journeyMode === 'personal-first';
+  const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
+  const admin = origin + '/admin/challenge?returnUrl=' + encodeURIComponent(users);
+  const personalReady = () => waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
+    location.pathname === '/me/security' &&
+    fetch('/me/api/session').then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
+    'personal session for the same subject');
+  await command('Page.navigate', { url: personalFirst ? personal : admin });
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/login'`), 'issuer login');
   const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
   await login(operatorLogin, password);
   await visible('input[name=Code]');
   await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
   await submit('input[name=Code]');
+  if (personalFirst) {
+    await personalReady();
+    await command('Page.navigate', { url: admin });
+  }
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(users)}`), 'Account shell return');
   if (users === '/admin/organizations') return;
   await waitFor(() => evaluate(`(() => {
@@ -243,15 +254,38 @@ async function identityAdmin(users = '/admin/identity/users') {
   assert.equal(await evaluate('location.hash'), '');
   assert.match(await evaluate('document.querySelector("main code")?.textContent ?? document.querySelector("code").textContent'), /^[a-f\d-]{36}$/i);
 
-  await evaluate(`(async () => {
-    const session = await fetch('/admin/api/session').then(r => r.json());
-    const form = document.createElement('form'); form.method = 'post'; form.action = '/admin/logout';
-    const input = document.createElement('input'); input.type = 'hidden'; input.name = session.csrfName; input.value = session.csrfToken;
-    form.append(input); document.body.append(form); form.submit();
-  })()`);
-  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/admin/login'`), 'shared logout return');
+  if (emailOnly) {
+    await command('Page.navigate', { url: personal });
+    await personalReady();
+    assert.equal(network.filter(x => x.startsWith('POST ' + issuer + '/account/login')).length, 1);
+    for (const path of ['/admin/api/session', '/admin/api/identity/users'])
+      assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 200, path);
+  }
+  if (personalFirst) {
+    await logoutPublic();
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`), 'Me logout return');
+  } else {
+    await evaluate(`(async () => {
+      const session = await fetch('/admin/api/session').then(r => r.json());
+      const form = document.createElement('form'); form.method = 'post'; form.action = '/admin/logout';
+      const input = document.createElement('input'); input.type = 'hidden'; input.name = session.csrfName; input.value = session.csrfToken;
+      form.append(input); document.body.append(form); form.submit();
+    })()`);
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/admin/login'`), 'shared logout return');
+  }
+  if (emailOnly) {
+    for (const path of ['/admin/api/session', '/me/api/session'])
+      assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 401, path);
+  }
   assert.equal(await evaluate(`fetch('/admin/api/identity/users').then(r => r.status)`), 401);
-  console.log('Real issuer, Account shell, identity work area, confirmed role change and logout passed in Chromium.');
+  if (emailOnly) {
+    // A cleared BFF cookie alone cannot prove the issuer session was revoked.
+    await command('Page.navigate', { url: personalFirst ? admin : personal });
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
+      location.pathname === '/account/login' && !!document.querySelector('form[action="/account/login/email"] input[name=Password]')`),
+      'explicit sign-in after shared logout');
+  }
+  console.log('Issuer, Account shell, identity action and logout passed in Chromium.');
 }
 
 async function registerAndSubscribe() {
