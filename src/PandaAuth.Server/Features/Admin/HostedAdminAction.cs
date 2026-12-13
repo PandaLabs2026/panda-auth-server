@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
+using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
 using PandaAuth.Shared;
 
@@ -12,7 +13,7 @@ public sealed record HostedAdminActionRequest(string Operation, string TargetId,
     string[]? Roles, string ShellSession, string ReturnState);
 
 internal sealed record HostedAdminAction(Guid Id, string Operation, string TargetId,
-    string[]? Roles, string Actor, string LoginSession, string ShellSession, string ReturnState)
+    string[]? Roles, string Actor, string LoginSession, string ShellSession, string ReturnState, string? GrantVersion = null)
 {
     public Dictionary<string, string?>? GrantParameters => Roles is null
         ? null : new() { ["roles"] = string.Join(",", Roles) };
@@ -25,6 +26,11 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
     private readonly ITimeLimitedDataProtector protector = provider
         .CreateProtector("PandaAuth.HostedAdminAction.v1").ToTimeLimitedDataProtector();
     private readonly IDataProtector rotation = provider.CreateProtector("PandaAuth.HostedAdminRotation.v1");
+
+    internal bool WorkspaceEnabled => ApplicationGrantValidation.IdentityEnabled(configuration, PandaAuthAdminApi.ClientId);
+
+    private bool MatchesMode(HostedAdminAction action) =>
+        WorkspaceEnabled == (action.GrantVersion?.StartsWith("workspace:", StringComparison.Ordinal) == true);
 
     internal bool AdmitWorkspace(HttpContext context)
     {
@@ -62,8 +68,10 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
             return null;
         }
 
+        var versions = actor.FindAll(ApplicationGrantValidation.VersionClaim).ToArray();
+        if (versions.Length > 1 || WorkspaceEnabled != ApplicationGrantValidation.IdentityTicket(actor)) return null;
         return new HostedAdminAction(Guid.Empty, request.Operation, request.TargetId,
-            roles, subject, login.ToString("N"), request.ShellSession, request.ReturnState);
+            roles, subject, login.ToString("N"), request.ShellSession, request.ReturnState, versions.SingleOrDefault()?.Value);
     }
 
     internal string Seal(HostedAdminAction action) =>
@@ -73,7 +81,9 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
         ReadFor(browser, browser.FindFirstValue(ClaimTypes.NameIdentifier), ticket);
 
     internal HostedAdminAction? ReadForWorkspace(ClaimsPrincipal actor, string? ticket) =>
-        ReadFor(actor, actor.FindFirstValue("sub"), ticket);
+        ReadFor(actor, actor.FindFirstValue("sub"), ticket) is { } action &&
+        actor.FindAll(ApplicationGrantValidation.VersionClaim).Select(c => c.Value)
+            .SequenceEqual(action.GrantVersion is null ? [] : new[] { action.GrantVersion }) ? action : null;
 
     internal string SealRotationGrant(HostedAdminAction action, Guid grant) => RotationProtector("grant", action)
         .ToTimeLimitedDataProtector().Protect(grant.ToString("N"), TimeSpan.FromMinutes(2));
@@ -98,7 +108,7 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
             var result = JsonSerializer.Deserialize<HostedRotationResult>(rotation.CreateProtector("result")
                 .ToTimeLimitedDataProtector().Unprotect(handle));
             return result is { ResultId: var id, Action.Operation: MfaOperations.AdminRotateSecret } && id != Guid.Empty
-                && result.Action.LoginSession == LoginSession(browser)
+                && MatchesMode(result.Action) && result.Action.LoginSession == LoginSession(browser)
                 && result.Action.Actor == browser.FindFirstValue(ClaimTypes.NameIdentifier) ? result : null;
         }
         catch (Exception error) when (error is CryptographicException or JsonException) { return null; }
@@ -123,7 +133,7 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
         try
         {
             var action = JsonSerializer.Deserialize<HostedAdminAction>(protector.Unprotect(ticket));
-            return action is not null && action.Id != Guid.Empty && action.LoginSession == login
+            return action is not null && MatchesMode(action) && action.Id != Guid.Empty && action.LoginSession == login
                 && action.Actor == subject ? action : null;
         }
         catch (Exception error) when (error is CryptographicException or JsonException)

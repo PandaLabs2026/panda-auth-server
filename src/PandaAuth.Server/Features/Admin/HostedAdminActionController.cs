@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using System.Text;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
@@ -74,7 +75,6 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             { TotpCode.Length: 6 } || !input.TotpCode.All(char.IsAsciiDigit) || input.CurrentPassword?.Length > 1024)
             return BadRequest();
 
-        if (!await IsEligibleAdminAsync(action.Actor)) return StatusCode(403);
         using var ipLease = rateLimiter.AttemptMfaChallengeByIp(HttpContext.Connection.RemoteIpAddress?.ToString());
         using var userLease = rateLimiter.AttemptMfaChallengeByUser(action.Actor);
         if (!ipLease.IsAcquired || !userLease.IsAcquired) return StatusCode(429);
@@ -130,7 +130,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         if (!tickets.AdmitWorkspace(HttpContext)) return NotFound();
         if (request is null || tickets.ReadForWorkspace(User, request.Ticket) is not { Operation: MfaOperations.AdminRotateSecret } action
             || action.ShellSession != request.ShellSession || !tickets.ReadRotationGrant(action, request.Rotation, out var grant)
-            || !await IsEligibleAdminAsync(action.Actor)) return StatusCode(403);
+            || !await IsEligibleAdminAsync(action)) return StatusCode(403);
         if (!await grants.ConsumeAsync(action.Actor, grant, action.Operation, action.TargetId, null, ct)) return StatusCode(409);
 
         await using var change = await AccountSecurityTransaction.BeginAsync(db, ct);
@@ -178,18 +178,36 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         Response.Headers["Referrer-Policy"] = "no-referrer";
         var values = Request.Headers["X-Panda-Admin-Rotation"];
         if (values.Count != 1) return null;
-        var browser = await HttpContext.AuthenticateAsync(LoginSessionService.Scheme);
+        var browser = await BrowserSessionAsync();
         if (!browser.Succeeded || browser.Principal is null || tickets.ReadRotationResult(browser.Principal, values[0]) is not { } result
-            || !await IsEligibleAdminAsync(result.Action.Actor)) return null;
+            || !await IsEligibleAdminAsync(result.Action)) return null;
         HttpContext.User = browser.Principal;
         return result;
     }
 
-    private async Task<bool> IsEligibleAdminAsync(string actor)
+    private async Task<AuthenticateResult> BrowserSessionAsync()
     {
-        var user = await users.FindByIdAsync(actor);
-        return user is { Audience: AccountAudience.Platform, Status: UserStatus.Active, EmailConfirmed: true }
-            && (await users.GetRolesAsync(user)).Contains(PandaAuthRoles.Admin, StringComparer.OrdinalIgnoreCase);
+        if (!tickets.WorkspaceEnabled) return await HttpContext.AuthenticateAsync(LoginSessionService.Scheme);
+        var sessions = HttpContext.RequestServices.GetRequiredService<LoginSessionService>();
+        var (_, ticket) = await sessions.ForAuthorizationAsync(HttpContext, LoginSessionService.PublicScheme,
+            PandaAuthAdminApi.ClientId, workspace: true);
+        return ticket;
+    }
+
+    private async Task<bool> IsEligibleAdminAsync(HostedAdminAction action)
+    {
+        var user = await users.FindByIdAsync(action.Actor);
+        if (user is not { Status: UserStatus.Active, EmailConfirmed: true } || user.EmailActivationPending ||
+            (!tickets.WorkspaceEnabled && user.Audience != AccountAudience.Platform)) return false;
+
+        // Recheck the version sealed at preparation, never substitute a later regrant.
+        var source = new ClaimsIdentity();
+        if (action.GrantVersion is not null)
+            source.AddClaim(new Claim(ApplicationGrantValidation.VersionClaim, action.GrantVersion));
+        var gate = HttpContext.RequestServices.GetRequiredService<ApplicationGrantValidation>();
+        return await gate.ValidateAsync(action.Actor, PandaAuthAdminApi.ClientId, new ClaimsPrincipal(source),
+                null, HttpContext.RequestAborted) &&
+            (await users.GetRolesAsync(user)).Contains(PandaAuthRoles.Admin, StringComparer.OrdinalIgnoreCase);
     }
 
     private async Task<HostedAdminAction?> BrowserActionAsync()
@@ -198,8 +216,9 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         Response.Headers["Referrer-Policy"] = "no-referrer";
         var values = Request.Headers["X-Panda-Admin-Action"];
         if (values.Count != 1) return null;
-        var browser = await HttpContext.AuthenticateAsync(LoginSessionService.Scheme);
-        if (!browser.Succeeded || browser.Principal is null || tickets.Read(browser.Principal, values[0]) is not { } action)
+        var browser = await BrowserSessionAsync();
+        if (!browser.Succeeded || browser.Principal is null || tickets.Read(browser.Principal, values[0]) is not { } action
+            || !await IsEligibleAdminAsync(action))
             return null;
         HttpContext.User = browser.Principal;
         return action;

@@ -1,3 +1,5 @@
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Antiforgery;
 using System.Security.Claims;
 using System.Net;
 using System.Net.Http.Headers;
@@ -26,6 +28,75 @@ namespace PandaAuth.Tests;
 public sealed class HostedAdminActionTests
 {
     private const string Secret = "ccccccccccccccccccccccccccccccccccccccccccc";
+
+    [Fact]
+    public async Task WorkspaceConfirmationRequiresOriginalEmailSessionAndUnchangedGrant()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config["IdentityWorkspace:ActionChannelSecret"] = Secret;
+        config[AccountAdmission.UnifiedConfigurationKey] = "true";
+        config["Auth:EmailLogin:AccountAdminEnabled"] = "true";
+        config["Auth:ApplicationGrants:AdminShell"] = "true";
+        config[$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = "true";
+        config[$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = "true";
+        using var host = TestUserStoreHost.Create(configuration: config);
+        var users = host.GetRequiredService<UserService>();
+        var actor = new PandaUser { EmailConfirmed = true, Email = "actor@example.test", UserName = "actor" };
+        Assert.True((await users.CreateAsync(actor)).Succeeded);
+        await host.GetRequiredService<RoleService>().CreateAsync(new PandaRole { Name = PandaAuthRoles.Admin });
+        Assert.True((await users.AddToRoleAsync(actor, PandaAuthRoles.Admin)).Succeeded);
+        var store = host.GetRequiredService<ApplicationGrantStore>();
+        await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, true, 0, "operator", default);
+        var tickets = new HostedAdminActionTickets(new EphemeralDataProtectionProvider(), config);
+        DefaultHttpContext Browser(IServiceProvider services)
+        {
+            var context = new DefaultHttpContext { RequestServices = services };
+            context.Request.Scheme = "https";
+            context.Request.Host = new HostString("localhost");
+            return context;
+        }
+        async Task<string> Login()
+        {
+            using var issue = host.CreateScope();
+            var context = Browser(issue.ServiceProvider);
+            await issue.ServiceProvider.GetRequiredService<LoginSessionService>().SignInAsync(
+                context, actor, false, AccountAudience.Public, emailLogin: true);
+            return context.Response.Headers.SetCookie.Single()!.Split(';')[0];
+        }
+        var cookie = await Login();
+        using var scope = host.CreateScope();
+        var browser = Browser(scope.ServiceProvider);
+        browser.Request.Headers.Cookie = cookie;
+        var login = await browser.AuthenticateAsync(LoginSessionService.PublicScheme);
+        var sid = login.Principal!.FindFirstValue(PandaAuthClaims.SsoSessionId)!;
+        var bearer = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", actor.Id),
+            new Claim(PandaAuthClaims.SsoSessionId, sid)], "test"));
+        var request = new HostedAdminActionRequest(MfaOperations.AdminUpdateRoles, "target",
+            ["reader"], new string('A', 64), new string('b', 43));
+        Assert.Null(tickets.Freeze(bearer, request));
+        var gate = host.GetRequiredService<ApplicationGrantValidation>();
+        Assert.True(await gate.ValidateAsync(actor.Id, PandaAuthAdminApi.ClientId, null, bearer, default, workspace: true));
+        var action = Assert.IsType<HostedAdminAction>(tickets.Freeze(bearer, request));
+        var ticket = tickets.Seal(action with { Id = Guid.NewGuid() });
+        async Task<IActionResult> Details(string session)
+        {
+            using var check = host.CreateScope();
+            var context = Browser(check.ServiceProvider);
+            context.Request.Headers.Cookie = session;
+            context.Request.Headers["X-Panda-Admin-Action"] = ticket;
+            var controller = new HostedAdminActionController(tickets, null!, null!, users, null!, null!,
+                check.ServiceProvider.GetRequiredService<IAntiforgery>()) { ControllerContext = new() { HttpContext = context } };
+            return await controller.Details();
+        }
+        Assert.IsType<OkObjectResult>(await Details(cookie));
+        Assert.IsType<UnauthorizedResult>(await Details(await Login()));
+        await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, false, 1, "operator", default);
+        await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, true, 2, "operator", default);
+        Assert.IsType<UnauthorizedResult>(await Details(cookie));
+        bearer.SetClaim(ApplicationGrantValidation.VersionClaim, null as string);
+        Assert.True(await gate.ValidateAsync(actor.Id, PandaAuthAdminApi.ClientId, null, bearer, default, workspace: true));
+        Assert.Null(tickets.ReadForWorkspace(bearer, ticket));
+    }
 
     [Fact]
     public void FreezeTheActionAndBindDisclosureToTheIssuerSession()
