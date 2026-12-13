@@ -17,7 +17,9 @@ class VerificationTests(unittest.TestCase):
             sys, "argv", ["verify_server", "--filter", "Name~Example"]
         ):
             self.assertEqual(server.main(), 0)
-        build, test = [call.args[0] for call in run.call_args_list]
+        restore, build, test = [call.args[0] for call in run.call_args_list]
+        self.assertIn("--disable-parallel", restore)
+        self.assertIn("--no-restore", build)
         self.assertIn("-p:UseSharedCompilation=false", build)
         self.assertIn("-m:1", build)
         self.assertIn("--no-build", test)
@@ -25,7 +27,7 @@ class VerificationTests(unittest.TestCase):
 
     def test_build_failure_stops_tests(self):
         with patch.object(server, "run", return_value=9) as run, patch.object(
-            sys, "argv", ["verify_server"]
+            sys, "argv", ["verify_server", "--no-restore"]
         ):
             self.assertEqual(server.main(), 9)
             run.assert_called_once()

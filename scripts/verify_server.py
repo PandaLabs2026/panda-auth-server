@@ -69,12 +69,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("phase", choices=("build", "test", "verify"), default="verify", nargs="?")
     parser.add_argument("--filter")
+    parser.add_argument("--no-restore", action="store_true")
     args = parser.parse_args()
     monitor = monitor_path()
     if monitor:
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if args.phase != "test":
-        result = run(["dotnet", "build", "PandaAuth.Server.slnx", "--nologo",
+        if not args.no_restore:
+            result = run(["dotnet", "restore", "PandaAuth.Server.slnx",
+                          "--disable-parallel", "-m:1", "-p:UseSharedCompilation=false"], monitor)
+            if result:
+                return result
+        result = run(["dotnet", "build", "PandaAuth.Server.slnx", "--nologo", "--no-restore",
                       "--disable-build-servers", "-m:1", "-p:UseSharedCompilation=false"], monitor)
         if result or args.phase == "build":
             return result
