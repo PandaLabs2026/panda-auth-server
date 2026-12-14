@@ -37,9 +37,13 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
 
     internal bool WorkspaceEnabled => ApplicationGrantValidation.IdentityEnabled(configuration, PandaAuthAdminApi.ClientId);
 
-    private bool AllowedOperation(string operation) =>
-        !configuration.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly") ||
-        (operation == MfaOperations.AdminSetApplicationGrant && !WorkspaceEnabled);
+    private bool AllowedOperation(string operation)
+    {
+        var migration = configuration.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly");
+        var actions = configuration.GetValue<bool>("IdentityWorkspace:GrantActionsOnly");
+        if (operation != MfaOperations.AdminSetApplicationGrant) return !migration && !actions;
+        return migration != actions && actions == WorkspaceEnabled;
+    }
 
     private bool MatchesMode(HostedAdminAction action) =>
         AllowedOperation(action.Operation) &&

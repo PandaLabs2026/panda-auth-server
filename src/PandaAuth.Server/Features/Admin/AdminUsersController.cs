@@ -502,9 +502,13 @@ public sealed class AdminUsersController(
     internal static bool CanChangeGrant(IConfiguration? config, System.Security.Claims.ClaimsPrincipal actor,
         string target, string application, bool enabled, long version)
     {
+        if (config is null) return false;
+        var migration = config.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly");
+        var actions = config.GetValue<bool>("IdentityWorkspace:GrantActionsOnly");
+        if (migration == actions) return false;
         if (ApplicationGrantValidation.IdentityEnabled(config, PandaAuthAdminApi.ClientId))
-            return !config!.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly") && ApplicationGrantValidation.IdentityTicket(actor);
-        return config?.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly") == true &&
+            return actions && ApplicationGrantValidation.IdentityTicket(actor);
+        return migration &&
             enabled && version == 0 && AccountAdmission.IsUnified(config) &&
             AccountEmailLogin.Required(config, "panda-account-admin-web") &&
             !actor.HasClaim(c => c.Type == ApplicationGrantValidation.VersionClaim) &&

@@ -89,6 +89,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var independent = identityAdmin && emailOnly && !migration;
         var candidate = Guid.NewGuid().ToString("N");
         var sharedLogin = independent || oasisLogin;
+        var sameOrigin = migration || independent;
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
         var isolatedOnly = hostedSecurity || identityAdmin || oasisLogin;
         var billing = new Uri(isolatedOnly ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
@@ -118,6 +119,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             [AccountAdmission.UnifiedConfigurationKey] = unified.ToString(),
             ["Auth:EmailLogin:AccountAdminEnabled"] = (independent || migration).ToString(),
             ["IdentityWorkspace:GrantMigrationOnly"] = migration.ToString(),
+            ["IdentityWorkspace:GrantActionsOnly"] = independent.ToString(),
             [$"Auth:ApplicationGrants:Migration:{ApplicationGrant.AccountAdmin}"] = migration ? candidate : "",
             ["Auth:EmailLogin:AccountWebEnabled"] = sharedLogin.ToString(),
             ["Auth:EmailLogin:OasisSharedWebEnabled"] = oasisLogin.ToString(),
@@ -256,6 +258,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseSetting("IdentityWorkspace:ShellSecret", ShellSecret);
             builder.UseSetting("IdentityWorkspace:ActionChannelSecret", ActionSecret);
             builder.UseSetting("IdentityWorkspace:GrantMigrationOnly", migration.ToString());
+            builder.UseSetting("IdentityWorkspace:GrantActionsOnly", independent.ToString());
             builder.ConfigureLogging(logging => logging.ClearProviders());
             builder.ConfigureServices(services =>
             {
@@ -299,9 +302,15 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         gateway.Run(async context =>
         {
             var host = context.Request.Host.Host;
-            var loginHost = migration ? "account.pandacloud.cc" : "auth.pandacloud.cc";
-            if (migration && host == loginHost && context.Request.Path == "/login")
-                context.Request.Path = context.Request.Query["flow"] == "email" ? "/account/login/email" : "/account/login";
+            var loginHost = sameOrigin ? "account.pandacloud.cc" : "auth.pandacloud.cc";
+            if (sameOrigin && host == loginHost && context.Request.Path == "/login")
+                context.Request.Path = context.Request.Query["flow"].ToString() switch
+                {
+                    "email" => "/account/login/email",
+                    "public" => "/account/public/login",
+                    "public-email" => "/account/public/login/email",
+                    _ => "/account/login",
+                };
             if (host == "auth.pandacloud.cc" && context.Request.Path == "/__fixture/mail")
             {
                 await context.Response.WriteAsJsonAsync(new { proof = mail.Proof });
@@ -343,7 +352,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             var transport = host switch
             {
                 "auth.pandacloud.cc" => authTransport,
-                "account.pandacloud.cc" when migration && (context.Request.Path.StartsWithSegments("/account")
+                "account.pandacloud.cc" when sameOrigin && (context.Request.Path.StartsWithSegments("/account")
                     || context.Request.Path.StartsWithSegments("/connect")) => authTransport,
 #if ORGANIZATION_JOINT
                 "oasis.pandacloud.cc" => oasisTransport,
@@ -361,7 +370,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             }
             try
             {
-                await RelayAsync(context, transport, migration && host == loginHost);
+                await RelayAsync(context, transport, sameOrigin && host == loginHost);
                 journey.Enqueue($"{context.Request.Method} {host}{context.Request.Path} {context.Response.StatusCode}");
             }
             catch (Exception exception)
@@ -512,6 +521,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             var local = new Uri(new Uri(AccountOrigin), location);
             if (local.GetLeftPart(UriPartial.Authority) == AccountOrigin.TrimEnd('/') && local.AbsolutePath == "/account/login")
                 context.Response.Headers.Location = "/login" + local.Query;
+            if (local.GetLeftPart(UriPartial.Authority) == AccountOrigin.TrimEnd('/') && local.AbsolutePath == "/account/public/login")
+                context.Response.Headers.Location = "/login?flow=public" + (local.Query.Length > 1 ? "&" + local.Query[1..] : "");
         }
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }

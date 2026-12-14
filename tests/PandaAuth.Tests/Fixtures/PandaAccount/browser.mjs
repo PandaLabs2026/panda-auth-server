@@ -253,7 +253,7 @@ async function sharedOasis(oasisFirst) {
 
 async function identityAdmin(users = '/admin/identity/users') {
   const migration = journeyMode === 'grant-migration';
-  const loginOrigin = migration ? origin : issuer;
+  const loginOrigin = emailOnly ? origin : issuer;
   const personalFirst = journeyMode === 'personal-first';
   const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
   const admin = origin + '/admin/challenge?returnUrl=' + encodeURIComponent(users);
@@ -262,7 +262,7 @@ async function identityAdmin(users = '/admin/identity/users') {
     fetch('/me/api/session').then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
     'personal session for the same subject');
   await command('Page.navigate', { url: personalFirst ? personal : admin });
-  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} && location.pathname === ${JSON.stringify(migration ? '/login' : '/account/login')}`), 'issuer login');
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} && location.pathname === ${JSON.stringify(emailOnly ? '/login' : '/account/login')}`), 'issuer login');
   const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
   await login(operatorLogin, password);
   await visible('input[name=Code]');
@@ -282,8 +282,9 @@ async function identityAdmin(users = '/admin/identity/users') {
   })()`), 'identity authorization');
   await rendered('browser-role-target@example.test');
   if (emailOnly) {
+    await rendered('授予业务运营');
+    assert.equal(await evaluate("document.body.innerText.includes('变更角色')"), false);
     if (migration) {
-      await rendered('授予业务运营');
       assert.equal(await evaluate("/变更角色|授予身份管理|撤销业务运营/.test(document.body.innerText)"), false);
       for (const path of ['user-roles', 'client-secret'])
         assert.equal(await evaluate(`fetch('/admin/api/identity/actions/${path}', {method: 'POST'}).then(r => r.status)`), 404);
@@ -317,7 +318,8 @@ async function identityAdmin(users = '/admin/identity/users') {
   if (emailOnly && !migration) {
     await command('Page.navigate', { url: personal });
     await personalReady();
-    assert.equal(network.filter(x => x.startsWith('POST ' + issuer + '/account/login')).length, 1);
+    assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, 1);
+    assert.equal(network.some(x => x.startsWith('POST ' + issuer + '/account/login')), false);
     for (const path of ['/admin/api/session', '/admin/api/identity/users'])
       assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 200, path);
   }
@@ -341,8 +343,8 @@ async function identityAdmin(users = '/admin/identity/users') {
   if (emailOnly && !migration) {
     // A cleared BFF cookie alone cannot prove the issuer session was revoked.
     await command('Page.navigate', { url: personalFirst ? admin : personal });
-    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
-      location.pathname === '/account/login' && !!document.querySelector('form[action="/account/login/email"] input[name=Password]')`),
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
+      location.pathname === '/login' && !!document.querySelector('form[action^="/login?flow="] input[name=Password]')`),
       'explicit sign-in after shared logout');
   }
   console.log('Issuer, Account shell, identity action and logout passed in Chromium.');
@@ -462,7 +464,9 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  assert.equal(action, journeyMode === 'grant-migration' ? '/login?flow=email' : emailOnly ? loginPath + '/email' : loginPath);
+  const accountLogin = emailOnly && ['grant-migration', 'identity-admin', 'personal-first'].includes(journeyMode);
+  assert.equal(action, accountLogin ? '/login?flow=email'
+    : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);
   await fill('input[name=Password]', password);
   await submit(credential);

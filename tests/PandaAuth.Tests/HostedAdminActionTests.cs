@@ -79,6 +79,15 @@ public sealed class HostedAdminActionTests
         Assert.True(await gate.ValidateAsync(actor.Id, PandaAuthAdminApi.ClientId, null, bearer, default, workspace: true));
         var action = Assert.IsType<HostedAdminAction>(tickets.Freeze(bearer, request));
         var ticket = tickets.Seal(action with { Id = Guid.NewGuid() });
+        Assert.False(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.AccountAdmin, false, 1));
+        config["IdentityWorkspace:GrantActionsOnly"] = "true";
+        Assert.True(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.AccountAdmin, false, 1));
+        Assert.Null(tickets.ReadForWorkspace(bearer, ticket));
+        Assert.Null(tickets.Freeze(bearer, request));
+        config["IdentityWorkspace:GrantMigrationOnly"] = "true";
+        Assert.False(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.AccountAdmin, true, 0));
+        config["IdentityWorkspace:GrantActionsOnly"] = "false";
+        config["IdentityWorkspace:GrantMigrationOnly"] = "false";
         async Task<IActionResult> Details(string session)
         {
             using var check = host.CreateScope();
@@ -197,6 +206,7 @@ public sealed class HostedAdminActionTests
                 [AccountAdmission.UnifiedConfigurationKey] = application.ToString(),
                 ["Auth:EmailLogin:AccountAdminEnabled"] = application.ToString(),
                 ["IdentityWorkspace:GrantMigrationOnly"] = migration.ToString(),
+                ["IdentityWorkspace:GrantActionsOnly"] = enforce.ToString(),
                 ["Auth:ApplicationGrants:AdminShell"] = enforce.ToString(),
                 [$"Auth:ApplicationGrants:Migration:{key}"] = migration ? target.Id : "",
                 ["Auth:ApplicationGrants:Operators"] = actorId,

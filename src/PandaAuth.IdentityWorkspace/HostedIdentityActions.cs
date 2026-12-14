@@ -22,7 +22,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     {
         var binding = await ActiveAsync(context, identity);
         return binding.Binding is null ? Results.StatusCode(binding.Status)
-            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly });
+            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly, settings.GrantActionsOnly });
     }
 
     public async Task<IResult> ReadRolesAsync(string targetId, HttpContext context, AuthenticateResult identity)
@@ -93,7 +93,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
 
         pending.Set(PendingKey(binding.Session), new Pending(state, ticket, operation, target, roles, change),
             TimeSpan.FromMinutes(5));
-        var origin = settings.GrantMigrationOnly ? settings.PublicOrigin : settings.Issuer;
+        var origin = settings.GrantsOnly ? settings.PublicOrigin : settings.Issuer;
         var location = new Uri(origin, "/account/security/admin-action#ticket=" + ticket);
         return Results.Ok(new { location = location.AbsoluteUri });
     }
@@ -110,7 +110,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
             || prepared is null || prepared.State != state)
             return Results.Conflict();
 
-        if (settings.GrantMigrationOnly && prepared.Operation != SetGrant) return Results.StatusCode(403);
+        if (settings.GrantsOnly != (prepared.Operation == SetGrant)) return Results.StatusCode(403);
         using var response = await SendAsync(context, HttpMethod.Post, PreparePath + "/redeem", identity,
             new { prepared.Ticket, input.Confirmation, ShellSession = binding.Session });
         if (response.StatusCode != HttpStatusCode.OK) return BackendStatus(response);
