@@ -28,6 +28,15 @@ public sealed class StartupConfigurationProcessTests
     }
 
     [Theory]
+    [InlineData("Auth__ApplicationGrants__Enforce__account-admin", "sentinel-do-not-disclose", "account_cutover_invalid")]
+    [InlineData("Auth__ApplicationGrants__Enforce__account-admin__enabled", "true", "account_cutover_invalid")]
+    [InlineData("Auth__ApplicationGrants__Enforce__sentinel-do-not-disclose", "true", "account_cutover_invalid")]
+    [InlineData("Auth__ApplicationGrants__Enforce__pandamade-admin", "true", "account_cutover_invalid")]
+    [InlineData("Auth__ApplicationGrants__Enforce__cloud-console", "true", "account_cutover_invalid")]
+    [InlineData("Auth__ApplicationGrants__AdminShell", "true", "account_cutover_invalid")]
+    [InlineData("Auth__SessionState__AccountSsoEnabled", "true", "account_cutover_invalid")]
+    [InlineData("IdentityWorkspace__GrantActionsOnly", "true", "account_cutover_invalid")]
+    [InlineData("IdentityWorkspace__GrantMigrationOnly", "true", "account_cutover_invalid")]
     [InlineData("Auth__DataProtectionKeyPath", "", "dp_required")]
     [InlineData("Auth__CookieSecure", "SameAsRequest", "secure_cookie_required")]
     [InlineData("Auth__CookieSecure", "Never", "auth_binding_invalid")]
@@ -47,6 +56,37 @@ public sealed class StartupConfigurationProcessTests
         Assert.False(json.RootElement.GetProperty("valid").GetBoolean());
         Assert.Contains(json.RootElement.GetProperty("errors").EnumerateArray(), error => error.GetProperty("code").GetString() == code);
         Assert.DoesNotContain("sentinel-do-not-disclose", result.Output + result.Error);
+    }
+
+    [Fact]
+    public async Task AccountCutoverValidationSeparatesMigrationFromEnforcedActions()
+    {
+        await using var fixture = new ProcessFixture();
+        var env = fixture.Environment;
+        env["Auth__Issuer"] = PandaMadeScopes.CloudIssuer;
+        env["Auth__UnifiedAccountAdmission__Enabled"] = "true";
+        env["Auth__EmailLogin__AccountAdminEnabled"] = "true";
+        env["IdentityWorkspace__GrantMigrationOnly"] = "true";
+        env["Auth__ApplicationGrants__Operators"] = "synthetic-operator";
+        async Task<int> Validate() => (await fixture.RunAsync(["--validate-config", "--mode", "runtime"])).Code;
+        Assert.Equal(0, await Validate());
+        env["Auth__ApplicationGrants__Enforce__account-admin"] = "true";
+        Assert.Equal(2, await Validate());
+        env["Auth__ApplicationGrants__Enforce__identity-admin"] = "true";
+        env["Auth__ApplicationGrants__AdminShell"] = "true";
+        env["IdentityWorkspace__GrantActionsOnly"] = "true";
+        Assert.Equal(2, await Validate());
+        env["IdentityWorkspace__GrantMigrationOnly"] = "false";
+        env["Auth__SessionState__AccountSsoEnabled"] = "true";
+        env["Auth__SessionState__SharedLogoutEnabled"] = "true";
+        Assert.Equal(0, await Validate());
+        env["Auth__ApplicationGrants__ManagePandaMadeAdmin"] = "true";
+        Assert.Equal(2, await Validate());
+        env["Auth__EmailLogin__PandaMadeAdminEnabled"] = "true";
+        env["Auth__ApplicationGrants__Enforce__pandamade-admin"] = "true";
+        Assert.Equal(0, await Validate());
+        env["Auth__Issuer"] = PandaMadeScopes.Issuer;
+        Assert.Equal(2, await Validate());
     }
 
     [Fact]
@@ -505,6 +545,7 @@ public sealed class StartupConfigurationProcessTests
                 RedirectStandardOutput = true, RedirectStandardError = true
             };
             foreach (var name in start.Environment.Keys.Where(name => name.StartsWith("Auth__", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("IdentityWorkspace__", StringComparison.OrdinalIgnoreCase) ||
                 name.StartsWith("Email__", StringComparison.OrdinalIgnoreCase) || name.StartsWith("ConnectionStrings__", StringComparison.OrdinalIgnoreCase) ||
                 name.StartsWith("PANDA_AUTH_", StringComparison.OrdinalIgnoreCase)).ToArray()) start.Environment.Remove(name);
             foreach (var (name, value) in Environment) start.Environment[name] = value;
