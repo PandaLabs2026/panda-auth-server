@@ -89,7 +89,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var independent = identityAdmin && emailOnly && !migration;
         var candidate = Guid.NewGuid().ToString("N");
         var sharedLogin = independent || oasisLogin;
-        var sameOrigin = migration || independent;
+        var sameOrigin = migration || sharedLogin;
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
         var isolatedOnly = hostedSecurity || identityAdmin || oasisLogin;
         var billing = new Uri(isolatedOnly ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));

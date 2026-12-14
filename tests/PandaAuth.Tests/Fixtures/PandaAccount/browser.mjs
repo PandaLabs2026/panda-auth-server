@@ -215,13 +215,14 @@ async function sharedOasis(oasisFirst) {
       fetch(${JSON.stringify(endpoint)}).then(r => ${expected})`), base + (active ? ' signed in' : ' revoked'));
   };
   await go(oasisFirst ? oasisLogin : accountLogin);
-  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/login'`), 'email login');
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/login'`), 'email login');
   const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
   await login(operatorLogin, password);
   await session(oasisFirst, true);
   await go(oasisFirst ? accountLogin : oasisLogin);
   await session(!oasisFirst, true);
-  assert.equal(network.filter(x => x.startsWith('POST ' + issuer + '/account/login')).length, 1);
+  assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, 1);
+  assert.equal(network.some(x => x.startsWith('GET ' + issuer + '/connect/authorize')), false);
   await visible('[data-slot="sidebar-footer"] button');
   await evaluate(`document.querySelector('[data-slot="sidebar-footer"] button')
     .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
@@ -245,9 +246,10 @@ async function sharedOasis(oasisFirst) {
     await session(true, false);
     await go(origin + '/me/signed-out');
   }
+  assert.equal(network.some(x => x.startsWith('GET ' + issuer + '/connect/logout')), false);
   await session(oasisFirst, false);
   await go(oasisFirst ? oasisLogin : accountLogin);
-  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/login'`),
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/login'`),
     'explicit login required after logout');
 }
 
@@ -464,7 +466,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && ['grant-migration', 'identity-admin', 'personal-first'].includes(journeyMode);
+  const accountLogin = emailOnly && ['grant-migration', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);
