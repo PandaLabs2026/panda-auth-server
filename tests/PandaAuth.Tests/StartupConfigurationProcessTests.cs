@@ -142,6 +142,63 @@ public sealed class StartupConfigurationProcessTests
     }
 
     [PostgresFact]
+    public async Task ClientInventory_SeparatesCallbacksAndLiveTokensWithoutExposingPayloads()
+    {
+        await using var database = await AuthQualityPostgresFixture.CreateAsync();
+        using var scope = database.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var app = new OpenIddictEntityFrameworkCoreApplication
+        {
+            ClientId = "synthetic-web", ClientSecret = "private-marker",
+            RedirectUris = """["https://auth.pandacloud.cc/public/me/callback?private-marker","https://account.pandacloud.cc/me/callback"]""",
+            PostLogoutRedirectUris = """["https://auth.pandacloud.cc/admin/logout","https://auth.pandacloud.cc/administer"]"""
+        };
+        db.Add(app);
+        db.Add(new OpenIddictEntityFrameworkCoreApplication { ClientId = "machine" });
+        void Token(string status, int hours, string type = "refresh_token") => db.Add(new OpenIddictEntityFrameworkCoreToken
+        {
+            Application = app, Status = status, Type = type, Subject = "private-marker",
+            ExpirationDate = DateTime.UtcNow.AddHours(hours)
+        });
+        Token("valid", 1);
+        Token("valid", -1);
+        Token("revoked", 1);
+        Token("valid", 1, OpenIddictConstants.TokenTypeIdentifiers.Private.AuthorizationCode);
+        await db.SaveChangesAsync();
+
+        await using var process = new ProcessFixture();
+        process.Environment["PANDA_AUTH_CLIENT_AUDIT_CONNECTION"] = db.Database.GetConnectionString()!;
+        const string command = "--audit-account-clients";
+        Assert.Equal(1, (await process.RunAsync([command])).Code);
+        process.Environment["Auth__Issuer"] = ApplicationGrantAuditCommand.Issuer;
+        Assert.Equal(1, (await process.RunAsync([command, "--migrate"])).Code);
+        var result = await process.RunAsync([command]);
+        Assert.Equal(0, result.Code);
+        Assert.DoesNotContain("private-marker", result.Output + result.Error);
+        using var json = JsonDocument.Parse(result.Output);
+        var clients = json.RootElement.GetProperty("clients");
+        Assert.Equal(2, clients.GetArrayLength());
+        Assert.Equal(0, clients[0].GetProperty("login").GetArrayLength());
+        var web = clients[1];
+        Assert.Equal("synthetic-web", web.GetProperty("clientId").GetString());
+        Assert.Equal(1, web.GetProperty("refreshTokens").GetInt64());
+        Assert.Equal(1, web.GetProperty("authorizationCodes").GetInt64());
+        var exact = System.Text.Encoding.UTF8.GetBytes("https://auth.pandacloud.cc/public/me/callback?private-marker");
+        Assert.Equal(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(exact)),
+            web.GetProperty("login")[0].GetProperty("sha256").GetString());
+        Assert.Equal("public-me", web.GetProperty("login")[0].GetProperty("target").GetString());
+        Assert.Equal("account", web.GetProperty("login")[1].GetProperty("target").GetString());
+        Assert.Equal("admin", web.GetProperty("logout")[0].GetProperty("target").GetString());
+        Assert.Equal("other", web.GetProperty("logout")[1].GetProperty("target").GetString());
+        app.RedirectUris = "private-marker";
+        await db.SaveChangesAsync();
+        var invalid = await process.RunAsync([command]);
+        Assert.Equal(1, invalid.Code);
+        Assert.DoesNotContain("private-marker", invalid.Output + invalid.Error);
+        Assert.DoesNotContain("synthetic-web", invalid.Output);
+    }
+
+    [PostgresFact]
     public async Task AccountRolloutMigration_PreservesSubjectsAndRevocationsWithoutSeeding()
     {
         await using var database = await AuthQualityPostgresFixture.CreateAsync(migrate: false);

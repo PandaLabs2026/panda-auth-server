@@ -37,6 +37,14 @@ await RunServerAsync(args);
 // Keep Web startup out of the decode entry point so its JIT does not resolve the hosting graph.
 static async Task RunServerAsync(string[] args)
 {
+    if (args.Contains(ClientInventoryCommand.Name, StringComparer.Ordinal))
+    {
+        Environment.ExitCode = args.Length == 1 && Environment.GetEnvironmentVariable("Auth__Issuer") == ApplicationGrantAuditCommand.Issuer
+            ? await ClientInventoryCommand.RunAsync(Environment.GetEnvironmentVariable("PANDA_AUTH_CLIENT_AUDIT_CONNECTION"), Console.Out)
+            : 1;
+        return;
+    }
+
     if (MachineRegistrationCommand.IsRequested(args))
     {
         var commandBuilder = WebApplication.CreateBuilder([]);
