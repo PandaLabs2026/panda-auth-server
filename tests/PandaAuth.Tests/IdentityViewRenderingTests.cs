@@ -8,6 +8,24 @@ namespace PandaAuth.Tests;
 
 public sealed class IdentityViewRenderingTests
 {
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, true)]
+    public void DirectAccountLoginWaitsForBothClientCutovers(bool web, bool admin, bool required)
+    {
+        var request = new Microsoft.AspNetCore.Http.DefaultHttpContext().Request;
+        request.Scheme = "https";
+        request.Host = new("account.pandacloud.cc");
+        var config = new ConfigurationManager();
+        config["Auth:EmailLogin:AccountWebEnabled"] = web.ToString();
+        config["Auth:EmailLogin:AccountAdminEnabled"] = admin.ToString();
+        Assert.Equal(required, BrowserLogin.RequiresAccountEmail(request, config));
+        request.Host = new("auth.pandacloud.cc");
+        Assert.False(BrowserLogin.RequiresAccountEmail(request, config));
+    }
+
     [Fact]
     public async Task EmailRecoveryLinksKeepTheOriginalLoginTransaction()
     {

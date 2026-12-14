@@ -74,7 +74,7 @@ public sealed class AccountController(
             ViewData["Notice"] = notice;
         }
 
-        ViewData["EmailLogin"] = EmailLoginContinuation.IsEmail(continuation) || UsesEmailLogin(audience);
+        ViewData["EmailLogin"] = EmailLoginContinuation.IsEmail(continuation) || UsesEmailLogin(audience, continuation);
         ViewData["PublicLogin"] = audience == AccountAudience.Public;
         return View(nameof(Login), new LoginViewModel { ReturnUrl = returnUrl, Continuation = continuation });
     }
@@ -112,14 +112,18 @@ public sealed class AccountController(
     public Task<IActionResult> PublicLogin(LoginViewModel model, CancellationToken cancellationToken) =>
         SignInAccountAsync(model, AccountAudience.Public, cancellationToken);
 
-    private bool UsesEmailLogin(AccountAudience audience) =>
-        AccountEmailLogin.UsesEmail(HttpContext.RequestServices.GetService<IConfiguration>(), audience);
+    private bool UsesEmailLogin(AccountAudience audience, string? continuation)
+    {
+        var config = HttpContext.RequestServices.GetService<IConfiguration>();
+        return AccountEmailLogin.UsesEmail(config, audience) ||
+            (continuation is null && BrowserLogin.RequiresAccountEmail(Request, config));
+    }
 
     private async Task<IActionResult> SignInAccountAsync(
         LoginViewModel model, AccountAudience audience, CancellationToken cancellationToken, bool requireEmail = false)
     {
         ViewData["PublicLogin"] = audience == AccountAudience.Public;
-        var useEmail = requireEmail || UsesEmailLogin(audience);
+        var useEmail = requireEmail || UsesEmailLogin(audience, model.Continuation);
         var submittedAsEmail = Request.Path.Value?.EndsWith("/email", StringComparison.OrdinalIgnoreCase) == true;
         if (submittedAsEmail != useEmail)
             return BadRequest();

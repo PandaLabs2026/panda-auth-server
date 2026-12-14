@@ -8,6 +8,11 @@ public static class BrowserLogin
     public static bool IsAccount(HttpRequest request) =>
         request.IsHttps && request.Host.Equals(new HostString("account.pandacloud.cc"));
 
+    // A direct link carries no verified client. Never infer it from flow or returnUrl.
+    internal static bool RequiresAccountEmail(HttpRequest request, IConfiguration? config) =>
+        IsAccount(request) && AccountEmailLogin.Required(config, "panda-account-web") &&
+        AccountEmailLogin.Required(config, "panda-account-admin-web");
+
     // The ingress hint selects a link only. It never grants access to public recovery.
     public static string RecoveryPath(HttpRequest request, bool publicRoute)
     {
