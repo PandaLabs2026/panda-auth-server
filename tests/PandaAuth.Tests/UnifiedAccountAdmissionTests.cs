@@ -6,6 +6,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Configuration;
 using OpenIddict.EntityFrameworkCore.Models;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 using PandaAuth.Server.Domain;
@@ -22,7 +23,7 @@ public sealed class UnifiedAccountAdmissionTests
     private const string PlatformClient = "unified-platform";
     private const string Scopes = "openid roles email offline_access";
 
-    private static Task<SecurityProtocolFixture> AccountFixtureAsync(string? product = null, bool independentConsole = false) =>
+    private static Task<SecurityProtocolFixture> AccountFixtureAsync(string? product = null, bool independentConsole = false, bool independentMade = false) =>
         SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
         {
             [AccountAdmission.UnifiedConfigurationKey] = "true",
@@ -33,6 +34,7 @@ public sealed class UnifiedAccountAdmissionTests
             ["Auth:EmailLogin:BambooWebEnabled"] = (product == "bamboo-web").ToString(),
             ["Auth:EmailLogin:OasisSharedWebEnabled"] = (product == "oasis-shared-web").ToString(),
             ["Auth:EmailLogin:AccountAdminEnabled"] = "true",
+            ["Auth:ApplicationGrants:Enforce:pandamade-admin"] = independentMade.ToString(),
             ["Auth:ApplicationGrants:Enforce:cloud-console"] = independentConsole.ToString(),
             ["Auth:ApplicationGrants:AdminShell"] = "true",
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = "true",
@@ -40,6 +42,46 @@ public sealed class UnifiedAccountAdmissionTests
             [LoginSessionService.AccountSsoKey] = "true",
             [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
         });
+
+    [PostgresFact]
+    public async Task PandaMadeGrantDoesNotNeedPlatformAndCannotReviveAfterRegrant()
+    {
+        const string client = PandaMadeScopes.AdminClient;
+        const string me = "panda-account-web";
+        await using var fixture = await AccountFixtureAsync(client, independentMade: true);
+        await fixture.RegisterClientAsync(client, PandaMadeScopes.Manage, PandaMadeScopes.Api);
+        await fixture.RegisterClientAsync(me, publicClient: true);
+        await fixture.EnableTotpAsync();
+        using var scope = fixture.Host.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserService>();
+        var store = scope.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
+        using var browser = fixture.Browser();
+        var personal = await fixture.IssueAsync(browser, me, Scopes, userName: "security-admin@example.test");
+        using var denied = await browser.GetAsync(AuthorizeUrl(client) + "&prompt=none");
+        Assert.Contains("error=access_denied", denied.Headers.Location!.OriginalString);
+        var user = (await users.FindByIdAsync(fixture.UserId))!;
+        user.Audience = AccountAudience.Public;
+        user.PlatformAccessVersion++;
+        Assert.True((await users.UpdateAsync(user)).Succeeded);
+        Assert.True(AccountEmailLogin.ProtectsEmail(scope.ServiceProvider.GetRequiredService<IConfiguration>(), user));
+        async Task Change(bool enabled, long version) => Assert.NotNull(await store.ChangeAsync(
+            user.Id, ApplicationGrant.PandaMadeAdmin, enabled, version, "operator", default));
+        await Change(true, 0);
+        var issued = await fixture.IssueAsync(browser, client, "openid profile offline_access pandamade.manage", silent: true);
+        var identity = await GetUserInfoAsync(browser, issued);
+        Assert.Equal(user.Id, identity.GetProperty("sub").GetString());
+        Assert.False(identity.TryGetProperty("role", out _));
+        Assert.False(identity.TryGetProperty("account_business_access", out _));
+        await Change(false, 1);
+        using var probe = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+        probe.Headers.Authorization = Bearer(issued);
+        using var rejected = await browser.SendAsync(probe);
+        Assert.Equal(HttpStatusCode.Unauthorized, rejected.StatusCode);
+        await Change(true, 2);
+        using var refresh = await RefreshAsync(browser, client, issued);
+        Assert.Equal(HttpStatusCode.BadRequest, refresh.StatusCode);
+        Assert.Equal(user.Id, (await GetUserInfoAsync(browser, personal)).GetProperty("sub").GetString());
+    }
 
     [PostgresFact]
     public async Task ConsoleGrantIsIndependentOfPlatformAndAccountShellAndCannotReviveOldTokens()

@@ -44,6 +44,7 @@ internal static class AccountEmailLogin
         ((UsesEmail(configuration, AccountAudience.Public) || Required(configuration, "panda-account-web") ||
           Required(configuration, BambooWeb) || Required(configuration, DriveDesktop) ||
           Required(configuration, OasisSharedWeb) ||
+          ApplicationGrantValidation.UsesIndependentAdmission(configuration, FirstPartyClients.PandamadeAdmin) ||
           ApplicationGrantValidation.UsesIndependentAdmission(configuration, FirstPartyClients.CloudConsoleWeb)) &&
             AccountAdmission.Allows(user, AccountAudience.Public, configuration)) ||
         (user.Audience == AccountAudience.Platform &&

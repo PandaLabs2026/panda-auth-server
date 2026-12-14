@@ -41,6 +41,45 @@ public sealed class ApplicationGrantAuditTests
     }
 
     [PostgresFact]
+    public async Task PandaMadeAuditRequiresCurrentCloudStaffVersionAndDoesNotRestoreRevocations()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser { Audience = AccountAudience.Platform, Email = "staff@example.test",
+            EmailConfirmed = true, UserName = "staff", NormalizedUserName = "STAFF" };
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+        var connection = db.Database.GetConnectionString();
+        object Snapshot(string id, long version, string issuer = ApplicationGrantAuditCommand.Issuer) => new
+        {
+            issuer, application = "pandamade-admin", staff = new Dictionary<string, long> { [id] = version }
+        };
+        async Task<string> Audit(object input, int expected)
+        {
+            var output = new StringWriter();
+            Assert.Equal(expected, await ApplicationGrantAuditCommand.RunAsync(connection,
+                new StringReader(JsonSerializer.Serialize(input)), output));
+            return output.ToString();
+        }
+        await Audit(Snapshot(user.Id, 1, "https://auth.pandamade.net/"), 1);
+        await Audit(Snapshot(user.Id, 0), 1);
+        Assert.Contains("unknown-subject", await Audit(Snapshot("absent", 1), 2));
+        var baseline = JsonSerializer.Deserialize<JsonElement>(await Audit(Snapshot(user.Id, 4), 2));
+        Assert.Equal("candidate", baseline.GetProperty("differences")[0].GetProperty("Decision").GetString());
+        Assert.Empty(await db.ApplicationGrants.ToListAsync());
+        var store = new ApplicationGrantStore(db, TimeProvider.System);
+        Assert.NotNull(await store.ChangeAsync(user.Id, ApplicationGrant.PandaMadeAdmin, true, 0, "operator", default));
+        Task<int> Verify(object current) => ApplicationGrantAuditCommand.RunAsync(connection,
+            new StringReader(JsonSerializer.Serialize(new { baseline, current })), TextWriter.Null, verify: true);
+        Assert.Equal(0, await Verify(Snapshot(user.Id, 4)));
+        Assert.Equal(2, await Verify(Snapshot(user.Id, 5)));
+        Assert.NotNull(await store.ChangeAsync(user.Id, ApplicationGrant.PandaMadeAdmin, false, 1, "operator", default));
+        Assert.Contains("review-revocation", await Audit(Snapshot(user.Id, 4), 2));
+        Assert.Equal(2, await Verify(Snapshot(user.Id, 4)));
+    }
+
+    [PostgresFact]
     public async Task ConsoleAuditSeparatesLauncherAdmissionFromRolesAndRejectsSilentRoleLoss()
     {
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();

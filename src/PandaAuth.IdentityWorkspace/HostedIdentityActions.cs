@@ -62,9 +62,11 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         var input = await ReadAsync<GrantRequest>(context.Request, context.RequestAborted);
         if (input?.TargetId is not { } target || !ValidTarget(target) || target == binding.Subject ||
             input.Change is not { ExpectedVersion: >= 0,
-                ApplicationKey: PandaAuthAdminApi.AccountAdminApplication or PandaAuthAdminApi.IdentityAdminApplication or PandaAuthAdminApi.CloudConsoleApplication })
+                ApplicationKey: PandaAuthAdminApi.AccountAdminApplication or PandaAuthAdminApi.IdentityAdminApplication or
+                    PandaAuthAdminApi.CloudConsoleApplication or PandaAuthAdminApi.PandaMadeAdminApplication })
             return Results.BadRequest();
-        if (settings.GrantMigrationOnly && (input.Change.ApplicationKey == PandaAuthAdminApi.CloudConsoleApplication ||
+        if (settings.GrantMigrationOnly && (input.Change.ApplicationKey is PandaAuthAdminApi.CloudConsoleApplication or
+            PandaAuthAdminApi.PandaMadeAdminApplication ||
             input.Change is not { Enabled: true, ExpectedVersion: 0 }))
             return Results.StatusCode(403);
         return await BeginAsync(context, identity, binding, SetGrant, target, null, input.Change);

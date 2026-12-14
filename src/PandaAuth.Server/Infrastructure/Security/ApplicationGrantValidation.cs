@@ -12,7 +12,7 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
     internal const string VersionClaim = "panda_application_grant_version";
 
     internal static bool UsesIndependentAdmission(IConfiguration? config, string? client) =>
-        client is "panda-account-admin-web" or FirstPartyClients.CloudConsoleWeb &&
+        client is "panda-account-admin-web" or FirstPartyClients.CloudConsoleWeb or FirstPartyClients.PandamadeAdmin &&
         AccountAdmission.IsUnified(config) && AccountEmailLogin.Required(config, client) &&
         config!.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{Application(client)}");
 
@@ -65,6 +65,7 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
 
     private static string? Application(string? client) => client switch
     {
+        FirstPartyClients.PandamadeAdmin => ApplicationGrant.PandaMadeAdmin,
         FirstPartyClients.CloudConsoleWeb => ApplicationGrant.CloudConsole,
         PandaAuthAdminApi.ClientId => ApplicationGrant.IdentityAdmin,
         "panda-account-admin-web" => ApplicationGrant.AccountAdmin,
@@ -91,8 +92,8 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
         if (key is null) return versions.Length == 0;
         if (versions.Length == 0 && configuration?.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{key}") != true)
             return true;
-        // Console has no intermediate mode combining platform and application eligibility.
-        if (key == ApplicationGrant.CloudConsole && !UsesIndependentAdmission(configuration, client)) return false;
+        // Product clients cannot combine legacy eligibility with independent grants.
+        if (key is ApplicationGrant.CloudConsole or ApplicationGrant.PandaMadeAdmin && !UsesIndependentAdmission(configuration, client)) return false;
         if (source is not null && versions.Length != 1) return false;
         var current = await store.ReadAsync(subject, key, ct);
         if (!current.Enabled || current.Version <= 0) return false;

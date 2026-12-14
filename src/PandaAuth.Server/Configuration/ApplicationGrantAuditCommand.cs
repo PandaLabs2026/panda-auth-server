@@ -91,6 +91,70 @@ internal static class ApplicationGrantAuditCommand
         return true;
     }
 
+    // Only issuer-bound, enabled StaffGrants are exported by PandaMade. A StaffGrant
+    // remains necessary at the API even after admission is enforced independently.
+    private static async Task<int> PandaMadeAsync(NpgsqlConnection connection, NpgsqlTransaction tx,
+        JsonElement snapshot, JsonElement? baseline, TextWriter output)
+    {
+        const string application = ApplicationGrant.PandaMadeAdmin;
+        if (snapshot.EnumerateObject().Count() != 3 || snapshot.GetProperty("issuer").GetString() != Issuer)
+            throw new InvalidDataException();
+        var staff = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var entry in snapshot.GetProperty("staff").EnumerateObject())
+        {
+            var version = entry.Value.GetInt64();
+            if (version <= 0 || entry.Name.Length is 0 or > 200 ||
+                entry.Name.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_') ||
+                !staff.TryAdd(entry.Name, version)) throw new InvalidDataException();
+        }
+        var staffCount = staff.Count;
+        await using var query = new NpgsqlCommand("""
+            SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending"
+                AND NULLIF(btrim(u."Email"), '') IS NOT NULL AND u."Audience" = $2,
+                g."Version", COALESCE(g."Enabled", false)
+            FROM panda_users u
+            LEFT JOIN panda_application_grants g ON g."UserId" = u."Id" AND g."ApplicationKey" = $3
+            """, connection, tx);
+        query.Parameters.AddWithValue((int)UserStatus.Active);
+        query.Parameters.AddWithValue((int)AccountAudience.Platform);
+        query.Parameters.AddWithValue(application);
+        await using var reader = await query.ExecuteReaderAsync();
+        var differences = new List<Difference>();
+        var accounts = 0;
+        static string[] Permissions(long version) => version == 0 ? [] :
+            [FormattableString.Invariant($"staff:{version}")];
+        while (await reader.ReadAsync())
+        {
+            accounts++;
+            var id = reader.GetString(0);
+            var assigned = staff.Remove(id, out var staffVersion);
+            var existing = !reader.IsDBNull(2);
+            if (!assigned && !existing) continue;
+            var legacy = assigned && reader.GetBoolean(1);
+            var enabled = reader.GetBoolean(3);
+            var decision = (legacy, enabled) switch
+            {
+                (true, true) => "matched",
+                (true, false) when existing => "review-revocation",
+                (true, false) => "candidate",
+                (false, true) => "unexpected-grant",
+                _ when assigned => "review-ineligible",
+                _ => "revoked"
+            };
+            differences.Add(new(id, application, Permissions(staffVersion), legacy, enabled,
+                existing ? reader.GetInt64(2) : 0, decision));
+        }
+        foreach (var (id, version) in staff)
+            differences.Add(new(id, application, Permissions(version), false, false, 0, "unknown-subject"));
+        differences.Sort((a, b) => string.CompareOrdinal(a.Subject, b.Subject));
+        var review = differences.Count(row => row.Decision is not ("matched" or "revoked"));
+        var reconciled = baseline is { } before && before.GetProperty("application").GetString() == application &&
+            before.GetProperty("staffCount").GetInt32() == staffCount && Reconciled(before, accounts, differences);
+        await output.WriteLineAsync(JsonSerializer.Serialize(new { issuer = Issuer, application, staffCount,
+            accounts, review, differences, reconciled }));
+        return staffCount > 0 && accounts > 0 && review == 0 && (baseline is null || reconciled) ? 0 : 2;
+    }
+
     // Console entry was available to every eligible platform user. Roles govern
     // the operations inside the application, never eligibility for the launcher.
     private static async Task<int> ConsoleAsync(NpgsqlConnection connection, NpgsqlTransaction tx,
@@ -163,16 +227,18 @@ internal static class ApplicationGrantAuditCommand
             var root = document.RootElement;
             if (verify && root.EnumerateObject().Count() != 2) throw new InvalidDataException();
             var snapshot = verify ? root.GetProperty("current") : root;
-            var console = snapshot.TryGetProperty("application", out _);
-            if (verify && root.GetProperty("baseline").TryGetProperty("application", out _) != console)
+            var product = snapshot.TryGetProperty("application", out var application);
+            if (verify && root.GetProperty("baseline").TryGetProperty("application", out _) != product)
                 throw new InvalidDataException();
-            var operators = console ? null : Operators(snapshot.GetRawText());
+            var operators = product ? null : Operators(snapshot.GetRawText());
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
             await using var tx = await connection.BeginTransactionAsync();
             await using var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, tx);
             await readOnly.ExecuteNonQueryAsync();
-            if (console)
+            if (product && application.GetString() == ApplicationGrant.PandaMadeAdmin)
+                return await PandaMadeAsync(connection, tx, snapshot, verify ? root.GetProperty("baseline") : null, output);
+            if (product)
                 return await ConsoleAsync(connection, tx, snapshot, verify ? root.GetProperty("baseline") : null, output);
             await using var query = new NpgsqlCommand("""
                 SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending"

@@ -87,7 +87,12 @@ public sealed class HostedAdminActionTests
         Assert.False(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.CloudConsole, true, 0));
         config["Auth:ApplicationGrants:ManageCloudConsole"] = "true";
         Assert.True(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.CloudConsole, true, 0));
+        config["Auth:EmailLogin:PandaMadeAdminEnabled"] = "true";
+        Assert.False(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.PandaMadeAdmin, true, 0));
+        config["Auth:ApplicationGrants:ManagePandaMadeAdmin"] = "true";
+        Assert.True(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.PandaMadeAdmin, true, 0));
         config["Auth:Issuer"] = "https://tenant.example.test/";
+        Assert.False(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.PandaMadeAdmin, true, 0));
         Assert.False(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.CloudConsole, true, 0));
         Assert.Null(tickets.ReadForWorkspace(bearer, ticket));
         Assert.Null(tickets.Freeze(bearer, request));
