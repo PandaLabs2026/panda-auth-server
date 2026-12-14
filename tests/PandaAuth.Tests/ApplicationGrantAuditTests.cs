@@ -41,6 +41,48 @@ public sealed class ApplicationGrantAuditTests
     }
 
     [PostgresFact]
+    public async Task ConsoleAuditSeparatesLauncherAdmissionFromRolesAndRejectsSilentRoleLoss()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser { Audience = AccountAudience.Platform, Email = "cloud@example.test",
+            EmailConfirmed = true, UserName = "cloud", NormalizedUserName = "CLOUD" };
+        db.Users.Add(user);
+        var role = new PandaRole { Name = "admin", NormalizedName = "ADMIN" };
+        db.Roles.Add(role);
+        db.UserRoles.Add(new PandaUserRole { UserId = user.Id, RoleId = role.Id });
+        await db.SaveChangesAsync();
+        var connection = db.Database.GetConnectionString();
+        object Snapshot(params string[] roles) => new
+        {
+            issuer = ApplicationGrantAuditCommand.Issuer, application = "cloud-console", requiredRoles = roles
+        };
+        async Task<JsonElement> Audit(object snapshot)
+        {
+            var report = new StringWriter();
+            Assert.Equal(2, await ApplicationGrantAuditCommand.RunAsync(connection,
+                new StringReader(JsonSerializer.Serialize(snapshot)), report));
+            return JsonSerializer.Deserialize<JsonElement>(report.ToString());
+        }
+        var blocked = await Audit(Snapshot("admin", "cloud-admin"));
+        Assert.Equal("review-role-loss", blocked.GetProperty("differences")[0].GetProperty("Decision").GetString());
+        var baseline = await Audit(Snapshot("cloud-admin"));
+        Assert.Equal("candidate", baseline.GetProperty("differences")[0].GetProperty("Decision").GetString());
+        Assert.Empty(await db.ApplicationGrants.ToListAsync());
+        var store = new ApplicationGrantStore(db, TimeProvider.System);
+        Assert.NotNull(await store.ChangeAsync(user.Id, ApplicationGrant.CloudConsole, true, 0, "operator", default));
+        Task<int> Verify(object current) => ApplicationGrantAuditCommand.RunAsync(connection,
+            new StringReader(JsonSerializer.Serialize(new { baseline, current })), TextWriter.Null, verify: true);
+        Assert.Equal(0, await Verify(Snapshot("cloud-admin")));
+        Assert.Equal(2, await Verify(Snapshot("cloud-admin", "other")));
+        Assert.Equal(2, await Verify(Snapshot("admin", "cloud-admin")));
+        Assert.NotNull(await store.ChangeAsync(user.Id, ApplicationGrant.CloudConsole, false, 1, "operator", default));
+        Assert.Equal(2, await Verify(Snapshot("cloud-admin")));
+        Assert.Equal(2, await db.SecurityEvents.CountAsync());
+    }
+
+    [PostgresFact]
     public async Task ReconcileRequiresExactFirstGrantAndUnchangedBusinessPermissions()
     {
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();

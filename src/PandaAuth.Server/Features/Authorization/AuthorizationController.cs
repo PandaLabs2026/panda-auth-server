@@ -159,7 +159,7 @@ public sealed class AuthorizationController(
             return ChallengeLogin(request, loginAudience);
         }
 
-        var principal = await CreatePrincipalAsync(user, request.GetScopes(), authResult.Principal, audience: audience.Value, independent: independent, workspace: workspace);
+        var principal = await CreatePrincipalAsync(user, request.GetScopes(), authResult.Principal, audience: audience.Value, independent: independent, workspace: workspace, client: request.ClientId);
 
         if (!await HttpContext.RequestServices.GetRequiredService<ApplicationGrantValidation>()
                 .ValidateAsync(user.Id, request.ClientId, null, principal, HttpContext.RequestAborted, workspace))
@@ -281,7 +281,7 @@ public sealed class AuthorizationController(
             return InvalidGrant("授权票据无效或已过期。");
 
         var principal = await CreatePrincipalAsync(user, authResult.Principal!.GetScopes(), authResult.Principal,
-            Claims.AuthenticationTime, audience.Value, independent, workspace);
+            Claims.AuthenticationTime, audience.Value, independent, workspace, request.ClientId);
         if (!await HttpContext.RequestServices.GetRequiredService<ApplicationGrantValidation>()
                 .ValidateAsync(user.Id, request.ClientId, authResult.Principal, principal, HttpContext.RequestAborted))
             return InvalidGrant("应用授权已变更，请重新登录。");
@@ -406,9 +406,9 @@ public sealed class AuthorizationController(
         if (presenters.Contains(FirstPartyClients.CloudConsoleWeb, StringComparer.Ordinal) &&
             AccountEmailLogin.Required(config, FirstPartyClients.CloudConsoleWeb))
         {
-            if (presenters.Length != 1 || user.Audience != AccountAudience.Platform ||
+            if (presenters.Length != 1 || (!independent && user.Audience != AccountAudience.Platform) ||
                 !user.EmailConfirmed || user.EmailActivationPending || !AccountSecurityVersion.Matches(principal, user) ||
-                !AccountAdmission.MatchesPlatformVersion(user, principal))
+                (!independent && !AccountAdmission.MatchesPlatformVersion(user, principal)))
                 return UserinfoError(Errors.InvalidToken);
             // Do not refresh the Console's role set from a stale access token.
             var issuedRoles = principal.FindAll(Claims.Role).Select(c => c.Value).ToArray();
@@ -568,7 +568,7 @@ public sealed class AuthorizationController(
     // internal 而非 private：签发给 AT 的声明集合属对外契约（角色受 roles scope 约束），需要可测。
     internal async Task<ClaimsPrincipal> CreatePrincipalAsync(PandaUser user, ImmutableArray<string> scopes,
         ClaimsPrincipal? mfaSource = null, string authenticationTimeClaim = LoginSessionService.AuthenticatedAtClaim,
-        AccountAudience? audience = null, bool independent = false, bool workspace = false)
+        AccountAudience? audience = null, bool independent = false, bool workspace = false, string? client = null)
     {
         var context = audience ?? user.Audience;
         // Callers select only the validated login-cookie or OpenIddict-ticket claim, explicitly.
@@ -633,6 +633,10 @@ public sealed class AuthorizationController(
         if (workspace && scopes.Contains(Scopes.Roles) && scopes.Contains(PandaAuthAdminApi.Scope) &&
             (await userManager.GetRolesAsync(user)).Contains(PandaAuthRoles.Admin, StringComparer.OrdinalIgnoreCase))
             identity.AddClaim(new Claim(Claims.Role, PandaAuthRoles.Admin));
+        // Independent Console admission is not an identity-admin or arbitrary platform claim grant.
+        if (independent && client == FirstPartyClients.CloudConsoleWeb && scopes.Contains(Scopes.Roles) &&
+            (await userManager.GetRolesAsync(user)).Contains("cloud-admin", StringComparer.Ordinal))
+            identity.AddClaim(new Claim(Claims.Role, "cloud-admin"));
         if (context == AccountAudience.Platform && !independent)
         {
             if (scopes.Contains(Scopes.Roles))

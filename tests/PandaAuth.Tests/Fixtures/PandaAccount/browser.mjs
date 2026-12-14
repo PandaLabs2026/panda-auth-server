@@ -149,7 +149,7 @@ try {
       await clickLabel('开通记录');
       await rendered(platformSubject);
     }
-  } else if (journeyMode === 'grant-migration' || journeyMode === 'identity-admin' || journeyMode === 'personal-first') {
+  } else if (journeyMode === 'cloud-grant' || journeyMode === 'grant-migration' || journeyMode === 'identity-admin' || journeyMode === 'personal-first') {
     // The identity assertions use text and controls, not the appearance of web fonts.
     await command('Network.setBlockedURLs', { urls: ['*.woff2'] });
     await identityAdmin();
@@ -255,6 +255,8 @@ async function sharedOasis(oasisFirst) {
 
 async function identityAdmin(users = '/admin/identity/users') {
   const migration = journeyMode === 'grant-migration';
+  const cloud = journeyMode === 'cloud-grant';
+  const grantLabel = cloud ? '授予云控制台' : '授予业务运营';
   const loginOrigin = emailOnly ? origin : issuer;
   const personalFirst = journeyMode === 'personal-first';
   const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
@@ -284,14 +286,15 @@ async function identityAdmin(users = '/admin/identity/users') {
   })()`), 'identity authorization');
   await rendered('browser-role-target@example.test');
   if (emailOnly) {
-    await rendered('授予业务运营');
+    await rendered(grantLabel);
+    if (!cloud) assert.equal(await evaluate("document.body.innerText.includes('授予云控制台')"), false);
     assert.equal(await evaluate("document.body.innerText.includes('变更角色')"), false);
     if (migration) {
       assert.equal(await evaluate("/变更角色|授予身份管理|撤销业务运营/.test(document.body.innerText)"), false);
       for (const path of ['user-roles', 'client-secret'])
         assert.equal(await evaluate(`fetch('/admin/api/identity/actions/${path}', {method: 'POST'}).then(r => r.status)`), 404);
     } else assert.equal(await evaluate("document.body.innerText.includes('订单与权益')"), false);
-    await clickLabel('授予业务运营');
+    await clickLabel(grantLabel);
   } else {
     await waitFor(() => evaluate(`(() => {
       const row = [...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'));
@@ -309,7 +312,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   }
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} && location.pathname === '/account/security/admin-action' &&
     !document.querySelector('#action-confirm')?.hidden && document.querySelector('#action-confirm') !== null`), 'issuer action confirmation');
-  if (emailOnly) await rendered('授予业务运营准入权限');
+  if (emailOnly) await rendered(grantLabel + '准入权限');
   await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
   await fill('#action-password', password);
   await submit('#action-totp');
@@ -466,7 +469,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && ['grant-migration', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
+  const accountLogin = emailOnly && ['cloud-grant', 'grant-migration', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);

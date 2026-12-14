@@ -25,7 +25,7 @@ internal sealed class ApplicationGrantStore(PandaAuthDbContext db, TimeProvider 
     internal async Task<ApplicationGrantState?> ChangeAsync(string subject, string application, bool enabled,
         long expectedVersion, string actor, CancellationToken ct)
     {
-        if (application is not (ApplicationGrant.AccountAdmin or ApplicationGrant.IdentityAdmin) ||
+        if (application is not (ApplicationGrant.AccountAdmin or ApplicationGrant.IdentityAdmin or ApplicationGrant.CloudConsole) ||
             string.IsNullOrWhiteSpace(actor) || string.IsNullOrWhiteSpace(subject) ||
             actor == subject || expectedVersion < 0)
             throw new ArgumentException("Invalid grant change.");

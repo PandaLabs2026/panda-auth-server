@@ -162,7 +162,7 @@ public sealed class AdminUsersController(
                 Applications = applications[item.Id].Where(g => g.Enabled).Select(g => g.ApplicationKey)
                     .Order(StringComparer.Ordinal).ToArray(),
                 EditableGrantVersions = editable && actor != item.Id
-                    ? new[] { ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin }
+                    ? new[] { ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin, ApplicationGrant.CloudConsole }
                         .Where(key => CanChangeGrant(configuration, User, item.Id, key, true,
                             applications[item.Id].SingleOrDefault(g => g.ApplicationKey == key)?.Version ?? 0))
                         .ToDictionary(
@@ -507,6 +507,9 @@ public sealed class AdminUsersController(
         var migration = config.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly");
         var actions = config.GetValue<bool>("IdentityWorkspace:GrantActionsOnly");
         if (migration == actions) return false;
+        if (application == ApplicationGrant.CloudConsole &&
+            (!actions || !config.GetValue<bool>("Auth:ApplicationGrants:ManageCloudConsole") ||
+             !AccountEmailLogin.Required(config, FirstPartyClients.CloudConsoleWeb))) return false;
         if (ApplicationGrantValidation.IdentityEnabled(config, PandaAuthAdminApi.ClientId))
             return actions && ApplicationGrantValidation.IdentityTicket(actor);
         return migration &&
@@ -537,7 +540,7 @@ public sealed class AdminUsersController(
     {
         var actorId = User.FindFirstValue(Claims.Subject) ?? "";
         if (!MayManageGrants(actorId) || actorId == id) return StatusCode(StatusCodes.Status403Forbidden);
-        if (request?.ApplicationKey is not (ApplicationGrant.AccountAdmin or ApplicationGrant.IdentityAdmin) ||
+        if (request?.ApplicationKey is not (ApplicationGrant.AccountAdmin or ApplicationGrant.IdentityAdmin or ApplicationGrant.CloudConsole) ||
             request.Enabled is not { } enabled || request.ExpectedVersion is not { } version || version < 0)
             return BadRequest();
         if (!CanChangeGrant(configuration, User, id, request.ApplicationKey, enabled, version))

@@ -19,7 +19,7 @@ public sealed class UnifiedAccountAdmissionTests
     private const string PlatformClient = "unified-platform";
     private const string Scopes = "openid roles email offline_access";
 
-    private static Task<SecurityProtocolFixture> AccountFixtureAsync(string? product = null) =>
+    private static Task<SecurityProtocolFixture> AccountFixtureAsync(string? product = null, bool independentConsole = false) =>
         SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
         {
             [AccountAdmission.UnifiedConfigurationKey] = "true",
@@ -29,12 +29,58 @@ public sealed class UnifiedAccountAdmissionTests
             ["Auth:EmailLogin:BambooWebEnabled"] = (product == "bamboo-web").ToString(),
             ["Auth:EmailLogin:OasisSharedWebEnabled"] = (product == "oasis-shared-web").ToString(),
             ["Auth:EmailLogin:AccountAdminEnabled"] = "true",
+            ["Auth:ApplicationGrants:Enforce:cloud-console"] = independentConsole.ToString(),
             ["Auth:ApplicationGrants:AdminShell"] = "true",
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = "true",
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = "true",
             [LoginSessionService.AccountSsoKey] = "true",
             [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
         });
+
+    [PostgresFact]
+    public async Task ConsoleGrantIsIndependentOfPlatformAndAccountShellAndCannotReviveOldTokens()
+    {
+        const string console = "cloud-console-web";
+        const string me = "panda-account-web";
+        await using var fixture = await AccountFixtureAsync(console, independentConsole: true);
+        await fixture.RegisterClientAsync(console);
+        await fixture.RegisterClientAsync(me, publicClient: true);
+        await fixture.EnableTotpAsync();
+        using var scope = fixture.Host.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserService>();
+        var roles = scope.ServiceProvider.GetRequiredService<RoleService>();
+        var user = (await users.FindByIdAsync(fixture.UserId))!;
+        Assert.True((await roles.CreateAsync(new PandaRole { Name = "cloud-admin" })).Succeeded);
+        Assert.True((await users.AddToRoleAsync(user, "cloud-admin")).Succeeded);
+        var store = scope.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
+        Assert.NotNull(await store.ChangeAsync(user.Id, ApplicationGrant.IdentityAdmin, true, 0, "operator", default));
+        using var browser = fixture.Browser();
+        var personal = await fixture.IssueAsync(browser, me, Scopes, userName: "security-admin@example.test");
+        using var denied = await browser.GetAsync(AuthorizeUrl(console) + "&prompt=none");
+        Assert.Contains("error=access_denied", denied.Headers.Location!.OriginalString);
+
+        // The interactive login updated the concurrency stamp in its own request scope.
+        user = (await users.FindByIdAsync(fixture.UserId))!;
+        user.Audience = AccountAudience.Public;
+        user.PlatformAccessVersion++;
+        Assert.True((await users.UpdateAsync(user)).Succeeded);
+        Assert.NotNull(await store.ChangeAsync(user.Id, "cloud-console", true, 0, "operator", default));
+        var issued = await fixture.IssueAsync(browser, console, Scopes, silent: true);
+        var profile = await GetUserInfoAsync(browser, issued);
+        Assert.Equal("cloud-admin", Assert.Single(profile.GetProperty("role").EnumerateArray()).GetString());
+        Assert.False(profile.TryGetProperty("account_identity_access", out _));
+        Assert.NotNull(await store.ChangeAsync(user.Id, "cloud-console", false, 1, "operator", default));
+        using var check = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+        check.Headers.Authorization = Bearer(issued);
+        using var refused = await browser.SendAsync(check);
+        Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
+        Assert.NotNull(await store.ChangeAsync(user.Id, "cloud-console", true, 2, "operator", default));
+        using var refresh = await RefreshAsync(browser, console, issued);
+        Assert.Equal(HttpStatusCode.BadRequest, refresh.StatusCode);
+        Assert.Equal(user.Id, (await GetUserInfoAsync(browser, personal)).GetProperty("sub").GetString());
+        var current = await fixture.IssueAsync(browser, console, Scopes, silent: true);
+        Assert.Equal(user.Id, (await GetUserInfoAsync(browser, current)).GetProperty("sub").GetString());
+    }
 
     [PostgresTheory]
     [InlineData("bamboo-web", "panda-account-web")]

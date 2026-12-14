@@ -54,14 +54,14 @@ if [[ $# == 1 && ( $1 == identity-browser || $1 == oasis-browser ) ]]; then
     mkdir -p "$PANDA_ACCOUNT_ADMIN_ROOT/wwwroot/admin/ui"
     cp -R "$dist/." "$PANDA_ACCOUNT_ADMIN_ROOT/wwwroot/admin/ui/"
     discovered=$("$DOTNET_ROOT/dotnet" test "${joint[@]}" --list-tests)
-    for name in LegacyOperatorMigratesOnlyApprovedGrantThroughAccount PersonalLoginReusesSessionForIdentityAdminAndLogsOutBoth IdentityOnlyOperatorGrantsBusinessAccessThroughAccount IdentityRoleChangeUsesTheIssuerAndSurvivesBrowserReturn; do
+    for name in LegacyOperatorMigratesOnlyApprovedGrantThroughAccount PersonalLoginReusesSessionForIdentityAdminAndLogsOutBoth IdentityOnlyOperatorGrantsCloudAccessThroughAccount IdentityOnlyOperatorGrantsBusinessAccessThroughAccount IdentityRoleChangeUsesTheIssuerAndSurvivesBrowserReturn; do
         grep -Fq "PandaAccountBrowserJointTests.$name" <<< "$discovered" || {
             echo "Missing $name. Build the joint test project before running." >&2
             exit 1
         }
     done
     exec "$DOTNET_ROOT/dotnet" test "${joint[@]}" \
-        --filter 'FullyQualifiedName~LegacyOperatorMigratesOnlyApprovedGrantThroughAccount|FullyQualifiedName~PersonalLoginReusesSessionForIdentityAdminAndLogsOutBoth|FullyQualifiedName~IdentityOnlyOperatorGrantsBusinessAccessThroughAccount|FullyQualifiedName~IdentityRoleChangeUsesTheIssuerAndSurvivesBrowserReturn|FullyQualifiedName~LoginMfaChallengeTests|FullyQualifiedName~MfaOperationGrantTests|FullyQualifiedName~HostedAdminActionTests'
+        --filter 'FullyQualifiedName~LegacyOperatorMigratesOnlyApprovedGrantThroughAccount|FullyQualifiedName~PersonalLoginReusesSessionForIdentityAdminAndLogsOutBoth|FullyQualifiedName~IdentityOnlyOperatorGrantsCloudAccessThroughAccount|FullyQualifiedName~IdentityOnlyOperatorGrantsBusinessAccessThroughAccount|FullyQualifiedName~IdentityRoleChangeUsesTheIssuerAndSurvivesBrowserReturn|FullyQualifiedName~LoginMfaChallengeTests|FullyQualifiedName~MfaOperationGrantTests|FullyQualifiedName~HostedAdminActionTests'
 fi
 [[ $# == 0 ]]
 exec "$DOTNET_ROOT/dotnet" test tests/PandaAuth.Tests/PandaAuth.Tests.csproj --no-restore -m:1 \

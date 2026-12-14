@@ -82,6 +82,13 @@ public sealed class HostedAdminActionTests
         Assert.False(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.AccountAdmin, false, 1));
         config["IdentityWorkspace:GrantActionsOnly"] = "true";
         Assert.True(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.AccountAdmin, false, 1));
+        config["Auth:Issuer"] = "https://auth.pandacloud.cc/";
+        config["Auth:EmailLogin:CloudConsoleWebEnabled"] = "true";
+        Assert.False(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.CloudConsole, true, 0));
+        config["Auth:ApplicationGrants:ManageCloudConsole"] = "true";
+        Assert.True(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.CloudConsole, true, 0));
+        config["Auth:Issuer"] = "https://tenant.example.test/";
+        Assert.False(AdminUsersController.CanChangeGrant(config, bearer, "target", ApplicationGrant.CloudConsole, true, 0));
         Assert.Null(tickets.ReadForWorkspace(bearer, ticket));
         Assert.Null(tickets.Freeze(bearer, request));
         config["IdentityWorkspace:GrantMigrationOnly"] = "true";

@@ -76,6 +76,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true);
 
     [PostgresFact]
+    public Task IdentityOnlyOperatorGrantsCloudAccessThroughAccount() =>
+        RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, cloud: true);
+
+    [PostgresFact]
     public Task PersonalLoginReusesSessionForIdentityAdminAndLogsOutBoth() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, personalFirst: true);
 
@@ -83,7 +87,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task LegacyOperatorMigratesOnlyApprovedGrantThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, migration: true);
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false)
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false)
     {
         var oasisLogin = oasisFirst.HasValue;
         var independent = identityAdmin && emailOnly && !migration;
@@ -118,6 +122,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             ["Auth:Issuer"] = Issuer, ["Auth:HttpsRequired"] = "true",
             [AccountAdmission.UnifiedConfigurationKey] = unified.ToString(),
             ["Auth:EmailLogin:AccountAdminEnabled"] = (independent || migration).ToString(),
+            ["Auth:EmailLogin:CloudConsoleWebEnabled"] = cloud.ToString(),
+            ["Auth:ApplicationGrants:ManageCloudConsole"] = cloud.ToString(),
             ["IdentityWorkspace:GrantMigrationOnly"] = migration.ToString(),
             ["IdentityWorkspace:GrantActionsOnly"] = independent.ToString(),
             [$"Auth:ApplicationGrants:Migration:{ApplicationGrant.AccountAdmin}"] = migration ? candidate : "",
@@ -381,7 +387,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -398,10 +404,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             if (independent || migration)
             {
                 if (migration) Assert.Equal(1, await db.ApplicationGrants.CountAsync());
-                Assert.True(await db.ApplicationGrants.AnyAsync(g => g.UserId == roleTarget &&
-                    g.ApplicationKey == ApplicationGrant.AccountAdmin && g.Enabled && g.Version == 1));
+                var expectedApplication = cloud ? ApplicationGrant.CloudConsole : ApplicationGrant.AccountAdmin;
+                var granted = await db.ApplicationGrants.SingleAsync(g => g.UserId == roleTarget);
+                Assert.Equal(expectedApplication, granted.ApplicationKey);
+                Assert.True(granted.Enabled && granted.Version == 1);
+                Assert.Equal(OperatorSubject, granted.GrantedBy);
                 Assert.Equal(1, await db.SecurityEvents.CountAsync(e => e.UserId == roleTarget &&
-                    e.ActorUserId == OperatorSubject && e.EventType == "application.granted"));
+                    e.ActorUserId == OperatorSubject && e.TargetId == expectedApplication && e.EventType == "application.granted"));
                 Assert.False(await db.ApplicationGrants.AnyAsync(g => g.UserId == OperatorSubject &&
                     g.ApplicationKey == ApplicationGrant.AccountAdmin));
                 return;
@@ -527,7 +536,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud)
     {
         using var process = new Process
         {
@@ -541,7 +550,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    migration ? "grant-migration" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : hostedSecurity ? "hosted-security" : string.Empty,
+                    migration ? "grant-migration" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : hostedSecurity ? "hosted-security" : string.Empty,
                 },
             },
         };

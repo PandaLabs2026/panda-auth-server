@@ -87,7 +87,7 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
             if (!AdminUsersController.MayManageGrants(configuration, subject) ||
                 subject == request.TargetId || request.Roles is not null ||
                 request.Change is not { ExpectedVersion: >= 0,
-                    ApplicationKey: PandaAuthAdminApi.AccountAdminApplication or PandaAuthAdminApi.IdentityAdminApplication } ||
+                    ApplicationKey: PandaAuthAdminApi.AccountAdminApplication or PandaAuthAdminApi.IdentityAdminApplication or PandaAuthAdminApi.CloudConsoleApplication } ||
                 !AdminUsersController.CanChangeGrant(configuration, actor, request.TargetId,
                     request.Change.ApplicationKey, request.Change.Enabled, request.Change.ExpectedVersion))
                 return null;

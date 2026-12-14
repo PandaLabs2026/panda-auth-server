@@ -91,6 +91,68 @@ internal static class ApplicationGrantAuditCommand
         return true;
     }
 
+    // Console entry was available to every eligible platform user. Roles govern
+    // the operations inside the application, never eligibility for the launcher.
+    private static async Task<int> ConsoleAsync(NpgsqlConnection connection, NpgsqlTransaction tx,
+        JsonElement snapshot, JsonElement? baseline, TextWriter output)
+    {
+        if (snapshot.EnumerateObject().Count() != 3 || snapshot.GetProperty("issuer").GetString() != Issuer ||
+            snapshot.GetProperty("application").GetString() != ApplicationGrant.CloudConsole)
+            throw new InvalidDataException();
+        var roles = snapshot.GetProperty("requiredRoles").Deserialize<string[]>() ?? throw new InvalidDataException();
+        if (roles.Length is 0 or > 64 || roles.Any(r => string.IsNullOrWhiteSpace(r) || r.Length > 120 ||
+            r.Any(c => char.IsControl(c) || char.IsWhiteSpace(c))) || roles.Distinct(StringComparer.Ordinal).Count() != roles.Length)
+            throw new InvalidDataException();
+        Array.Sort(roles, StringComparer.Ordinal);
+        await using var query = new NpgsqlCommand("""
+            SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending"
+                AND NULLIF(btrim(u."Email"), '') IS NOT NULL, u."Audience" = $2,
+                g."Version", COALESCE(g."Enabled", false),
+                ARRAY(SELECT r."Name" FROM panda_user_roles ur JOIN panda_roles r ON r."Id" = ur."RoleId"
+                      WHERE ur."UserId" = u."Id" AND r."Name" = ANY($4))
+            FROM panda_users u
+            LEFT JOIN panda_application_grants g ON g."UserId" = u."Id" AND g."ApplicationKey" = $3
+            ORDER BY u."Id"
+            """, connection, tx);
+        query.Parameters.AddWithValue((int)UserStatus.Active);
+        query.Parameters.AddWithValue((int)AccountAudience.Platform);
+        query.Parameters.AddWithValue(ApplicationGrant.CloudConsole);
+        query.Parameters.AddWithValue(roles);
+        await using var reader = await query.ExecuteReaderAsync();
+        var differences = new List<Difference>();
+        var accounts = 0;
+        while (await reader.ReadAsync())
+        {
+            accounts++;
+            var platform = reader.GetBoolean(2);
+            var existing = !reader.IsDBNull(3);
+            if (!platform && !existing) continue;
+            var eligible = reader.GetBoolean(1) && platform;
+            var enabled = reader.GetBoolean(4);
+            var permissions = reader.GetFieldValue<string[]>(5).Order(StringComparer.Ordinal).ToArray();
+            var decision = (eligible, enabled) switch
+            {
+                (true, false) when existing => "review-revocation",
+                (true, _) when permissions.Any(r => r != "cloud-admin") => "review-role-loss",
+                (true, true) => "matched",
+                (true, false) => "candidate",
+                (false, true) => "unexpected-grant",
+                _ when !existing => "review-ineligible",
+                _ => "revoked"
+            };
+            differences.Add(new(reader.GetString(0), ApplicationGrant.CloudConsole, permissions,
+                eligible, enabled, existing ? reader.GetInt64(3) : 0, decision));
+        }
+        var review = differences.Count(row => row.Decision is not ("matched" or "revoked"));
+        var reconciled = baseline is { } before &&
+            before.GetProperty("application").GetString() == ApplicationGrant.CloudConsole &&
+            roles.SequenceEqual(before.GetProperty("requiredRoles").Deserialize<string[]>() ?? []) &&
+            Reconciled(before, accounts, differences);
+        await output.WriteLineAsync(JsonSerializer.Serialize(new { issuer = Issuer, application = ApplicationGrant.CloudConsole,
+            requiredRoles = roles, accounts, review, differences, reconciled }));
+        return accounts > 0 && review == 0 && (baseline is null || reconciled) ? 0 : 2;
+    }
+
     internal static async Task<int> RunAsync(string? connectionString, TextReader input, TextWriter output,
         bool verify = false)
     {
@@ -100,12 +162,18 @@ internal static class ApplicationGrantAuditCommand
             using var document = JsonDocument.Parse(await input.ReadToEndAsync(), new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = document.RootElement;
             if (verify && root.EnumerateObject().Count() != 2) throw new InvalidDataException();
-            var operators = Operators((verify ? root.GetProperty("current") : root).GetRawText());
+            var snapshot = verify ? root.GetProperty("current") : root;
+            var console = snapshot.TryGetProperty("application", out _);
+            if (verify && root.GetProperty("baseline").TryGetProperty("application", out _) != console)
+                throw new InvalidDataException();
+            var operators = console ? null : Operators(snapshot.GetRawText());
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
             await using var tx = await connection.BeginTransactionAsync();
             await using var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, tx);
             await readOnly.ExecuteNonQueryAsync();
+            if (console)
+                return await ConsoleAsync(connection, tx, snapshot, verify ? root.GetProperty("baseline") : null, output);
             await using var query = new NpgsqlCommand("""
                 SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending"
                     AND NULLIF(btrim(u."Email"), '') IS NOT NULL, u."Audience" = $2,
@@ -127,7 +195,7 @@ internal static class ApplicationGrantAuditCommand
                 users.Add(new(reader.GetString(0), reader.GetBoolean(1), reader.GetBoolean(2), reader.GetBoolean(3),
                     reader.IsDBNull(4) ? null : reader.GetInt64(4), reader.GetBoolean(5),
                     reader.IsDBNull(6) ? null : reader.GetInt64(6), reader.GetBoolean(7)));
-            var differences = Compare(users, operators);
+            var differences = Compare(users, operators!);
             var review = differences.Count(row => row.Decision is not ("matched" or "revoked"));
             if (verify)
             {

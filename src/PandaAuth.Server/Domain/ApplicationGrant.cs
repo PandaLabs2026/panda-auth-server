@@ -5,6 +5,7 @@ namespace PandaAuth.Server.Domain;
 internal sealed class ApplicationGrant
 {
     internal const string AccountAdmin = PandaAuthAdminApi.AccountAdminApplication;
+    internal const string CloudConsole = PandaAuthAdminApi.CloudConsoleApplication;
     internal const string IdentityAdmin = PandaAuthAdminApi.IdentityAdminApplication;
 
     public required string UserId { get; init; }

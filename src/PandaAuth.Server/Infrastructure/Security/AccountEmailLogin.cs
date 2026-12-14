@@ -40,7 +40,8 @@ internal static class AccountEmailLogin
     internal static bool ProtectsEmail(IConfiguration? configuration, PandaUser user) =>
         ((UsesEmail(configuration, AccountAudience.Public) || Required(configuration, "panda-account-web") ||
           Required(configuration, BambooWeb) || Required(configuration, DriveDesktop) ||
-          Required(configuration, OasisSharedWeb)) &&
+          Required(configuration, OasisSharedWeb) ||
+          ApplicationGrantValidation.UsesIndependentAdmission(configuration, FirstPartyClients.CloudConsoleWeb)) &&
             AccountAdmission.Allows(user, AccountAudience.Public, configuration)) ||
         (user.Audience == AccountAudience.Platform &&
             (UsesEmail(configuration, AccountAudience.Platform) || Required(configuration, "panda-account-admin-web") ||

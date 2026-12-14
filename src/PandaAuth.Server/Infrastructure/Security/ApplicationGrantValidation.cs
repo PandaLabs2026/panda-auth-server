@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Claims;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Shared;
 
 namespace PandaAuth.Server.Infrastructure.Security;
@@ -11,9 +12,9 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
     internal const string VersionClaim = "panda_application_grant_version";
 
     internal static bool UsesIndependentAdmission(IConfiguration? config, string? client) =>
-        client == "panda-account-admin-web" && AccountAdmission.IsUnified(config) &&
-        AccountEmailLogin.Required(config, client) &&
-        config?.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}") == true;
+        client is "panda-account-admin-web" or FirstPartyClients.CloudConsoleWeb &&
+        AccountAdmission.IsUnified(config) && AccountEmailLogin.Required(config, client) &&
+        config!.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{Application(client)}");
 
     internal static bool IdentityEnabled(IConfiguration? config, string? client) =>
         client == PandaAuthAdminApi.ClientId && UsesIndependentAdmission(config, "panda-account-admin-web") &&
@@ -27,7 +28,8 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
     internal static bool IdentityTicket(ClaimsPrincipal? source) =>
         source?.HasClaim(c => c.Type == VersionClaim && c.Value.StartsWith("workspace:", StringComparison.Ordinal)) == true;
 
-    internal bool UsesShell(string? client) => UsesIndependentAdmission(configuration, client) &&
+    internal bool UsesShell(string? client) =>
+        client == "panda-account-admin-web" && UsesIndependentAdmission(configuration, client) &&
         configuration!.GetValue<bool>("Auth:ApplicationGrants:AdminShell") &&
         configuration!.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}");
 
@@ -63,6 +65,7 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
 
     private static string? Application(string? client) => client switch
     {
+        FirstPartyClients.CloudConsoleWeb => ApplicationGrant.CloudConsole,
         PandaAuthAdminApi.ClientId => ApplicationGrant.IdentityAdmin,
         "panda-account-admin-web" => ApplicationGrant.AccountAdmin,
         _ => null
@@ -88,6 +91,8 @@ internal sealed class ApplicationGrantValidation(ApplicationGrantStore store, IC
         if (key is null) return versions.Length == 0;
         if (versions.Length == 0 && configuration?.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{key}") != true)
             return true;
+        // Console has no intermediate mode combining platform and application eligibility.
+        if (key == ApplicationGrant.CloudConsole && !UsesIndependentAdmission(configuration, client)) return false;
         if (source is not null && versions.Length != 1) return false;
         var current = await store.ReadAsync(subject, key, ct);
         if (!current.Enabled || current.Version <= 0) return false;

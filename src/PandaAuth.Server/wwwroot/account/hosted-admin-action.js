@@ -28,7 +28,7 @@
       if (!Object.hasOwn(names, detail.operation) || typeof detail.csrf !== "string") throw new Error();
       let name = names[detail.operation];
       if (detail.operation === "admin.users.set-application-grant") {
-        const apps = { "account-admin": "业务运营", "identity-admin": "身份管理" };
+        const apps = { "account-admin": "业务运营", "identity-admin": "身份管理", "cloud-console": "云控制台" };
         const change = detail.change;
         if (!change || !Object.hasOwn(apps, change.applicationKey) || typeof change.enabled !== "boolean") throw new Error();
         name = (change.enabled ? "授予" : "撤销") + apps[change.applicationKey] + "准入权限";
