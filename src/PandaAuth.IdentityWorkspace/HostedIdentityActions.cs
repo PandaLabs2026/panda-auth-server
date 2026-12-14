@@ -93,7 +93,8 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
 
         pending.Set(PendingKey(binding.Session), new Pending(state, ticket, operation, target, roles, change),
             TimeSpan.FromMinutes(5));
-        var location = new Uri(settings.Issuer, "/account/security/admin-action#ticket=" + ticket);
+        var origin = settings.GrantMigrationOnly ? settings.PublicOrigin : settings.Issuer;
+        var location = new Uri(origin, "/account/security/admin-action#ticket=" + ticket);
         return Results.Ok(new { location = location.AbsoluteUri });
     }
 

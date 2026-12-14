@@ -299,17 +299,20 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         gateway.Run(async context =>
         {
             var host = context.Request.Host.Host;
+            var loginHost = migration ? "account.pandacloud.cc" : "auth.pandacloud.cc";
+            if (migration && host == loginHost && context.Request.Path == "/login")
+                context.Request.Path = context.Request.Query["flow"] == "email" ? "/account/login/email" : "/account/login";
             if (host == "auth.pandacloud.cc" && context.Request.Path == "/__fixture/mail")
             {
                 await context.Response.WriteAsJsonAsync(new { proof = mail.Proof });
                 return;
             }
-            if (host == "auth.pandacloud.cc" && context.Request.Path == "/__fixture/operator")
+            if (host == loginHost && context.Request.Path == "/__fixture/operator")
             {
                 await context.Response.WriteAsJsonAsync(new { password = auth.AdminPassword });
                 return;
             }
-            if ((identityAdmin || organizations) && host == "auth.pandacloud.cc" && context.Request.Method == "GET"
+            if ((identityAdmin || organizations) && host == loginHost && context.Request.Method == "GET"
                 && context.Request.Path is var otpPath && (otpPath == "/__fixture/login-code" || otpPath == "/__fixture/action-code"))
             {
                 if (otpPath == "/__fixture/action-code") clock.Advance();
@@ -340,6 +343,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             var transport = host switch
             {
                 "auth.pandacloud.cc" => authTransport,
+                "account.pandacloud.cc" when migration && (context.Request.Path.StartsWithSegments("/account")
+                    || context.Request.Path.StartsWithSegments("/connect")) => authTransport,
 #if ORGANIZATION_JOINT
                 "oasis.pandacloud.cc" => oasisTransport,
 #endif
@@ -356,7 +361,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             }
             try
             {
-                await RelayAsync(context, transport);
+                await RelayAsync(context, transport, migration && host == loginHost);
                 journey.Enqueue($"{context.Request.Method} {host}{context.Request.Path} {context.Response.StatusCode}");
             }
             catch (Exception exception)
@@ -474,7 +479,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         Assert.True(adminStatus == 0, output.ToString());
     }
 
-    private static async Task RelayAsync(HttpContext context, HttpMessageInvoker transport)
+    private static async Task RelayAsync(HttpContext context, HttpMessageInvoker transport, bool accountLogin = false)
     {
         var inbound = context.Request;
         using var request = new HttpRequestMessage(new HttpMethod(inbound.Method),
@@ -496,6 +501,17 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
                 name.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
             context.Response.Headers[name] = value.ToArray();
+        }
+        if (accountLogin && response.Headers.Location is { IsAbsoluteUri: true } redirect &&
+            redirect.GetLeftPart(UriPartial.Authority) == Issuer.TrimEnd('/') &&
+            redirect.AbsolutePath is "/connect/authorize" or "/connect/logout")
+            context.Response.Headers.Location = redirect.PathAndQuery;
+        // Mirror the Account login upstream's Location rewrite without decoding OIDC state.
+        if (accountLogin && response.Headers.Location is { } location)
+        {
+            var local = new Uri(new Uri(AccountOrigin), location);
+            if (local.GetLeftPart(UriPartial.Authority) == AccountOrigin.TrimEnd('/') && local.AbsolutePath == "/account/login")
+                context.Response.Headers.Location = "/login" + local.Query;
         }
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }

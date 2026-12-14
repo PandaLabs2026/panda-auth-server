@@ -253,6 +253,7 @@ async function sharedOasis(oasisFirst) {
 
 async function identityAdmin(users = '/admin/identity/users') {
   const migration = journeyMode === 'grant-migration';
+  const loginOrigin = migration ? origin : issuer;
   const personalFirst = journeyMode === 'personal-first';
   const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
   const admin = origin + '/admin/challenge?returnUrl=' + encodeURIComponent(users);
@@ -261,7 +262,7 @@ async function identityAdmin(users = '/admin/identity/users') {
     fetch('/me/api/session').then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
     'personal session for the same subject');
   await command('Page.navigate', { url: personalFirst ? personal : admin });
-  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/login'`), 'issuer login');
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} && location.pathname === ${JSON.stringify(migration ? '/login' : '/account/login')}`), 'issuer login');
   const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
   await login(operatorLogin, password);
   await visible('input[name=Code]');
@@ -303,7 +304,7 @@ async function identityAdmin(users = '/admin/identity/users') {
     })()`), 'select role');
     await clickLabel('前往安全确认');
   }
-  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/security/admin-action' &&
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} && location.pathname === '/account/security/admin-action' &&
     !document.querySelector('#action-confirm')?.hidden && document.querySelector('#action-confirm') !== null`), 'issuer action confirmation');
   if (emailOnly) await rendered('授予业务运营准入权限');
   await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
@@ -461,7 +462,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  assert.equal(action, emailOnly ? loginPath + '/email' : loginPath);
+  assert.equal(action, journeyMode === 'grant-migration' ? '/login?flow=email' : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);
   await fill('input[name=Password]', password);
   await submit(credential);
