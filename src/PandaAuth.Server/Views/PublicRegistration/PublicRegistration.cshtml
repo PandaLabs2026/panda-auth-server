@@ -25,5 +25,7 @@ else
 
 @if (ViewData["LoginReturnUrl"] is string returnUrl)
 {
-    <p><a href="@Url.Action("PublicLogin", "Account", new { returnUrl })">已有账号？登录</a></p>
+    var login = BrowserLogin.IsAccount(Context.Request) && Url.IsLocalUrl(returnUrl)
+        ? returnUrl : Url.Action("PublicLogin", "Account", new { returnUrl });
+    <p><a href="@login">已有账号？登录</a></p>
 }

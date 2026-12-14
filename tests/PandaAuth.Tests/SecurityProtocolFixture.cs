@@ -150,7 +150,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
 
     internal async Task<JsonElement> IssueAsync(HttpClient browser, string clientId, string scopes = "openid roles offline_access",
         Func<Task>? beforeExchange = null, HttpStatusCode expected = HttpStatusCode.OK, Uri? callbackUri = null,
-        string userName = "security-admin", bool silent = false, bool publicClient = false)
+        string userName = "security-admin", bool silent = false, bool publicClient = false, HttpClient? tokenClient = null)
     {
         var redirectUri = callbackUri?.AbsoluteUri ?? "http://localhost/callback";
         var authorize = "/connect/authorize?client_id=" + Uri.EscapeDataString(clientId) +
@@ -175,7 +175,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         };
         if (!publicClient) fields["client_secret"] = Secret;
         using var exchange = new FormUrlEncodedContent(fields);
-        using var response = await browser.PostAsync("/connect/token", exchange);
+        using var response = await (tokenClient ?? browser).PostAsync("/connect/token", exchange);
         Assert.Equal(expected, response.StatusCode);
         using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         return result.RootElement.Clone();

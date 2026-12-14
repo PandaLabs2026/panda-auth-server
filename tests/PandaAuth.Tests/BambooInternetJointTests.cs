@@ -41,6 +41,7 @@ public sealed class BambooInternetJointTests
     private async Task RunJointAsync(bool unified, bool registrationOnly = false)
     {
         const string issuer = "https://auth.pandacloud.cc/";
+        const string accountOrigin = "https://account.pandacloud.cc/";
         const string bambooOrigin = "https://bamboo.pandacloud.cc";
         var client = unified ? "bamboo-web" : "bamboo-joint";
         const string me = "panda-account-web";
@@ -131,7 +132,7 @@ public sealed class BambooInternetJointTests
             if (registrationOnly)
             {
                 var workspace = await RegisterAsync(owner, ownerAuth, address);
-                var account = await auth.IssueAsync(ownerAuth, me, "openid email", silent: true);
+                var account = await auth.IssueAsync(ownerAuth, me, "openid email", silent: true, tokenClient: backchannel);
                 var token = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(account.GetProperty("id_token").GetString());
                 Assert.False(token.TryGetClaim(PandaAuthPublicRegistration.ResultClaim, out _));
                 var session = await owner.GetFromJsonAsync<JsonElement>("/api/internet/session");
@@ -143,7 +144,7 @@ public sealed class BambooInternetJointTests
             else if (unified)
             {
                 await SignInExistingAsync(ownerAuth);
-                var firstMe = await auth.IssueAsync(ownerAuth, me, "openid email", silent: true);
+                var firstMe = await auth.IssueAsync(ownerAuth, me, "openid email", silent: true, tokenClient: backchannel);
                 faults.Unavailable = true;
                 using var unavailable = await owner.GetAsync("/api/internet/session");
                 Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
@@ -161,7 +162,7 @@ public sealed class BambooInternetJointTests
 
                 using var userinfo = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
                 userinfo.Headers.Authorization = new("Bearer", firstMe.GetProperty("access_token").GetString());
-                using var refused = await ownerAuth.SendAsync(userinfo);
+                using var refused = await backchannel.SendAsync(userinfo);
                 Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
 
                 using var freshAuth = AuthClient(true);
@@ -172,7 +173,7 @@ public sealed class BambooInternetJointTests
                 Assert.Equal(auth.UserId, session.GetProperty("subject").GetString());
                 Assert.False(session.GetProperty("needsOpening").GetBoolean());
                 Assert.Single(session.GetProperty("workspaces").EnumerateArray());
-                var secondMe = await auth.IssueAsync(freshAuth, me, "openid email", silent: true);
+                var secondMe = await auth.IssueAsync(freshAuth, me, "openid email", silent: true, tokenClient: backchannel);
                 var hint = secondMe.GetProperty("id_token").GetString()!;
                 using var ended = await freshAuth.GetAsync("/connect/logout?client_id=" + me +
                     "&post_logout_redirect_uri=" + Uri.EscapeDataString(meLogout.AbsoluteUri) +
@@ -234,6 +235,8 @@ public sealed class BambooInternetJointTests
             {
                 using var challenge = await owner.GetAsync("/account/login");
                 Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
+                Assert.Equal((unified ? accountOrigin : issuer) + "connect/authorize",
+                    challenge.Headers.Location!.GetLeftPart(UriPartial.Path));
                 using var authorization = await authBrowser.GetAsync(challenge.Headers.Location);
                 Assert.Equal(HttpStatusCode.Redirect, authorization.StatusCode);
                 var loginUri = new Uri(authBrowser.BaseAddress!, authorization.Headers.Location!);
@@ -241,7 +244,7 @@ public sealed class BambooInternetJointTests
                 using var page = await authBrowser.GetAsync(loginUri);
                 page.EnsureSuccessStatusCode();
                 var html = await page.Content.ReadAsStringAsync();
-                Assert.Contains(@"action=""/account/login/email""", html, StringComparison.Ordinal);
+                Assert.Contains(@"action=""/login?flow=email""", html, StringComparison.Ordinal);
                 using var login = await authBrowser.PostAsync("/account/login/email", PublicRegistrationProtocolTests.Form(
                     ("Continuation", Field(html, "Continuation")), ("UserName", "security-admin@example.test"),
                     ("Password", auth.AdminPassword), ("__RequestVerificationToken", Field(html, "__RequestVerificationToken"))));
@@ -277,12 +280,16 @@ public sealed class BambooInternetJointTests
                 signup.Headers.Add("X-CSRF-TOKEN", token);
                 using var challenge = await browser.SendAsync(signup);
                 Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
+                Assert.Equal((unified ? accountOrigin : issuer) + "connect/authorize",
+                    challenge.Headers.Location!.GetLeftPart(UriPartial.Path));
                 using var authorization = await authBrowser.GetAsync(challenge.Headers.Location);
                 Assert.Equal(HttpStatusCode.Redirect, authorization.StatusCode);
                 using var registrationPage = await authBrowser.GetAsync(authorization.Headers.Location);
                 registrationPage.EnsureSuccessStatusCode();
                 var html = await registrationPage.Content.ReadAsStringAsync();
-                Assert.Contains("<title>Bamboo</title>", html, StringComparison.Ordinal);
+                Assert.Contains(unified ? "<title>Panda Account | Panda Labs</title>" : "<title>Bamboo</title>",
+                    html, StringComparison.Ordinal);
+                if (unified) Assert.Contains("href=\"/connect/authorize?", html, StringComparison.Ordinal);
                 Assert.DoesNotContain("/account/brand/pandaauth-logo-horizontal.png", html, StringComparison.Ordinal);
                 using var sent = await authBrowser.PostAsync("/account/public/register/send", PublicRegistrationProtocolTests.Form(
                     ("Intent", Field(html, "Intent")), ("Email", address),
@@ -312,7 +319,7 @@ public sealed class BambooInternetJointTests
 
         HttpClient AuthClient(bool cookies) => auth.Host.CreateClient(new WebApplicationFactoryClientOptions
         {
-            BaseAddress = new Uri(issuer), HandleCookies = cookies, AllowAutoRedirect = false,
+            BaseAddress = new Uri(cookies && unified ? accountOrigin : issuer), HandleCookies = cookies, AllowAutoRedirect = false,
         });
     }
 
