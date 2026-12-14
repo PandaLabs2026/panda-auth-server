@@ -165,15 +165,21 @@ public sealed class HostedAdminActionTests
     }
 
     [PostgresTheory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    public async Task IssuerLoginAndMfaAuthorizeOneAuditedChange(bool rotation, bool application)
+    [InlineData(false, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(false, true, true, false)]
+    [InlineData(false, true, true, true)]
+    [InlineData(true, false, false, false)]
+    public async Task IssuerLoginAndMfaAuthorizeOneAuditedChange(bool rotation, bool application, bool migration, bool identity)
     {
         var clock = new ProtocolClock();
         var actorId = Guid.NewGuid().ToString("N");
+        var target = new PandaUser { UserName = "hosted-role-target", Email = "hosted-role-target@example.test",
+            EmailConfirmed = true, Audience = migration ? AccountAudience.Platform : AccountAudience.Public };
+        var enforce = application && !migration;
         var callback = application ? new Uri(AccountIdentityCallbackRegistrationCommand.LoginCallback) : null;
-        var change = application ? new AdminApplicationChange(ApplicationGrant.AccountAdmin, true, 0) : null;
+        var key = identity ? ApplicationGrant.IdentityAdmin : ApplicationGrant.AccountAdmin;
+        var change = application ? new AdminApplicationChange(key, true, 0) : null;
         await using var fixture = await SecurityProtocolFixture.CreateAsync(
             services =>
             {
@@ -185,19 +191,19 @@ public sealed class HostedAdminActionTests
                 ["IdentityWorkspace:ActionChannelSecret"] = Secret,
                 [AccountAdmission.UnifiedConfigurationKey] = application.ToString(),
                 ["Auth:EmailLogin:AccountAdminEnabled"] = application.ToString(),
-                ["Auth:ApplicationGrants:AdminShell"] = application.ToString(),
+                ["Auth:ApplicationGrants:AdminShell"] = enforce.ToString(),
+                [$"Auth:ApplicationGrants:Migration:{key}"] = migration ? target.Id : "",
                 ["Auth:ApplicationGrants:Operators"] = actorId,
-                [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = application.ToString(),
-                [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = application.ToString(),
+                [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = enforce.ToString(),
+                [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = enforce.ToString(),
             }, userId: actorId);
         await fixture.EnableTotpAsync();
         await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience, callback);
         const string clientId = "hosted-rotation-target";
-        var target = new PandaUser { UserName = "hosted-role-target", Email = "hosted-role-target@example.test", EmailConfirmed = true };
         using (var setup = fixture.Host.Services.CreateScope())
         {
             var users = setup.ServiceProvider.GetRequiredService<UserService>();
-            if (application)
+            if (enforce)
             {
                 var store = setup.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
                 Assert.NotNull(await store.ChangeAsync(actorId, ApplicationGrant.IdentityAdmin, true, 0, "bootstrap", default));
@@ -205,13 +211,14 @@ public sealed class HostedAdminActionTests
             var roles = setup.ServiceProvider.GetRequiredService<RoleService>();
             Assert.True((await roles.CreateAsync(new PandaRole { Name = "reader" })).Succeeded);
             Assert.True((await users.CreateAsync(target, fixture.AdminPassword)).Succeeded);
+            if (identity) Assert.True((await users.AddToRoleAsync(target, PandaUser.AdminRole)).Succeeded);
         }
         if (rotation) await fixture.RegisterClientAsync(clientId);
         var operation = application ? MfaOperations.AdminSetApplicationGrant : rotation ? MfaOperations.AdminRotateSecret : MfaOperations.AdminUpdateRoles;
         var targetId = rotation ? clientId : target.Id;
         using var browser = fixture.Browser();
         var credentials = await fixture.IssueAsync(browser, PandaAuthAdminApi.ClientId, "openid roles " + PandaAuthAdminApi.Scope,
-            callbackUri: callback, userName: application ? "security-admin@example.test" : "security-admin");
+            callbackUri: callback, userName: enforce ? "security-admin@example.test" : "security-admin");
         // The sign-in consumed the first TOTP. Confirm using a later authenticator step.
         clock.Advance();
         using var workspace = fixture.Browser();
@@ -263,7 +270,7 @@ public sealed class HostedAdminActionTests
             Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
             await using var persisted = fixture.Context();
             Assert.True(await persisted.ApplicationGrants.AnyAsync(g => g.UserId == target.Id &&
-                g.ApplicationKey == ApplicationGrant.AccountAdmin && g.Enabled && g.Version == 1));
+                g.ApplicationKey == key && g.Enabled && g.Version == 1));
             Assert.Equal(1, await persisted.SecurityEvents.CountAsync(e => e.UserId == target.Id &&
                 e.ActorUserId == actorId && e.EventType == "application.granted"));
             return;

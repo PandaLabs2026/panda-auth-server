@@ -80,6 +80,15 @@ public class AdminUsersControllerTests
             await controller.SetApplicationGrant("actor-1", request, default)).StatusCode);
         Assert.IsType<BadRequestResult>(
             await controller.SetApplicationGrant("target", request with { ExpectedVersion = -1 }, default));
+        config[AccountAdmission.UnifiedConfigurationKey] = "true";
+        config["Auth:EmailLogin:AccountAdminEnabled"] = "true";
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+            await controller.SetApplicationGrant("target", request, default)).StatusCode);
+        config[$"Auth:ApplicationGrants:Migration:{ApplicationGrant.IdentityAdmin}"] = "target";
+        foreach (var denied in new[] { request with { Enabled = false }, request with { ExpectedVersion = 1 },
+                     request with { ApplicationKey = ApplicationGrant.AccountAdmin } })
+            Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+                await controller.SetApplicationGrant("target", denied, default)).StatusCode);
         var challenge = Assert.IsType<ObjectResult>(await controller.SetApplicationGrant("target", request, default));
         Assert.Equal(403, challenge.StatusCode);
         var payload = System.Text.Json.JsonSerializer.SerializeToElement(challenge.Value);

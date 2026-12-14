@@ -147,7 +147,7 @@ public sealed class AdminUsersController(
         {
             var ids = items.Select(item => item.Id).ToArray();
             var actor = User.FindFirstValue(Claims.Subject) ?? "";
-            var editable = MayManageGrants(actor) && ApplicationGrantValidation.IdentityTicket(User);
+            var editable = MayManageGrants(actor);
             var assignments = await db.ApplicationGrants.AsNoTracking()
                 .Where(g => ids.Contains(g.UserId) && g.Version > 0)
                 .Select(g => new { g.UserId, g.ApplicationKey, g.Enabled, g.Version }).ToListAsync(cancellationToken);
@@ -162,7 +162,10 @@ public sealed class AdminUsersController(
                 Applications = applications[item.Id].Where(g => g.Enabled).Select(g => g.ApplicationKey)
                     .Order(StringComparer.Ordinal).ToArray(),
                 EditableGrantVersions = editable && actor != item.Id
-                    ? new[] { ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin }.ToDictionary(
+                    ? new[] { ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin }
+                        .Where(key => CanChangeGrant(configuration, User, item.Id, key, true,
+                            applications[item.Id].SingleOrDefault(g => g.ApplicationKey == key)?.Version ?? 0))
+                        .ToDictionary(
                         key => key, key => applications[item.Id].SingleOrDefault(g => g.ApplicationKey == key)?.Version ?? 0)
                     : null,
                 IdentityRoles = roles[item.Id].Order(StringComparer.Ordinal).ToArray(),
@@ -494,6 +497,23 @@ public sealed class AdminUsersController(
             StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
             .Contains(actor, StringComparer.Ordinal) == true;
 
+    // Before cutover, permit only individually approved first grants. Legacy
+    // tokens must never manage grants after independent admission starts.
+    internal static bool CanChangeGrant(IConfiguration? config, System.Security.Claims.ClaimsPrincipal actor,
+        string target, string application, bool enabled, long version)
+    {
+        if (ApplicationGrantValidation.IdentityEnabled(config, PandaAuthAdminApi.ClientId))
+            return ApplicationGrantValidation.IdentityTicket(actor);
+        return config is not null && enabled && version == 0 && AccountAdmission.IsUnified(config) &&
+            AccountEmailLogin.Required(config, "panda-account-admin-web") &&
+            !actor.HasClaim(c => c.Type == ApplicationGrantValidation.VersionClaim) &&
+            !config.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}") &&
+            !config.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}") &&
+            config[$"Auth:ApplicationGrants:Migration:{application}"]?.Split(',',
+                StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                .Contains(target, StringComparer.Ordinal) == true;
+    }
+
     [HttpGet("~" + PandaAuthAdminApi.UserApplicationGrantsTemplate)]
     public async Task<IActionResult> GetApplicationGrants(string id, CancellationToken ct)
     {
@@ -514,6 +534,8 @@ public sealed class AdminUsersController(
         if (request?.ApplicationKey is not (ApplicationGrant.AccountAdmin or ApplicationGrant.IdentityAdmin) ||
             request.Enabled is not { } enabled || request.ExpectedVersion is not { } version || version < 0)
             return BadRequest();
+        if (!CanChangeGrant(configuration, User, id, request.ApplicationKey, enabled, version))
+            return StatusCode(StatusCodes.Status403Forbidden);
         var parameters = new Dictionary<string, string?>
         {
             ["applicationKey"] = request.ApplicationKey,
@@ -533,6 +555,15 @@ public sealed class AdminUsersController(
                 HttpContext.RequestServices.GetRequiredService<AccountAdmission>(), ct) ||
             !(await userManager.GetRolesAsync(actor)).Contains(PandaUser.AdminRole, StringComparer.OrdinalIgnoreCase))
             return StatusCode(StatusCodes.Status403Forbidden);
+        if (!ApplicationGrantValidation.IdentityTicket(User))
+        {
+            var target = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == id, ct);
+            if (target is not { Audience: AccountAudience.Platform } ||
+                !CanChangeGrant(configuration, User, id, request.ApplicationKey, enabled, version) ||
+                (request.ApplicationKey == ApplicationGrant.IdentityAdmin &&
+                    !(await userManager.GetRolesAsync(target)).Contains(PandaUser.AdminRole, StringComparer.OrdinalIgnoreCase)))
+                return StatusCode(StatusCodes.Status403Forbidden);
+        }
         var store = HttpContext.RequestServices.GetRequiredService<ApplicationGrantStore>();
         var state = await store.ChangeAsync(id, request.ApplicationKey, enabled, version, actorId, ct);
         if (state is null) return Conflict();
