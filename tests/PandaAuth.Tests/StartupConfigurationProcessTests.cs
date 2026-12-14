@@ -142,6 +142,49 @@ public sealed class StartupConfigurationProcessTests
     }
 
     [PostgresFact]
+    public async Task AccountRolloutMigration_PreservesSubjectsAndRevocationsWithoutSeeding()
+    {
+        await using var database = await AuthQualityPostgresFixture.CreateAsync(migrate: false);
+        using var scope = database.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        await db.GetService<IMigrator>().MigrateAsync("20261210174043_AddEmailActivationPending");
+        var existing = new PandaUser { Audience = AccountAudience.Platform, PasswordHash = "unchanged" };
+        var ordinary = new PandaUser();
+        db.Users.AddRange(existing, ordinary);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        // Before R1 the database still defaults omitted values to platform access.
+        Assert.Equal(AccountAudience.Public, (await db.Users.SingleAsync(x => x.Id == ordinary.Id)).Audience);
+
+        await using var process = new ProcessFixture();
+        process.Environment["ConnectionStrings__Migration"] = db.Database.GetConnectionString()!;
+        process.Environment["Auth__Seed__Enabled"] = "false";
+        Assert.Equal(0, (await process.RunAsync(["--migrate"])).Code);
+        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        Assert.Empty(await db.ApplicationGrants.ToListAsync());
+        Assert.Empty(await db.AccountBrowserSessions.ToListAsync());
+        Assert.Equal(1, await db.Database.ExecuteSqlInterpolatedAsync(
+            $"UPDATE panda_users SET \"Audience\" = DEFAULT WHERE \"Id\" = {ordinary.Id}"));
+        var grant = new ApplicationGrant { UserId = existing.Id, ApplicationKey = ApplicationGrant.AccountAdmin };
+        grant.Change(true, "operator", DateTimeOffset.UtcNow);
+        grant.Change(false, "operator", DateTimeOffset.UtcNow);
+        db.ApplicationGrants.Add(grant);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        Assert.Equal(0, (await process.RunAsync(["--migrate"])).Code);
+        Assert.Equal(2, await db.Users.CountAsync());
+        var preserved = await db.Users.SingleAsync(x => x.Id == existing.Id);
+        Assert.Equal(AccountAudience.Platform, preserved.Audience);
+        Assert.Equal("unchanged", preserved.PasswordHash);
+        Assert.Equal(AccountAudience.Public, (await db.Users.SingleAsync(x => x.Id == ordinary.Id)).Audience);
+        var revoked = await db.ApplicationGrants.SingleAsync();
+        Assert.False(revoked.Enabled);
+        Assert.Equal(2, revoked.Version);
+        Assert.Equal("operator", revoked.RevokedBy);
+    }
+
+    [PostgresFact]
     public async Task SecurityState_ReportsActualSchema_WithoutSeedingOrCreatingKeys()
     {
         await using var database = await AuthQualityPostgresFixture.CreateAsync(migrate: false);

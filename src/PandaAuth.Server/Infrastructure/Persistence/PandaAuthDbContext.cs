@@ -119,7 +119,8 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
         {
             entity.ToTable("panda_users", table =>
                 table.HasCheckConstraint("CK_panda_users_audience", "\"Audience\" IN (0, 1)"));
-            entity.Property(x => x.Audience).HasDefaultValue(AccountAudience.Public).HasSentinel(AccountAudience.Public);
+            // Always send both account values. Pre-R1 databases default an omitted value to Platform.
+            entity.Property(x => x.Audience).HasDefaultValue(AccountAudience.Public).ValueGeneratedNever();
             entity.Property(x => x.EmailActivationPending).HasDefaultValue(false);
             entity.HasKey(x => x.Id);
             entity.Property(x => x.UserName).HasMaxLength(256);

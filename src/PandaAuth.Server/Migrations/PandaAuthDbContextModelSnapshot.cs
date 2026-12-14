@@ -747,7 +747,6 @@ namespace PandaAuth.Server.Migrations
                         .HasColumnType("integer");
 
                     b.Property<int>("Audience")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("integer")
                         .HasDefaultValue(1);
 
