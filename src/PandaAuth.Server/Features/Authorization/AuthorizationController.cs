@@ -403,6 +403,19 @@ public sealed class AuthorizationController(
              !await HttpContext.RequestServices.GetRequiredService<AccountAdmission>()
                  .AllowsTokenAsync(user, principal, HttpContext.RequestAborted)))
             return UserinfoError(Errors.InvalidToken);
+        if (presenters.Contains(FirstPartyClients.CloudConsoleWeb, StringComparer.Ordinal) &&
+            AccountEmailLogin.Required(config, FirstPartyClients.CloudConsoleWeb))
+        {
+            if (presenters.Length != 1 || user.Audience != AccountAudience.Platform ||
+                !user.EmailConfirmed || user.EmailActivationPending || !AccountSecurityVersion.Matches(principal, user) ||
+                !AccountAdmission.MatchesPlatformVersion(user, principal))
+                return UserinfoError(Errors.InvalidToken);
+            // Do not refresh the Console's role set from a stale access token.
+            var issuedRoles = principal.FindAll(Claims.Role).Select(c => c.Value).ToArray();
+            if (issuedRoles.Length > 0 &&
+                issuedRoles.Except(await userManager.GetRolesAsync(user), StringComparer.Ordinal).Any())
+                return UserinfoError(Errors.InvalidToken);
+        }
         var currentEmailClient = presenters.Any(presenter =>
             IncludesClient(config?["Profile:CurrentVerifiedEmailClients"], presenter));
         if ((currentEmailClient || presenters.Contains(FirstPartyClients.OasisWeb, StringComparer.Ordinal))
@@ -515,7 +528,7 @@ public sealed class AuthorizationController(
                     .RevokeAsync(PandaAuthSessionApi.SsoPartition, hintedSid!, HttpContext.RequestAborted);
                 // A redirect alone does not prove that shared logout was enabled.
                 if (HttpMethods.IsPost(Request.Method) && (request.ClientId == "panda-account-admin-web" ||
-                    (request.ClientId is AccountEmailLogin.BambooWeb or AccountEmailLogin.OasisSharedWeb &&
+                    (request.ClientId is AccountEmailLogin.BambooWeb or AccountEmailLogin.OasisSharedWeb or FirstPartyClients.CloudConsoleWeb &&
                      signInManager.AccountSsoEnabled &&
                      AccountEmailLogin.Required(HttpContext.RequestServices.GetService<IConfiguration>(), request.ClientId))))
                     Response.Headers["X-Panda-Sso-Revoked"] = "1";

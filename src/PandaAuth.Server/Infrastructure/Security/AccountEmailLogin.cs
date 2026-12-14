@@ -1,4 +1,5 @@
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Infrastructure.Persistence;
 
 namespace PandaAuth.Server.Infrastructure.Security;
 
@@ -21,6 +22,8 @@ internal static class AccountEmailLogin
     {
         "panda-account-web" => configuration?.GetValue<bool>("Auth:EmailLogin:AccountWebEnabled") == true,
         "panda-account-admin-web" => configuration?.GetValue<bool>("Auth:EmailLogin:AccountAdminEnabled") == true,
+        FirstPartyClients.CloudConsoleWeb => configuration?["Auth:Issuer"] == "https://auth.pandacloud.cc/" &&
+            configuration.GetValue<bool>("Auth:EmailLogin:CloudConsoleWebEnabled"),
         OasisSharedWeb => configuration?.GetValue<bool>("Auth:EmailLogin:OasisSharedWebEnabled") == true,
         DriveDesktop => configuration?.GetValue<bool>("Auth:EmailLogin:DriveDesktopEnabled") == true,
         BambooWeb => configuration?.GetValue<bool>("Auth:EmailLogin:BambooWebEnabled") == true,
@@ -40,7 +43,8 @@ internal static class AccountEmailLogin
           Required(configuration, OasisSharedWeb)) &&
             AccountAdmission.Allows(user, AccountAudience.Public, configuration)) ||
         (user.Audience == AccountAudience.Platform &&
-            (UsesEmail(configuration, AccountAudience.Platform) || Required(configuration, "panda-account-admin-web") || NativeClients(configuration).Length > 0));
+            (UsesEmail(configuration, AccountAudience.Platform) || Required(configuration, "panda-account-admin-web") ||
+             Required(configuration, FirstPartyClients.CloudConsoleWeb) || NativeClients(configuration).Length > 0));
 
     // Existing database versions require a unique username even for accounts created in email mode.
     internal static string CompatibilityUserName(PandaUser user) => "account-" + user.Id;

@@ -103,10 +103,23 @@ public class AccountLoginTimingTests
     }
 
     [Theory]
+    [InlineData(null)]
+    [InlineData("https://t0000-auth.pandacloud.cc/")]
+    [InlineData("https://auth.pandacloud.cc.invalid/")]
+    public void CloudEmailLoginIsRestrictedToTheInternetIssuer(string? issuer)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config["Auth:Issuer"] = issuer;
+        config["Auth:EmailLogin:CloudConsoleWebEnabled"] = "true";
+        Assert.False(AccountEmailLogin.Required(config, FirstPartyClients.CloudConsoleWeb));
+    }
+
+    [Theory]
     [InlineData("panda-account-web", "AccountWebEnabled", AccountAudience.Public)]
     [InlineData("oasis-shared-web", "OasisSharedWebEnabled", AccountAudience.Public)]
     [InlineData("panda-drive-desktop", "DriveDesktopEnabled", AccountAudience.Public)]
     [InlineData("bamboo-web", "BambooWebEnabled", AccountAudience.Public)]
+    [InlineData("cloud-console-web", "CloudConsoleWebEnabled", AccountAudience.Platform)]
     [InlineData("panda-account-admin-web", "AccountAdminEnabled", AccountAudience.Platform)]
     public async Task AccountEmailChallenge_BindsClientAndReturnUrlAndNeverFallsBack(
         string clientId, string setting, AccountAudience audience)
@@ -114,6 +127,7 @@ public class AccountLoginTimingTests
         var hasher = new RecordingPasswordHasher();
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
+            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
             ["Auth:EmailLogin:" + setting] = "true",
         }).Build();
         using var provider = TestUserStoreHost.Create(passwordHasher: hasher, configuration: configuration);
@@ -124,7 +138,7 @@ public class AccountLoginTimingTests
         Assert.False(AccountEmailLogin.UsesEmail(configuration, audience));
         foreach (var client in new[] { "panda-account-web", "panda-account-admin-web", "bamboo-web", "bamboo-web-other",
                      "panda-drive-desktop", "panda-drive-desktop-other", "oasis-shared-web",
-                     "oasis-web", "oasis-shared-web-other" })
+                     "oasis-web", "oasis-shared-web-other", "cloud-console-web", "cloud-console-web-other", "fleet-admin-web" })
             Assert.Equal(client == clientId, AccountEmailLogin.Required(configuration, client));
         Assert.True(AccountEmailLogin.ProtectsEmail(configuration, user));
         Assert.False(AccountEmailLogin.Satisfied(configuration, clientId, null, user));

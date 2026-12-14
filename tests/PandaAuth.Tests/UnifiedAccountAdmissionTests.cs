@@ -23,6 +23,8 @@ public sealed class UnifiedAccountAdmissionTests
         SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
         {
             [AccountAdmission.UnifiedConfigurationKey] = "true",
+            ["Auth:Issuer"] = product == "cloud-console-web" ? "https://auth.pandacloud.cc/" : "http://localhost/",
+            ["Auth:EmailLogin:CloudConsoleWebEnabled"] = (product == "cloud-console-web").ToString(),
             ["Auth:EmailLogin:AccountWebEnabled"] = "true",
             ["Auth:EmailLogin:BambooWebEnabled"] = (product == "bamboo-web").ToString(),
             ["Auth:EmailLogin:OasisSharedWebEnabled"] = (product == "oasis-shared-web").ToString(),
@@ -46,12 +48,44 @@ public sealed class UnifiedAccountAdmissionTests
     public Task OasisSharedWebReusesAccountAndRevokesOnlyLinkedSession(string first, string second) =>
         VerifySharedSessionAsync("oasis-shared-web", first, second);
 
+    [PostgresTheory]
+    [InlineData("cloud-console-web", "panda-account-web")]
+    [InlineData("panda-account-web", "cloud-console-web")]
+    public Task CloudConsoleSharesLoginAndLogoutButNotRoleDisclosure(string first, string second) =>
+        VerifySharedSessionAsync("cloud-console-web", first, second);
+
+    [PostgresFact]
+    public async Task LosingConsoleEligibilityRejectsOldBearerWithoutRevokingPersonalAccess()
+    {
+        const string console = "cloud-console-web";
+        const string me = "panda-account-web";
+        await using var fixture = await AccountFixtureAsync(console);
+        await fixture.RegisterClientAsync(console);
+        await fixture.RegisterClientAsync(me, publicClient: true);
+        await fixture.EnableTotpAsync();
+        using var browser = fixture.Browser();
+        var admin = await fixture.IssueAsync(browser, console, Scopes, userName: "security-admin@example.test");
+        var personal = await fixture.IssueAsync(browser, me, Scopes, silent: true);
+        await using var db = fixture.Context();
+        var user = await db.Users.SingleAsync(u => u.Id == fixture.UserId);
+        user.Audience = AccountAudience.Public;
+        user.PlatformAccessVersion++;
+        await db.SaveChangesAsync();
+        using var check = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+        check.Headers.Authorization = Bearer(admin);
+        using var refused = await browser.SendAsync(check);
+        Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
+        using var refresh = await RefreshAsync(browser, console, admin);
+        Assert.Equal(HttpStatusCode.BadRequest, refresh.StatusCode);
+        Assert.Equal(fixture.UserId, (await GetUserInfoAsync(browser, personal)).GetProperty("sub").GetString());
+    }
+
     private static async Task VerifySharedSessionAsync(string product, string first, string second)
     {
         await using var fixture = await AccountFixtureAsync(product);
         var logout = new Uri(product == "oasis-shared-web" ? "https://oasis.example/" : "http://localhost/logout");
         foreach (var client in new[] { first, second })
-            await fixture.RegisterClientAsync(client, publicClient: true, logoutUri: logout);
+            await fixture.RegisterClientAsync(client, publicClient: client != "cloud-console-web", logoutUri: logout);
         await fixture.EnableTotpAsync();
         using var browser = fixture.Browser();
         using var other = fixture.Browser();
@@ -59,16 +93,19 @@ public sealed class UnifiedAccountAdmissionTests
         var original = await fixture.IssueAsync(browser, first, Scopes, userName: email);
         var shared = await fixture.IssueAsync(browser, second, Scopes, silent: true);
         var separate = await fixture.IssueAsync(other, second, Scopes, userName: email);
-        foreach (var tokens in new[] { original, shared })
+        foreach (var (client, tokens) in new[] { (first, original), (second, shared) })
         {
             var identity = await GetUserInfoAsync(browser, tokens);
             Assert.Equal(fixture.UserId, identity.GetProperty("sub").GetString());
-            Assert.False(identity.TryGetProperty("role", out _));
+            if (client == "cloud-console-web")
+                Assert.Equal(PandaAuthRoles.Admin, Assert.Single(identity.GetProperty("role").EnumerateArray()).GetString());
+            else
+                Assert.False(identity.TryGetProperty("role", out _));
             var idToken = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(tokens.GetProperty("id_token").GetString());
             Assert.False(idToken.TryGetClaim(PandaAuthPublicRegistration.ResultClaim, out _));
         }
         var hint = original.GetProperty("id_token").GetString()!;
-        if (first == "oasis-shared-web")
+        if (first is "oasis-shared-web" or "cloud-console-web")
         {
             using var backchannel = fixture.Browser();
             using var form = new FormUrlEncodedContent(new Dictionary<string, string>
