@@ -149,7 +149,7 @@ try {
       await clickLabel('开通记录');
       await rendered(platformSubject);
     }
-  } else if (journeyMode === 'identity-admin' || journeyMode === 'personal-first') {
+  } else if (journeyMode === 'grant-migration' || journeyMode === 'identity-admin' || journeyMode === 'personal-first') {
     // The identity assertions use text and controls, not the appearance of web fonts.
     await command('Network.setBlockedURLs', { urls: ['*.woff2'] });
     await identityAdmin();
@@ -252,6 +252,7 @@ async function sharedOasis(oasisFirst) {
 }
 
 async function identityAdmin(users = '/admin/identity/users') {
+  const migration = journeyMode === 'grant-migration';
   const personalFirst = journeyMode === 'personal-first';
   const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
   const admin = origin + '/admin/challenge?returnUrl=' + encodeURIComponent(users);
@@ -280,7 +281,12 @@ async function identityAdmin(users = '/admin/identity/users') {
   })()`), 'identity authorization');
   await rendered('browser-role-target@example.test');
   if (emailOnly) {
-    assert.equal(await evaluate("document.body.innerText.includes('订单与权益')"), false);
+    if (migration) {
+      await rendered('授予业务运营');
+      assert.equal(await evaluate("/变更角色|授予身份管理|撤销业务运营/.test(document.body.innerText)"), false);
+      for (const path of ['user-roles', 'client-secret'])
+        assert.equal(await evaluate(`fetch('/admin/api/identity/actions/${path}', {method: 'POST'}).then(r => r.status)`), 404);
+    } else assert.equal(await evaluate("document.body.innerText.includes('订单与权益')"), false);
     await clickLabel('授予业务运营');
   } else {
     await waitFor(() => evaluate(`(() => {
@@ -307,7 +313,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   assert.equal(await evaluate('location.hash'), '');
   assert.match(await evaluate('document.querySelector("main code")?.textContent ?? document.querySelector("code").textContent'), /^[a-f\d-]{36}$/i);
 
-  if (emailOnly) {
+  if (emailOnly && !migration) {
     await command('Page.navigate', { url: personal });
     await personalReady();
     assert.equal(network.filter(x => x.startsWith('POST ' + issuer + '/account/login')).length, 1);
@@ -326,12 +332,12 @@ async function identityAdmin(users = '/admin/identity/users') {
     })()`);
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/admin/login'`), 'shared logout return');
   }
-  if (emailOnly) {
+  if (emailOnly && !migration) {
     for (const path of ['/admin/api/session', '/me/api/session'])
       assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 401, path);
   }
   assert.equal(await evaluate(`fetch('/admin/api/identity/users').then(r => r.status)`), 401);
-  if (emailOnly) {
+  if (emailOnly && !migration) {
     // A cleared BFF cookie alone cannot prove the issuer session was revoked.
     await command('Page.navigate', { url: personalFirst ? admin : personal });
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&

@@ -129,6 +129,11 @@ public sealed class HostedAdminActionTests
         Assert.Null(tickets.Read(Principal(ClaimTypes.NameIdentifier, "operator", Guid.NewGuid().ToString("N")), ticket));
         Assert.Null(tickets.Freeze(bearer, request with { Roles = ["editor,administrator"] }));
         Assert.Null(tickets.Freeze(bearer, request with { Operation = MfaOperations.AdminRotateSecret }));
+        config["IdentityWorkspace:GrantMigrationOnly"] = "true";
+        Assert.Null(tickets.Freeze(bearer, request));
+        Assert.Null(tickets.Freeze(bearer, request with { Operation = MfaOperations.AdminRotateSecret, Roles = null }));
+        Assert.Null(tickets.Read(browser, ticket));
+        Assert.Null(tickets.ReadForWorkspace(bearer, ticket));
     }
 
     [Fact]
@@ -191,6 +196,7 @@ public sealed class HostedAdminActionTests
                 ["IdentityWorkspace:ActionChannelSecret"] = Secret,
                 [AccountAdmission.UnifiedConfigurationKey] = application.ToString(),
                 ["Auth:EmailLogin:AccountAdminEnabled"] = application.ToString(),
+                ["IdentityWorkspace:GrantMigrationOnly"] = migration.ToString(),
                 ["Auth:ApplicationGrants:AdminShell"] = enforce.ToString(),
                 [$"Auth:ApplicationGrants:Migration:{key}"] = migration ? target.Id : "",
                 ["Auth:ApplicationGrants:Operators"] = actorId,

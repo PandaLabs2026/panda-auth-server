@@ -85,6 +85,9 @@ public class AdminUsersControllerTests
         Assert.Equal(403, Assert.IsType<StatusCodeResult>(
             await controller.SetApplicationGrant("target", request, default)).StatusCode);
         config[$"Auth:ApplicationGrants:Migration:{ApplicationGrant.IdentityAdmin}"] = "target";
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+            await controller.SetApplicationGrant("target", request, default)).StatusCode);
+        config["IdentityWorkspace:GrantMigrationOnly"] = "true";
         foreach (var denied in new[] { request with { Enabled = false }, request with { ExpectedVersion = 1 },
                      request with { ApplicationKey = ApplicationGrant.AccountAdmin } })
             Assert.Equal(403, Assert.IsType<StatusCodeResult>(

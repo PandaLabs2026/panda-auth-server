@@ -1,7 +1,7 @@
 namespace PandaAuth.IdentityWorkspace;
 
 internal sealed record WorkspaceSettings(Uri PublicOrigin, Uri Issuer, Uri ShellOrigin, Uri AuthApiOrigin,
-    string ShellSecret, string ClientSecret, string KeyDirectory, string? ActionChannelSecret)
+    string ShellSecret, string ClientSecret, string KeyDirectory, string? ActionChannelSecret, bool GrantMigrationOnly = false)
 {
     public static WorkspaceSettings Read(IConfiguration config)
     {
@@ -24,7 +24,8 @@ internal sealed record WorkspaceSettings(Uri PublicOrigin, Uri Issuer, Uri Shell
             || actionSecret.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_')
             || actionSecret == shellSecret || actionSecret == clientSecret))
             throw new InvalidOperationException("Identity actions need a dedicated credential.");
-        return new(origin, issuer, shell, api, shellSecret, clientSecret, keys, actionSecret);
+        return new(origin, issuer, shell, api, shellSecret, clientSecret, keys, actionSecret,
+            config.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly"));
     }
 
     private static Uri Origin(string value, bool loopback = false)

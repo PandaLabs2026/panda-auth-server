@@ -22,7 +22,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     {
         var binding = await ActiveAsync(context, identity);
         return binding.Binding is null ? Results.StatusCode(binding.Status)
-            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken });
+            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly });
     }
 
     public async Task<IResult> ReadRolesAsync(string targetId, HttpContext context, AuthenticateResult identity)
@@ -64,6 +64,8 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
             input.Change is not { ExpectedVersion: >= 0,
                 ApplicationKey: PandaAuthAdminApi.AccountAdminApplication or PandaAuthAdminApi.IdentityAdminApplication })
             return Results.BadRequest();
+        if (settings.GrantMigrationOnly && input.Change is not { Enabled: true, ExpectedVersion: 0 })
+            return Results.StatusCode(403);
         return await BeginAsync(context, identity, binding, SetGrant, target, null, input.Change);
     }
 
@@ -107,6 +109,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
             || prepared is null || prepared.State != state)
             return Results.Conflict();
 
+        if (settings.GrantMigrationOnly && prepared.Operation != SetGrant) return Results.StatusCode(403);
         using var response = await SendAsync(context, HttpMethod.Post, PreparePath + "/redeem", identity,
             new { prepared.Ticket, input.Confirmation, ShellSession = binding.Session });
         if (response.StatusCode != HttpStatusCode.OK) return BackendStatus(response);

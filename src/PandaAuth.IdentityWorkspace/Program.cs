@@ -191,16 +191,19 @@ if (settings.ActionChannelSecret is not null)
 {
     app.MapGet(api + "/actions/csrf", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
         await actions.CsrfAsync(context, await context.AuthenticateAsync(cookieScheme), csrf));
-    app.MapGet(api + "/actions/user-roles/{targetId}", async (string targetId, HttpContext context, HostedIdentityActions actions) =>
-        await actions.ReadRolesAsync(targetId, context, await context.AuthenticateAsync(cookieScheme)));
-    app.MapPost(api + "/actions/user-roles", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
-        await actions.PrepareAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
-        .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(8192));
+    if (!settings.GrantMigrationOnly)
+    {
+        app.MapGet(api + "/actions/user-roles/{targetId}", async (string targetId, HttpContext context, HostedIdentityActions actions) =>
+            await actions.ReadRolesAsync(targetId, context, await context.AuthenticateAsync(cookieScheme)));
+        app.MapPost(api + "/actions/user-roles", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
+            await actions.PrepareAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
+            .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(8192));
+        app.MapPost(api + "/actions/client-secret", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
+            await actions.PrepareRotationAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
+            .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(4096));
+    }
     app.MapPost(api + "/actions/application-grant", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
         await actions.PrepareGrantAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
-        .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(4096));
-    app.MapPost(api + "/actions/client-secret", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
-        await actions.PrepareRotationAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
         .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(4096));
     app.MapPost(api + "/actions/complete", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
         await actions.CompleteAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))

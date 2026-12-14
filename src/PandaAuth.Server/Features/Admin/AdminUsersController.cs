@@ -503,8 +503,9 @@ public sealed class AdminUsersController(
         string target, string application, bool enabled, long version)
     {
         if (ApplicationGrantValidation.IdentityEnabled(config, PandaAuthAdminApi.ClientId))
-            return ApplicationGrantValidation.IdentityTicket(actor);
-        return config is not null && enabled && version == 0 && AccountAdmission.IsUnified(config) &&
+            return !config!.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly") && ApplicationGrantValidation.IdentityTicket(actor);
+        return config?.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly") == true &&
+            enabled && version == 0 && AccountAdmission.IsUnified(config) &&
             AccountEmailLogin.Required(config, "panda-account-admin-web") &&
             !actor.HasClaim(c => c.Type == ApplicationGrantValidation.VersionClaim) &&
             !config.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}") &&
