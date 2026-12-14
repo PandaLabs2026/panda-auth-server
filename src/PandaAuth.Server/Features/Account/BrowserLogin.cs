@@ -1,3 +1,5 @@
+using PandaAuth.Server.Infrastructure.Security;
+
 namespace PandaAuth.Server.Features.Account;
 
 /// <summary>Choose presentation URLs only. Login eligibility remains with the existing endpoints.</summary>
@@ -5,6 +7,15 @@ public static class BrowserLogin
 {
     public static bool IsAccount(HttpRequest request) =>
         request.IsHttps && request.Host.Equals(new HostString("account.pandacloud.cc"));
+
+    // The ingress hint selects a link only. It never grants access to public recovery.
+    public static string RecoveryPath(HttpRequest request, bool publicRoute)
+    {
+        if (IsAccount(request) && request.Headers["X-Panda-Recovery-Page"] == "enabled" &&
+            (publicRoute || AccountAdmission.IsUnified(request.HttpContext.RequestServices.GetService<IConfiguration>())))
+            return "/forgot-password";
+        return publicRoute ? "/account/public/forgot-password" : "/account/forgot-password";
+    }
 
     // Carry the opaque transaction through recovery. Only AccountController may
     // unprotect it and decide whether the original authorization can resume.

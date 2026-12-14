@@ -6,7 +6,7 @@
     var isPublic = legacyPublic || ViewData["PublicLogin"] is true;
     var loginPath = BrowserLogin.PathFor(Context.Request, legacyPublic, useEmail);
     var recoveryReturn = BrowserLogin.RecoveryReturn(Context.Request, Model.Continuation, Model.ReturnUrl);
-    var recoveryPath = isPublic ? "/account/public/forgot-password" : "/account/forgot-password";
+    var recoveryPath = BrowserLogin.RecoveryPath(Context.Request, isPublic);
     if (isPublic)
         ViewData["PublicIdentityName"] = "Panda Labs";
 }

@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using PandaAuth.Server.Features.Account;
 using Microsoft.AspNetCore.TestHost;
 using PandaAuth.Server.IdentityViewTests;
@@ -13,6 +15,7 @@ public sealed class IdentityViewRenderingTests
         await app.StartAsync();
         using var client = app.GetTestClient();
         client.BaseAddress = new Uri("https://account.pandacloud.cc/fixture/");
+        client.DefaultRequestHeaders.Add("X-Panda-Recovery-Page", "enabled");
         var login = await client.GetStringAsync("email-login");
         const string target = "/login?continuation=email.test_1";
         var query = "?returnUrl=" + Uri.EscapeDataString(target);
@@ -22,6 +25,11 @@ public sealed class IdentityViewRenderingTests
         var reset = await client.GetStringAsync("email-reset");
         Assert.Contains("href=\"" + target + "\"", reset);
         Assert.Contains("/account/forgot-password" + query, reset);
+        app.Services.GetRequiredService<IConfiguration>()["Auth:UnifiedAccountAdmission:Enabled"] = "true";
+        Assert.Contains("href=\"/forgot-password" + query, await client.GetStringAsync("email-login"));
+        Assert.Contains("href=\"/forgot-password" + query, await client.GetStringAsync("email-reset"));
+        client.DefaultRequestHeaders.Remove("X-Panda-Recovery-Page");
+        Assert.Contains("/account/forgot-password" + query, await client.GetStringAsync("email-login"));
     }
 
     [Theory]
