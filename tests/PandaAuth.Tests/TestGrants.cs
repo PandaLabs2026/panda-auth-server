@@ -34,7 +34,7 @@ internal static class TestGrants
             db,
             provider.GetRequiredService<UserService>(),
             provider.GetRequiredService<IPasswordHasher>(),
-            time);
+            time, provider);
     }
 
     /// <summary>
@@ -58,7 +58,7 @@ internal static class TestGrants
                 var roles = provider.GetRequiredService<RoleService>();
                 if (!await roles.RoleExistsAsync(PandaUser.AdminRole))
                     await roles.CreateAsync(new PandaRole { Name = PandaUser.AdminRole });
-                var user = new PandaUser { UserName = $"grant-actor-{Guid.NewGuid():N}", EmailConfirmed = true };
+                var user = new PandaUser { Audience = AccountAudience.Platform, UserName = $"grant-actor-{Guid.NewGuid():N}", EmailConfirmed = true };
                 await users.CreateAsync(user, password);
                 await users.AddToRoleAsync(user, PandaUser.AdminRole);
                 actor.User = user;
@@ -156,7 +156,7 @@ internal static class TestGrants
         context.Request.Scheme = "https";
         context.Request.Host = new HostString("localhost");
         context.Request.Headers.Cookie = cookie;
-        var ticket = await context.AuthenticateAsync(LoginSessionService.Scheme);
+        var ticket = await context.AuthenticateAsync(LoginSessionService.SchemeFor(user.Audience));
         if (!ticket.Succeeded) throw new InvalidOperationException("Test login cookie did not authenticate.");
         context.User = ticket.Principal!;
         return (context, ticket.Principal!);

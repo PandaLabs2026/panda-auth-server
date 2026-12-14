@@ -25,7 +25,7 @@ internal static class PublicWebClientRegistrationCommand
     private const string AccountAdminClient = "panda-account-admin-web";
     private static readonly Uri AccountOrigin = new("https://account.pandacloud.cc/");
     private const string DriveSection = "Auth:PublicDriveClientRegistration";
-    private const string DriveClient = "panda-drive-desktop";
+    private const string DriveClient = AccountEmailLogin.DriveDesktop;
     private const string DriveScope = "drive.team.sync";
     private const string DriveResource = "panda-drive";
     private const string DriveIntrospection = "panda-drive-introspection";

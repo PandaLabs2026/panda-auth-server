@@ -33,6 +33,12 @@ public sealed class AccountController(
         if (continuation is null)
             return LoginPage(returnUrl, User.Identity?.IsAuthenticated == true, AccountAudience.Platform);
 
+        if (EmailLoginContinuation.IsEmail(continuation))
+        {
+            var flow = EmailLoginContinuation.Read(HttpContext, continuation);
+            if (flow is null || !Url.IsLocalUrl(flow.ReturnUrl)) return BadRequest();
+            return LoginPage(flow.ReturnUrl, false, flow.Audience, continuation);
+        }
         if (ReadPublicContinuation(continuation) is not { } publicReturnUrl)
             return BadRequest();
         return LoginPage(publicReturnUrl,
@@ -68,7 +74,8 @@ public sealed class AccountController(
             ViewData["Notice"] = notice;
         }
 
-        ViewData["EmailLogin"] = UsesEmailLogin(audience);
+        ViewData["EmailLogin"] = EmailLoginContinuation.IsEmail(continuation) || UsesEmailLogin(audience, continuation);
+        ViewData["PublicLogin"] = audience == AccountAudience.Public;
         return View(nameof(Login), new LoginViewModel { ReturnUrl = returnUrl, Continuation = continuation });
     }
 
@@ -80,6 +87,15 @@ public sealed class AccountController(
     {
         if (model.Continuation is null)
             return SignInAccountAsync(model, AccountAudience.Platform, cancellationToken);
+        if (EmailLoginContinuation.IsEmail(model.Continuation))
+        {
+            var flow = EmailLoginContinuation.Read(HttpContext, model.Continuation);
+            if (flow is null || !Url.IsLocalUrl(flow.ReturnUrl))
+                return Task.FromResult<IActionResult>(BadRequest());
+            ModelState.Remove(nameof(LoginViewModel.ReturnUrl));
+            model.ReturnUrl = flow.ReturnUrl;
+            return SignInAccountAsync(model, flow.Audience, cancellationToken, requireEmail: true);
+        }
         if (ReadPublicContinuation(model.Continuation) is not { } returnUrl)
             return Task.FromResult<IActionResult>(BadRequest());
 
@@ -96,13 +112,18 @@ public sealed class AccountController(
     public Task<IActionResult> PublicLogin(LoginViewModel model, CancellationToken cancellationToken) =>
         SignInAccountAsync(model, AccountAudience.Public, cancellationToken);
 
-    private bool UsesEmailLogin(AccountAudience audience) =>
-        AccountEmailLogin.UsesEmail(HttpContext.RequestServices.GetService<IConfiguration>(), audience);
+    private bool UsesEmailLogin(AccountAudience audience, string? continuation)
+    {
+        var config = HttpContext.RequestServices.GetService<IConfiguration>();
+        return AccountEmailLogin.UsesEmail(config, audience) ||
+            (continuation is null && BrowserLogin.RequiresAccountEmail(Request, config));
+    }
 
     private async Task<IActionResult> SignInAccountAsync(
-        LoginViewModel model, AccountAudience audience, CancellationToken cancellationToken)
+        LoginViewModel model, AccountAudience audience, CancellationToken cancellationToken, bool requireEmail = false)
     {
-        var useEmail = UsesEmailLogin(audience);
+        ViewData["PublicLogin"] = audience == AccountAudience.Public;
+        var useEmail = requireEmail || UsesEmailLogin(audience, model.Continuation);
         var submittedAsEmail = Request.Path.Value?.EndsWith("/email", StringComparison.OrdinalIgnoreCase) == true;
         if (submittedAsEmail != useEmail)
             return BadRequest();
@@ -213,7 +234,7 @@ public sealed class AccountController(
         if (mode == TenantTotpMode.Required && !hasFactor)
         {
             loginMfaChallenges!.IssueEnrollment(HttpContext, verifiedUser.Id, verifiedUser.SecurityStamp!,
-                SafeReturnUrl(model.ReturnUrl), revision, audience, verifiedUser.PlatformAccessVersion);
+                SafeReturnUrl(model.ReturnUrl), revision, audience, verifiedUser.PlatformAccessVersion, useEmail);
             if (decision is not null) await decision.CommitAsync(cancellationToken);
             return LocalRedirect("/account/mfa/enroll");
         }
@@ -221,13 +242,13 @@ public sealed class AccountController(
         if (hasFactor && loginMfaChallenges is not null)
         {
             loginMfaChallenges.Issue(HttpContext, verifiedUser.Id, verifiedUser.SecurityStamp ?? "", audience,
-                verifiedUser.PlatformAccessVersion, SafeReturnUrl(model.ReturnUrl));
+                verifiedUser.PlatformAccessVersion, SafeReturnUrl(model.ReturnUrl), useEmail);
             await RecordSecurityEventAsync("login.mfa_challenge_required", verifiedUser.Id, cancellationToken);
             if (decision is not null) await decision.CommitAsync(cancellationToken);
             return Redirect($"/account/mfa/challenge?returnUrl={Uri.EscapeDataString(SafeReturnUrl(model.ReturnUrl))}");
         }
 
-        await signInManager.SignInAsync(HttpContext, verifiedUser, isPersistent: false, audience);
+        await signInManager.SignInAsync(HttpContext, verifiedUser, isPersistent: false, audience, useEmail);
         if (decision is not null) await decision.CommitAsync(cancellationToken);
         return LocalRedirect(SafeReturnUrl(model.ReturnUrl));
 

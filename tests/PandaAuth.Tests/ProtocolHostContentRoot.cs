@@ -12,7 +12,8 @@ internal sealed class ProtocolHostContentRoot : IDisposable
     internal ProtocolHostContentRoot(string connection, IReadOnlyDictionary<string, string> settings, bool useProductionDataProtection = false)
     {
         var parsed = new NpgsqlConnectionStringBuilder(connection);
-        if (parsed.Host is not ("127.0.0.1" or "localhost") || parsed.Database is null ||
+        if ((parsed.Host is not ("127.0.0.1" or "localhost") && !PostgresTestBoundary.IsManagedFixture(parsed)) ||
+            parsed.Database is null ||
             !Regex.IsMatch(parsed.Database, "^panda_(auth_registration_test|auth_portal_test|protocol_test|mgmt_e2e|auth_quality)_[0-9a-f]{32}$"))
             throw new InvalidOperationException("Protocol content root requires an owned local test database.");
         if (parsed.Database.StartsWith("panda_auth_quality_", StringComparison.Ordinal))

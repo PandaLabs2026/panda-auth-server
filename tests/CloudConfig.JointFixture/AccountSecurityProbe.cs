@@ -22,10 +22,8 @@ internal static class AccountSecurityProbe
             if (line is null || line.Length > 4096) return 78;
             var input = JsonSerializer.Deserialize<Input>(line) ?? throw new InvalidOperationException();
             var endpoint = new NpgsqlConnectionStringBuilder(input.Connection);
-            var shared = Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_SHARED_POSTGRES") == "1"
-                && endpoint.Port == 5432 && Regex.IsMatch(endpoint.Username ?? "", "^panda_auth_quality_runner_[0-9a-f]{16}$");
-            if (endpoint.Host != "127.0.0.1" || (!shared && endpoint.Port != 43823)
-                || !Regex.IsMatch(endpoint.Database ?? "", "^panda_protocol_test_[0-9a-f]{32}$"))
+            Tests.PostgresTestBoundary.ValidateEndpoint(endpoint, Tests.PostgresTestBoundary.SharedMode);
+            if (!Regex.IsMatch(endpoint.Database ?? "", "^panda_protocol_test_[0-9a-f]{32}$"))
                 throw new InvalidOperationException();
             if (keyRefresh)
             {

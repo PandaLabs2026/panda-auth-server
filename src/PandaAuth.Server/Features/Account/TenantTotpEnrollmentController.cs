@@ -94,12 +94,12 @@ public sealed class TenantTotpEnrollmentController(
             pending.User.Id, "user", pending.User.Id, MfaClaimTypes.Totp, null, null, null, HttpContext.TraceIdentifier),
             cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        await sessions.SignInWithMfaAsync(HttpContext, pending.User, MfaClaimTypes.Totp, pending.Audience);
+        await sessions.SignInWithMfaAsync(HttpContext, pending.User, MfaClaimTypes.Totp, pending.Audience, pending.EmailLogin);
         challenges.Clear(HttpContext);
         return LocalRedirect(pending.ReturnUrl);
     }
 
-    private async Task<(PandaUser User, string ReturnUrl, AccountAudience Audience)?> ResolveAsync(CancellationToken cancellationToken, bool lockForWrite = false)
+    private async Task<(PandaUser User, string ReturnUrl, AccountAudience Audience, bool EmailLogin)?> ResolveAsync(CancellationToken cancellationToken, bool lockForWrite = false)
     {
         if (challenges.Read(HttpContext) is not { EnrollmentReturnUrl: { } returnUrl } pending
             || !Url.IsLocalUrl(returnUrl))
@@ -114,7 +114,7 @@ public sealed class TenantTotpEnrollmentController(
             || await mfa.HasVerifiableFactorAsync(user.Id, cancellationToken))
             return null;
 
-        return (user, returnUrl, pending.Audience ?? user.Audience);
+        return (user, returnUrl, pending.Audience ?? user.Audience, pending.EmailLogin);
     }
 
     private IActionResult EnrollmentView(PandaUser user, TotpEnrollment? enrollment = null, string? message = null)

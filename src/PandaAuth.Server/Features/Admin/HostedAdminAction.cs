@@ -3,18 +3,27 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
+using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
 using PandaAuth.Shared;
 
 namespace PandaAuth.Server.Features.Admin;
 
 public sealed record HostedAdminActionRequest(string Operation, string TargetId,
-    string[]? Roles, string ShellSession, string ReturnState);
+    string[]? Roles, string ShellSession, string ReturnState, AdminApplicationChange? Change = null);
 
 internal sealed record HostedAdminAction(Guid Id, string Operation, string TargetId,
-    string[]? Roles, string Actor, string LoginSession, string ShellSession, string ReturnState)
+    string[]? Roles, string Actor, string LoginSession, string ShellSession, string ReturnState, string? GrantVersion = null,
+    AdminApplicationChange? Change = null)
 {
-    public Dictionary<string, string?>? GrantParameters => Roles is null
+    public Dictionary<string, string?>? GrantParameters => Change is not null
+        ? new()
+        {
+            ["applicationKey"] = Change.ApplicationKey,
+            ["enabled"] = Change.Enabled ? "true" : "false",
+            ["expectedVersion"] = Change.ExpectedVersion.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        }
+        : Roles is null
         ? null : new() { ["roles"] = string.Join(",", Roles) };
 }
 
@@ -25,6 +34,20 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
     private readonly ITimeLimitedDataProtector protector = provider
         .CreateProtector("PandaAuth.HostedAdminAction.v1").ToTimeLimitedDataProtector();
     private readonly IDataProtector rotation = provider.CreateProtector("PandaAuth.HostedAdminRotation.v1");
+
+    internal bool WorkspaceEnabled => ApplicationGrantValidation.IdentityEnabled(configuration, PandaAuthAdminApi.ClientId);
+
+    private bool AllowedOperation(string operation)
+    {
+        var migration = configuration.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly");
+        var actions = configuration.GetValue<bool>("IdentityWorkspace:GrantActionsOnly");
+        if (operation != MfaOperations.AdminSetApplicationGrant) return !migration && !actions;
+        return migration != actions && actions == WorkspaceEnabled;
+    }
+
+    private bool MatchesMode(HostedAdminAction action) =>
+        AllowedOperation(action.Operation) &&
+        WorkspaceEnabled == (action.GrantVersion?.StartsWith("workspace:", StringComparison.Ordinal) == true);
 
     internal bool AdmitWorkspace(HttpContext context)
     {
@@ -47,6 +70,8 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
             || request.ReturnState.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_'))
             return null;
 
+        if (!AllowedOperation(request.Operation)) return null;
+        if (request.Operation != MfaOperations.AdminSetApplicationGrant && request.Change is not null) return null;
         string[]? roles = null;
         if (request.Operation == MfaOperations.AdminUpdateRoles)
         {
@@ -57,13 +82,25 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
                 return null;
             roles = request.Roles.Order(StringComparer.Ordinal).ToArray();
         }
+        else if (request.Operation == MfaOperations.AdminSetApplicationGrant)
+        {
+            if (!AdminUsersController.MayManageGrants(configuration, subject) ||
+                subject == request.TargetId || request.Roles is not null ||
+                request.Change is not { ExpectedVersion: >= 0,
+                    ApplicationKey: PandaAuthAdminApi.AccountAdminApplication or PandaAuthAdminApi.IdentityAdminApplication or PandaAuthAdminApi.CloudConsoleApplication or PandaAuthAdminApi.PandaMadeAdminApplication } ||
+                !AdminUsersController.CanChangeGrant(configuration, actor, request.TargetId,
+                    request.Change.ApplicationKey, request.Change.Enabled, request.Change.ExpectedVersion))
+                return null;
+        }
         else if (request.Operation != MfaOperations.AdminRotateSecret || request.Roles is not null)
         {
             return null;
         }
 
+        var versions = actor.FindAll(ApplicationGrantValidation.VersionClaim).ToArray();
+        if (versions.Length > 1 || WorkspaceEnabled != ApplicationGrantValidation.IdentityTicket(actor)) return null;
         return new HostedAdminAction(Guid.Empty, request.Operation, request.TargetId,
-            roles, subject, login.ToString("N"), request.ShellSession, request.ReturnState);
+            roles, subject, login.ToString("N"), request.ShellSession, request.ReturnState, versions.SingleOrDefault()?.Value, request.Change);
     }
 
     internal string Seal(HostedAdminAction action) =>
@@ -73,7 +110,9 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
         ReadFor(browser, browser.FindFirstValue(ClaimTypes.NameIdentifier), ticket);
 
     internal HostedAdminAction? ReadForWorkspace(ClaimsPrincipal actor, string? ticket) =>
-        ReadFor(actor, actor.FindFirstValue("sub"), ticket);
+        ReadFor(actor, actor.FindFirstValue("sub"), ticket) is { } action &&
+        actor.FindAll(ApplicationGrantValidation.VersionClaim).Select(c => c.Value)
+            .SequenceEqual(action.GrantVersion is null ? [] : new[] { action.GrantVersion }) ? action : null;
 
     internal string SealRotationGrant(HostedAdminAction action, Guid grant) => RotationProtector("grant", action)
         .ToTimeLimitedDataProtector().Protect(grant.ToString("N"), TimeSpan.FromMinutes(2));
@@ -98,7 +137,7 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
             var result = JsonSerializer.Deserialize<HostedRotationResult>(rotation.CreateProtector("result")
                 .ToTimeLimitedDataProtector().Unprotect(handle));
             return result is { ResultId: var id, Action.Operation: MfaOperations.AdminRotateSecret } && id != Guid.Empty
-                && result.Action.LoginSession == LoginSession(browser)
+                && MatchesMode(result.Action) && result.Action.LoginSession == LoginSession(browser)
                 && result.Action.Actor == browser.FindFirstValue(ClaimTypes.NameIdentifier) ? result : null;
         }
         catch (Exception error) when (error is CryptographicException or JsonException) { return null; }
@@ -123,7 +162,7 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
         try
         {
             var action = JsonSerializer.Deserialize<HostedAdminAction>(protector.Unprotect(ticket));
-            return action is not null && action.Id != Guid.Empty && action.LoginSession == login
+            return action is not null && MatchesMode(action) && action.Id != Guid.Empty && action.LoginSession == login
                 && action.Actor == subject ? action : null;
         }
         catch (Exception error) when (error is CryptographicException or JsonException)

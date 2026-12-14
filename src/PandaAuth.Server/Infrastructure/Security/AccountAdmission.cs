@@ -6,7 +6,7 @@ using PandaAuth.Server.Domain;
 
 namespace PandaAuth.Server.Infrastructure.Security;
 
-internal sealed class AccountAdmission(IOpenIddictApplicationManager applications, IConfiguration? configuration = null)
+internal sealed class AccountAdmission(IOpenIddictApplicationManager applications, IConfiguration? configuration = null, ApplicationGrantValidation? grants = null)
 {
     internal const string RegistrationProperty = "panda_public_registration";
     internal const string UnifiedConfigurationKey = "Auth:UnifiedAccountAdmission:Enabled";
@@ -38,6 +38,13 @@ internal sealed class AccountAdmission(IOpenIddictApplicationManager application
 
     internal async Task<bool> AllowsTokenAsync(PandaUser account, ClaimsPrincipal principal, CancellationToken cancellationToken)
     {
+        if (grants is not null && !await grants.ValidateTokenAsync(account.Id, principal, cancellationToken))
+            return false;
+        var presenters = principal.GetPresenters();
+        if (presenters.Length == 1 && (ApplicationGrantValidation.UsesIndependentAdmission(configuration, presenters[0]) ||
+            ApplicationGrantValidation.IdentityTicket(principal)))
+            return grants is not null && account.EmailConfirmed && !account.EmailActivationPending &&
+                !principal.HasClaim(c => c.Type is PlatformAccessVersionClaim or PublicLoginContextClaim);
         if (principal.HasClaim(PublicLoginContextClaim, "true"))
             return Allows(account, AccountAudience.Public);
 
@@ -47,7 +54,6 @@ internal sealed class AccountAdmission(IOpenIddictApplicationManager application
         // Legacy artifacts have no context claim. Only look up the presenter when a grant actually changed.
         if (account.PlatformAccessVersion == 0)
             return true;
-        var presenters = principal.GetPresenters();
         return presenters.Length == 1 && await ResolveAsync(presenters[0], cancellationToken) == AccountAudience.Public
             && Allows(account, AccountAudience.Public);
     }

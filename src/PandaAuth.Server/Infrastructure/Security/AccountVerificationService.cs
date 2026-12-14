@@ -357,10 +357,11 @@ public sealed class AccountVerificationService(
         => audience == AccountAudience.Public ? PasswordResetPurpose.PublicPasswordReset : PasswordResetPurpose.PasswordReset;
 
     private bool AllowsPasswordProof(PandaUser user, AccountAudience audience, PasswordResetPurpose purpose)
-        => user.Status == UserStatus.Active && Allows(user, audience) &&
+        => user.Status == UserStatus.Active &&
             (purpose == PasswordResetPurpose.AdminActivation
-                ? user.EmailActivationPending && !user.EmailConfirmed
-                : user.EmailConfirmed && !user.EmailActivationPending);
+                ? user.Audience is AccountAudience.Public or AccountAudience.Platform &&
+                    user.EmailActivationPending && !user.EmailConfirmed
+                : Allows(user, audience) && user.EmailConfirmed && !user.EmailActivationPending);
 
     private async Task<AccountVerificationResult> ConsumePasswordProofAsync(
         string email, string token, string newPassword, PasswordResetPurpose purpose, AccountAudience audience,

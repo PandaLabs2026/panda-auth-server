@@ -32,7 +32,7 @@ public class AccountLandingTests
     {
         using var provider = TestUserStoreHost.Create();
         var users = provider.GetRequiredService<UserService>();
-        await users.CreateAsync(new PandaUser { UserName = "direct-landing" }, CorrectPassword);
+        await users.CreateAsync(new PandaUser { Audience = AccountAudience.Platform, UserName = "direct-landing" }, CorrectPassword);
 
         var controller = Controller(provider);
         var action = await controller.Login(
@@ -197,7 +197,7 @@ public class AccountLandingTests
         ServiceProvider provider, string userName)
     {
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = $"{userName}-{Guid.NewGuid():N}" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = $"{userName}-{Guid.NewGuid():N}" };
         await users.CreateAsync(user, CorrectPassword);
 
         var secret = RandomNumberGenerator.GetBytes(20);

@@ -230,6 +230,36 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("OpenIddictTokens", (string)null);
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.AccountBrowserSession", b =>
+                {
+                    b.Property<string>("SessionIdHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<long?>("PlatformVersion")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("SecurityVersion")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("UserId")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("SessionIdHash");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.HasIndex("UserId", "ExpiresAt");
+
+                    b.ToTable("panda_account_browser_sessions", (string)null);
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.AdminAuditLog", b =>
                 {
                     b.Property<long>("Id")
@@ -288,6 +318,47 @@ namespace PandaAuth.Server.Migrations
                     b.HasKey("AdminUserId");
 
                     b.ToTable("admin_notification_cursors", (string)null);
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.ApplicationGrant", b =>
+                {
+                    b.Property<string>("UserId")
+                        .HasColumnType("text");
+
+                    b.Property<string>("ApplicationKey")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<bool>("Enabled")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTimeOffset>("GrantedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("GrantedBy")
+                        .IsRequired()
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.Property<DateTimeOffset?>("RevokedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("RevokedBy")
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.Property<long>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
+
+                    b.HasKey("UserId", "ApplicationKey");
+
+                    b.ToTable("panda_application_grants", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_application_grant_revocation", "(\"Enabled\" AND \"RevokedAt\" IS NULL AND \"RevokedBy\" IS NULL)\nOR (NOT \"Enabled\" AND \"RevokedAt\" IS NOT NULL AND \"RevokedBy\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_application_grant_version", " \"Version\" > 0 ");
+                        });
                 });
 
             modelBuilder.Entity("PandaAuth.Server.Domain.EmailVerification", b =>
@@ -676,9 +747,8 @@ namespace PandaAuth.Server.Migrations
                         .HasColumnType("integer");
 
                     b.Property<int>("Audience")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("integer")
-                        .HasDefaultValue(0);
+                        .HasDefaultValue(1);
 
                     b.Property<string>("ConcurrencyStamp")
                         .IsConcurrencyToken()
@@ -1326,6 +1396,24 @@ namespace PandaAuth.Server.Migrations
                     b.Navigation("Application");
 
                     b.Navigation("Authorization");
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.AccountBrowserSession", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.ApplicationGrant", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("PandaAuth.Server.Domain.EmailVerification", b =>

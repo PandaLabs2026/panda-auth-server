@@ -160,7 +160,7 @@ public class PerfAndSeederTests
     private static async Task<(UserService Users, PandaUser User)> CreateUserAsync(ServiceProvider provider)
     {
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = $"perf-{Guid.NewGuid():N}" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = $"perf-{Guid.NewGuid():N}" };
         await users.CreateAsync(user, CorrectPassword);
         return (users, user);
     }

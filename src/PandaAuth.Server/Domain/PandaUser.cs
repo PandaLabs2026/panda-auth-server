@@ -31,7 +31,7 @@ public sealed class PandaUser
     public int AccessFailedCount { get; set; }
     // The persisted Audience values double as the platform grant under unified admission.
     public long PlatformAccessVersion { get; set; }
-    public AccountAudience Audience { get; set; } = AccountAudience.Platform;
+    public AccountAudience Audience { get; set; } = AccountAudience.Public;
     public UserStatus Status { get; set; } = UserStatus.Active;
     public RegisterChannel RegisterChannel { get; set; } = RegisterChannel.Password;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

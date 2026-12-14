@@ -41,7 +41,7 @@ public class AdminUsersControllerTests
     private static async Task<PandaUser> SeedUserAsync(ServiceProvider provider, string userName, string? email = null, UserStatus status = UserStatus.Active)
     {
         var manager = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = userName, Email = email, Status = status };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = userName, Email = email, Status = status };
         await manager.CreateAsync(user, "Passw0rd!1234");
         return user;
     }
@@ -59,8 +59,66 @@ public class AdminUsersControllerTests
         Assert.Null(created.Password);
         Assert.Equal("invited@example.test", created.Email);
         var account = await provider.GetRequiredService<UserService>().FindByIdAsync(created.Id);
-        Assert.True(account!.EmailActivationPending);
+        Assert.Equal(AccountAudience.Public, account!.Audience);
+        Assert.True(account.EmailActivationPending);
         Assert.False(account.EmailConfirmed);
+    }
+
+    [Fact]
+    public async Task ApplicationGrantWritesRequireSeparateAuthorityAndBoundMfa()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        var (controller, provider, _) = Create(config);
+        using var ownedProvider = provider;
+        var request = new AdminUsersController.ApplicationGrantRequest(ApplicationGrant.IdentityAdmin, true, 0);
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+            await controller.SetApplicationGrant("target", request, default)).StatusCode);
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+            await controller.GetApplicationGrants("target", default)).StatusCode);
+        config["Auth:ApplicationGrants:Operators"] = "actor-1";
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+            await controller.SetApplicationGrant("actor-1", request, default)).StatusCode);
+        Assert.IsType<BadRequestResult>(
+            await controller.SetApplicationGrant("target", request with { ExpectedVersion = -1 }, default));
+        config[AccountAdmission.UnifiedConfigurationKey] = "true";
+        config["Auth:EmailLogin:AccountAdminEnabled"] = "true";
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+            await controller.SetApplicationGrant("target", request, default)).StatusCode);
+        config[$"Auth:ApplicationGrants:Migration:{ApplicationGrant.IdentityAdmin}"] = "target";
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+            await controller.SetApplicationGrant("target", request, default)).StatusCode);
+        config["IdentityWorkspace:GrantMigrationOnly"] = "true";
+        foreach (var denied in new[] { request with { Enabled = false }, request with { ExpectedVersion = 1 },
+                     request with { ApplicationKey = ApplicationGrant.AccountAdmin } })
+            Assert.Equal(403, Assert.IsType<StatusCodeResult>(
+                await controller.SetApplicationGrant("target", denied, default)).StatusCode);
+        var challenge = Assert.IsType<ObjectResult>(await controller.SetApplicationGrant("target", request, default));
+        Assert.Equal(403, challenge.StatusCode);
+        var payload = System.Text.Json.JsonSerializer.SerializeToElement(challenge.Value);
+        Assert.Equal(MfaOperations.AdminSetApplicationGrant, payload.GetProperty("operation").GetString());
+        Assert.True(payload.GetProperty("passwordRequired").GetBoolean());
+        var parameters = payload.GetProperty("parameters");
+        Assert.Equal(ApplicationGrant.IdentityAdmin, parameters.GetProperty("applicationKey").GetString());
+        Assert.Equal("0", parameters.GetProperty("expectedVersion").GetString());
+        Assert.Equal("true", parameters.GetProperty("enabled").GetString());
+        Assert.Empty(provider.GetRequiredService<PandaAuthDbContext>().ApplicationGrants);
+    }
+
+    [Fact]
+    public async Task UnifiedCreationRejectsInitialAdminRoleAndRequiresInvitationInEmailMode()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config[AccountAdmission.UnifiedConfigurationKey] = "true";
+        config["Auth:EmailLogin:AccountWebEnabled"] = "true";
+        var (controller, provider, _) = Create(config);
+        using var owned = provider;
+        foreach (var grant in new[] { true, false })
+        {
+            var request = new AdminCreateUserRequest("new-user", "new@example.test", null, null, grant);
+            var result = Assert.IsType<ObjectResult>(await controller.Create(request, default));
+            Assert.Equal(grant ? 400 : 409, result.StatusCode);
+        }
+        Assert.Empty(provider.GetRequiredService<PandaAuthDbContext>().Users);
     }
 
     private static AdminPageResult<AdminUserSummary> PageOf(IActionResult result)
@@ -741,6 +799,17 @@ public class AdminUsersControllerTests
     }
 
     // ---- 在线会话只读视图（Sessions）与列表排序 ----
+
+    [Fact]
+    public async Task LegacyAdminDirectoryDoesNotExposeWorkspaceSecuritySummary()
+    {
+        var (controller, provider, _) = Create();
+        var user = await SeedUserAsync(provider, "directory-member");
+        ActAs(controller, "legacy", "admin");
+        var result = await controller.ListV2(null, null, null, null, null, null, default);
+        var page = Assert.IsType<AdminPageResult<AdminUserSummaryV2>>(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Null(Assert.Single(page.Items, item => item.Id == user.Id).Security);
+    }
 
     [Fact]
     public async Task Sessions_ReturnsOnlyValidRefreshTokens_WithoutSensitiveFields()

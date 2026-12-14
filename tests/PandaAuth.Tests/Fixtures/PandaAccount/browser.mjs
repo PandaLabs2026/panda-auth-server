@@ -16,7 +16,7 @@ const fixture = await mkdtemp(join(tmpdir(), 'account-browser-joint-'));
 const browser = spawn(chrome, [
   '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run', '--disable-background-networking',
   '--no-proxy-server', '--proxy-server=direct://', `--user-data-dir=${fixture}`, '--remote-debugging-port=0',
-  `--host-resolver-rules=MAP auth.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP account.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP * ~NOTFOUND`,
+  `--host-resolver-rules=MAP auth.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP account.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP oasis.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP * ~NOTFOUND`,
   `--ignore-certificate-errors-spki-list=${pin}`, 'about:blank',
 ], { stdio: 'ignore', env: Object.fromEntries(Object.entries(process.env)
   .filter(([name]) => !/^(?:https?_proxy|all_proxy|no_proxy)$/i.test(name))) });
@@ -119,7 +119,9 @@ try {
   });
   await command('Network.enable');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
-  if (journeyMode === 'organizations') {
+  if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
+    await sharedOasis(journeyMode === 'oasis-first');
+  } else if (journeyMode === 'organizations') {
     await identityAdmin('/admin/organizations');
     for (const name of ['alpha', 'bravo']) {
       await clickLabel('新建组织');
@@ -147,7 +149,7 @@ try {
       await clickLabel('开通记录');
       await rendered(platformSubject);
     }
-  } else if (journeyMode === 'identity-admin') {
+  } else if (journeyMode === 'made-grant' || journeyMode === 'cloud-grant' || journeyMode === 'grant-migration' || journeyMode === 'identity-admin' || journeyMode === 'personal-first') {
     // The identity assertions use text and controls, not the appearance of web fonts.
     await command('Network.setBlockedURLs', { urls: ['*.woff2'] });
     await identityAdmin();
@@ -198,53 +200,188 @@ try {
   await rm(fixture, { recursive: true, force: true, maxRetries: 4 });
 }
 
+async function sharedOasis(oasisFirst) {
+  const oasis = 'https://oasis.pandacloud.cc';
+  const accountLogin = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
+  const oasisLogin = oasis + '/api/v1/auth/oidc/challenge';
+  const go = url => command('Page.navigate', { url });
+  const session = (product, active) => {
+    const base = product ? oasis : origin;
+    const endpoint = product ? '/api/v1/auth/me' : '/me/api/session';
+    const expected = !active ? 'r.status === 401' : product ? 'r.ok' :
+      'r.ok && r.json().then(x => x.subject === ' + JSON.stringify(platformSubject) + ')';
+    return waitFor(() => evaluate(`location.origin === ${JSON.stringify(base)} &&
+      location.pathname !== '/signin-oidc' &&
+      fetch(${JSON.stringify(endpoint)}).then(r => ${expected})`), base + (active ? ' signed in' : ' revoked'));
+  };
+  await go(oasisFirst ? oasisLogin : accountLogin);
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/login'`), 'email login');
+  const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
+  await login(operatorLogin, password);
+  await session(oasisFirst, true);
+  await go(oasisFirst ? accountLogin : oasisLogin);
+  await session(!oasisFirst, true);
+  assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, 1);
+  assert.equal(network.some(x => x.startsWith('GET ' + issuer + '/connect/authorize')), false);
+  await visible('[data-slot="sidebar-footer"] button');
+  await evaluate(`document.querySelector('[data-slot="sidebar-footer"] button')
+    .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
+  if (!oasisFirst) await visible('a[href="https://account.pandacloud.cc/me/profile"][target="_blank"]');
+  await waitFor(() => evaluate(`(() => {
+    const logout = [...document.querySelectorAll('[role="menuitem"]')].find(item =>
+      /退出登录|log out|sign out/i.test(item.textContent));
+    if (!logout) return false;
+    logout.click();
+    return true;
+  })()`), 'account menu logout');
+  if (oasisFirst) {
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`),
+      'Me logout return');
+    await session(false, false);
+    await go(oasis + '/api/v1/auth/provider');
+  } else {
+    await rendered('退出未完成');
+    await clickLabel('重试退出');
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(oasis)} && location.pathname === '/'`), 'Oasis logout return');
+    await session(true, false);
+    await go(origin + '/me/signed-out');
+  }
+  assert.equal(network.some(x => x.startsWith('GET ' + issuer + '/connect/logout')), false);
+  await session(oasisFirst, false);
+  await go(oasisFirst ? oasisLogin : accountLogin);
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/login'`),
+    'explicit login required after logout');
+}
+
 async function identityAdmin(users = '/admin/identity/users') {
-  await command('Page.navigate', { url: origin + '/admin/challenge?returnUrl=' + encodeURIComponent(users) });
-  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/login'`), 'issuer login');
+  const migration = journeyMode === 'grant-migration';
+  const cloud = journeyMode === 'cloud-grant';
+  const made = journeyMode === 'made-grant';
+  const grantLabel = made ? '授予PandaMade 管理台' : cloud ? '授予云控制台' : '授予业务运营';
+  const loginOrigin = emailOnly ? origin : issuer;
+  const personalFirst = journeyMode === 'personal-first';
+  const switchAccount = emailOnly && journeyMode === 'identity-admin';
+  const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
+  const admin = origin + '/admin/challenge?returnUrl=' + encodeURIComponent(users);
+  const personalReady = () => waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
+    location.pathname === '/me/security' &&
+    fetch('/me/api/session').then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
+    'personal session for the same subject');
+  await command('Page.navigate', { url: personalFirst || switchAccount ? personal : admin });
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} && location.pathname === ${JSON.stringify(emailOnly ? '/login' : '/account/login')}`), 'issuer login');
   const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
+  if (switchAccount) {
+    await login('browser-role-target@example.test', password);
+    await waitFor(() => evaluate(`location.pathname === '/me/security' &&
+      fetch('/me/api/session').then(r => r.ok && r.json()).then(x => x.subject && x.subject !== ${JSON.stringify(platformSubject)})`),
+      'ordinary personal session');
+    await command('Page.navigate', { url: admin + encodeURIComponent('?page=7') });
+    await rendered('当前账号没有管理权限');
+    assert.equal(await evaluate("new URLSearchParams(location.search).get('returnUrl')"), users);
+    assert.equal(await evaluate("fetch('/me/api/session').then(r => r.status)"), 200);
+    await evaluate(`document.querySelector('a[href*="switchAccount=1"]').click()`);
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/login'`),
+      'switch account login');
+    assert.equal(await evaluate("fetch('/me/api/session').then(r => r.status)"), 401);
+  }
   await login(operatorLogin, password);
   await visible('input[name=Code]');
   await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
   await submit('input[name=Code]');
+  if (personalFirst) {
+    await personalReady();
+    await command('Page.navigate', { url: admin });
+  }
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(users)}`), 'Account shell return');
   if (users === '/admin/organizations') return;
   await waitFor(() => evaluate(`(() => {
+    if (document.body.innerText.includes('browser-role-target@example.test')) return true;
     const link = [...document.querySelectorAll('a')].find(x => x.textContent.trim() === '验证身份管理权限');
     if (!link) return false;
     link.click(); return true;
   })()`), 'identity authorization');
   await rendered('browser-role-target@example.test');
-  await waitFor(() => evaluate(`(() => {
-    const row = [...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'));
-    const button = row?.querySelector('button');
-    if (!button) return false;
-    button.click(); return true;
-  })()`), 'open target roles');
-  await visible('input[type=checkbox]');
-  await waitFor(() => evaluate(`(() => {
-    const label = [...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'reader');
-    if (!label) return false;
-    label.querySelector('input').click(); return true;
-  })()`), 'select role');
-  await clickLabel('前往安全确认');
-  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/security/admin-action' &&
+  if (emailOnly) {
+    await rendered(grantLabel);
+    const security = await evaluate(`(() => {
+      const row = [...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'));
+      const summary = row?.querySelector('details summary');
+      if (!summary) return null;
+      summary.click();
+      return summary.innerText;
+    })()`);
+    if (migration) assert.equal(security, null);
+    else {
+      assert.equal(security, '未绑定验证器');
+      await rendered('有效共享会话 0 条');
+    }
+    if (!made) assert.equal(await evaluate("document.body.innerText.includes('授予PandaMade 管理台')"), false);
+    if (!cloud) assert.equal(await evaluate("document.body.innerText.includes('授予云控制台')"), false);
+    assert.equal(await evaluate("document.body.innerText.includes('变更角色')"), false);
+    if (migration) {
+      assert.equal(await evaluate("/变更角色|授予身份管理|撤销业务运营/.test(document.body.innerText)"), false);
+      for (const path of ['user-roles', 'client-secret'])
+        assert.equal(await evaluate(`fetch('/admin/api/identity/actions/${path}', {method: 'POST'}).then(r => r.status)`), 404);
+    } else assert.equal(await evaluate("document.body.innerText.includes('订单与权益')"), false);
+    await clickLabel(grantLabel);
+  } else {
+    await waitFor(() => evaluate(`(() => {
+      const row = [...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'));
+      const button = row?.querySelector('button');
+      if (!button) return false;
+      button.click(); return true;
+    })()`), 'open target roles');
+    await visible('input[type=checkbox]');
+    await waitFor(() => evaluate(`(() => {
+      const label = [...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'reader');
+      if (!label) return false;
+      label.querySelector('input').click(); return true;
+    })()`), 'select role');
+    await clickLabel('前往安全确认');
+  }
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} && location.pathname === '/account/security/admin-action' &&
     !document.querySelector('#action-confirm')?.hidden && document.querySelector('#action-confirm') !== null`), 'issuer action confirmation');
+  if (emailOnly) await rendered(grantLabel + '准入权限');
   await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
   await fill('#action-password', password);
   await submit('#action-totp');
-  await rendered('角色变更已提交。');
+  await rendered(emailOnly ? '应用授权已更新。' : '角色变更已提交。');
   assert.equal(await evaluate('location.hash'), '');
   assert.match(await evaluate('document.querySelector("main code")?.textContent ?? document.querySelector("code").textContent'), /^[a-f\d-]{36}$/i);
 
-  await evaluate(`(async () => {
-    const session = await fetch('/admin/api/session').then(r => r.json());
-    const form = document.createElement('form'); form.method = 'post'; form.action = '/admin/logout';
-    const input = document.createElement('input'); input.type = 'hidden'; input.name = session.csrfName; input.value = session.csrfToken;
-    form.append(input); document.body.append(form); form.submit();
-  })()`);
-  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/admin/login'`), 'shared logout return');
+  if (emailOnly && !migration) {
+    await command('Page.navigate', { url: personal });
+    await personalReady();
+    assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, switchAccount ? 2 : 1);
+    assert.equal(network.some(x => x.startsWith('POST ' + issuer + '/account/login')), false);
+    for (const path of ['/admin/api/session', '/admin/api/identity/users'])
+      assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 200, path);
+  }
+  if (personalFirst) {
+    await logoutPublic();
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`), 'Me logout return');
+  } else {
+    await evaluate(`(async () => {
+      const session = await fetch('/admin/api/session').then(r => r.json());
+      const form = document.createElement('form'); form.method = 'post'; form.action = '/admin/logout';
+      const input = document.createElement('input'); input.type = 'hidden'; input.name = session.csrfName; input.value = session.csrfToken;
+      form.append(input); document.body.append(form); form.submit();
+    })()`);
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/admin/login'`), 'shared logout return');
+  }
+  if (emailOnly && !migration) {
+    for (const path of ['/admin/api/session', '/me/api/session'])
+      assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 401, path);
+  }
   assert.equal(await evaluate(`fetch('/admin/api/identity/users').then(r => r.status)`), 401);
-  console.log('Real issuer, Account shell, identity work area, confirmed role change and logout passed in Chromium.');
+  if (emailOnly && !migration) {
+    // A cleared BFF cookie alone cannot prove the issuer session was revoked.
+    await command('Page.navigate', { url: personalFirst ? admin : personal });
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
+      location.pathname === '/login' && !!document.querySelector('form[action^="/login?flow="] input[name=Password]')`),
+      'explicit sign-in after shared logout');
+  }
+  console.log('Issuer, Account shell, identity action and logout passed in Chromium.');
 }
 
 async function registerAndSubscribe() {
@@ -361,7 +498,9 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  assert.equal(action, emailOnly ? loginPath + '/email' : loginPath);
+  const accountLogin = emailOnly && ['made-grant', 'cloud-grant', 'grant-migration', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
+  assert.equal(action, accountLogin ? '/login?flow=email'
+    : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);
   await fill('input[name=Password]', password);
   await submit(credential);

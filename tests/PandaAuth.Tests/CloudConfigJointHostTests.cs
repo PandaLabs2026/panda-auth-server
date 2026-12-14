@@ -46,7 +46,14 @@ public sealed class CloudConfigJointHostTests
         if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException("Registered Linux fixture required.");
         var pg=new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PANDA_AUTH_CONFIG_TEST_POSTGRES"));
         var root=Directory.CreateTempSubdirectory("auth-joint-").FullName;File.SetUnixFileMode(root,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
-        using var rsa=RSA.Create(3072);var request=new CertificateRequest("CN=auth.appliket.com",rsa,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);var san=new SubjectAlternativeNameBuilder();san.AddDnsName("auth.appliket.com");request.CertificateExtensions.Add(san.Build());request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection{new("1.3.6.1.5.5.7.3.1")},true));using var certificate=request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1),DateTimeOffset.UtcNow.AddHours(1));
+        var issuer = new Uri(CloudConfigScopes.Issuer);
+        using var rsa = RSA.Create(3072);
+        var request = new CertificateRequest("CN=" + issuer.IdnHost, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName(issuer.IdnHost);
+        request.CertificateExtensions.Add(san.Build());
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.1") }, true));
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
         var password="Aa!9"+Convert.ToHexString(RandomNumberGenerator.GetBytes(20));var secret=Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));var console=Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
         var policy=new JointHostPolicy(root,pg.Host!,Environment.GetEnvironmentVariable("PANDA_AUTH_CONFIG_TEST_RUN")!,Convert.ToBase64String(certificate.Export(X509ContentType.Pkcs12)),password,secret,console);
         var start=new ProcessStartInfo("dotnet"){WorkingDirectory=root,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,UseShellExecute=false};
@@ -59,7 +66,7 @@ public sealed class CloudConfigJointHostTests
             var ready=await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60));
             if(ready!="AUTH_CONFIG_JOINT_READY"){process.StandardInput.Close();await process.WaitForExitAsync();var diagnostic=Path.Combine(root,"failure.json");Assert.Fail(await error+(File.Exists(diagnostic)?await File.ReadAllTextAsync(diagnostic):""));}
             using var handler=new SocketsHttpHandler{AllowAutoRedirect=false,UseCookies=true,ConnectCallback=async(_,ct)=>{var socket=new Socket(AddressFamily.Unix,SocketType.Stream,ProtocolType.Unspecified);try{await socket.ConnectAsync(new UnixDomainSocketEndPoint(Path.Combine(root,"auth.sock")),ct);return new NetworkStream(socket,true);}catch{socket.Dispose();throw;}},SslOptions=new SslClientAuthenticationOptions{RemoteCertificateValidationCallback=(_,cert,_,errors)=>cert is not null&&(errors&SslPolicyErrors.RemoteCertificateNameMismatch)==0&&cert.GetCertHashString(HashAlgorithmName.SHA256)==certificate.GetCertHashString(HashAlgorithmName.SHA256)}};
-            using var browser=new HttpClient(handler){BaseAddress=new Uri(CloudConfigScopes.Issuer),Timeout=TimeSpan.FromSeconds(20)};
+            using var browser=new HttpClient(handler){BaseAddress=issuer,Timeout=TimeSpan.FromSeconds(20)};
             using(var discovery=await browser.GetAsync(".well-known/openid-configuration")){Assert.Equal(HttpStatusCode.OK,discovery.StatusCode);using var json=JsonDocument.Parse(await discovery.Content.ReadAsStringAsync());Assert.Equal(CloudConfigScopes.Issuer,json.RootElement.GetProperty("issuer").GetString());}
             const string verifier="config-joint-pkce-verifier-012345678901234567890123456789";
             var clientId=fleetRead?FirstPartyClients.FleetAdminWeb:FirstPartyClients.CloudConsoleWeb;

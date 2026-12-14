@@ -66,9 +66,14 @@ try
     await db.Database.MigrateAsync();
     var password="Fixture-aA1!"+Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
     var users=new UserService(db,new Argon2idPasswordHasher(),TimeProvider.System);
-    var team=new PandaUser { UserName="team@pandamade.test", Email="team@pandamade.test", EmailConfirmed=true, Nickname="Team fixture" };
-    var ungranted=new PandaUser { UserName="ungranted@pandamade.test", Email="ungranted@pandamade.test", EmailConfirmed=true, Nickname="Ungrant fixture" };
+    // This legacy issuer fixture exercises the management client before StaffGrant is granted.
+    var team=new PandaUser { UserName="team@pandamade.test", Email="team@pandamade.test", EmailConfirmed=true, Audience=AccountAudience.Platform };
+    var ungranted=new PandaUser { UserName="ungranted@pandamade.test", Email="ungranted@pandamade.test", EmailConfirmed=true, Audience=AccountAudience.Platform };
     foreach (var user in new[]{team,ungranted}) if (!(await users.CreateAsync(user,password)).Succeeded) throw new InvalidOperationException();
+    db.UserProfiles.AddRange(
+        new UserProfile { UserId=team.Id, DisplayName="Team fixture", Revision=Guid.NewGuid().ToString("N") },
+        new UserProfile { UserId=ungranted.Id, DisplayName="Ungrant fixture", Revision=Guid.NewGuid().ToString("N") });
+    await db.SaveChangesAsync();
     var state=new { identityDatabase=name, identityConnection=baseConnection.ConnectionString, password,
         username=team.UserName,subject=team.Id,ungrantedUsername=ungranted.UserName,ungrantedSubject=ungranted.Id,
         adminSecret=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)),apiSecret=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)) };

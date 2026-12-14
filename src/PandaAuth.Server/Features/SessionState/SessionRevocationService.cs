@@ -12,6 +12,24 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
 {
     private const int MaxSessionIdLength = 256;
 
+    internal async Task RecordAsync(AccountBrowserSession session, CancellationToken cancellationToken)
+    {
+        if (db.Database.IsNpgsql())
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO panda_account_browser_sessions ("SessionIdHash", "UserId", "SecurityVersion", "PlatformVersion", "ExpiresAt")
+                VALUES ({session.SessionIdHash}, {session.UserId}, {session.SecurityVersion}, {session.PlatformVersion}, {session.ExpiresAt})
+                ON CONFLICT ("SessionIdHash") DO UPDATE
+                SET "ExpiresAt" = GREATEST(panda_account_browser_sessions."ExpiresAt", EXCLUDED."ExpiresAt")
+                """, cancellationToken);
+            return;
+        }
+        var existing = await db.AccountBrowserSessions.FindAsync([session.SessionIdHash], cancellationToken);
+        if (existing is null) db.AccountBrowserSessions.Add(session);
+        else if (existing.ExpiresAt < session.ExpiresAt) existing.ExpiresAt = session.ExpiresAt;
+        await db.SaveChangesAsync(cancellationToken);
+    }
+
     public async Task<bool> IsRevokedAsync(string clientId, string sessionId, CancellationToken cancellationToken)
     {
         var retention = GetRetention(clientId);

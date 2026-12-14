@@ -1,6 +1,8 @@
 using Microsoft.AspNetCore.HttpOverrides;
 using Npgsql;
 using PandaAuth.Server.Features.Authorization;
+using PandaAuth.Server.Domain;
+using PandaAuth.Shared;
 using PandaAuth.Server.Infrastructure.Messaging;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
@@ -53,6 +55,7 @@ public static class StartupConfiguration
             if (options.Seed.Enabled) Check("Auth:Seed", "seed_permissions_invalid", () => SeedPermissionPolicy.Validate(options.Seed));
             return new(1, errors.Count == 0, errors.ToArray());
         }
+        Check("Auth:ApplicationGrants", "account_cutover_invalid", () => ValidateAccountCutover(configuration));
         Check("Auth:NativeLogin", "native_login_invalid", () =>
             NativeLoginRoute.ReadSettings(configuration, environment, options.TenantRouting));
         Check("PANDA_AUTH_TRUSTED_PROXY", "proxy_invalid", () => TenantForwardedHeaders.Configure(new ForwardedHeadersOptions(), configuration));
@@ -75,6 +78,45 @@ public static class StartupConfiguration
             if (!EmailIsValid(email, production)) throw new InvalidOperationException();
         });
         return new(1, errors.Count == 0, errors.ToArray());
+    }
+
+    private static void ValidateAccountCutover(IConfiguration config)
+    {
+        var unified = AccountAdmission.IsUnified(config);
+        if (config.GetValue<bool>(LoginSessionService.AccountSsoKey) &&
+            (!unified || !config.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled)))
+            throw new InvalidOperationException();
+
+        var grants = config.GetSection("Auth:ApplicationGrants");
+        var enforce = grants.GetSection("Enforce");
+        // IConfiguration keys ignore case. Reject unrecognized applications and nested
+        // or empty switches so a misspelling cannot silently retain the old admission.
+        string[] keys = [ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin,
+            ApplicationGrant.CloudConsole, ApplicationGrant.PandaMadeAdmin];
+        if (enforce.Value is not null || enforce.GetChildren().Any(item =>
+            !keys.Contains(item.Key, StringComparer.OrdinalIgnoreCase) || item.GetChildren().Any() ||
+            !bool.TryParse(item.Value, out _)))
+            throw new InvalidOperationException();
+
+        var migration = config.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly");
+        var actions = config.GetValue<bool>("IdentityWorkspace:GrantActionsOnly");
+        if (migration && (actions || !unified || !AccountEmailLogin.Required(config, "panda-account-admin-web") ||
+            enforce.GetValue<bool>(ApplicationGrant.AccountAdmin) || enforce.GetValue<bool>(ApplicationGrant.IdentityAdmin)))
+            throw new InvalidOperationException();
+        if ((actions || grants.GetValue<bool>("AdminShell")) &&
+            !ApplicationGrantValidation.IdentityEnabled(config, PandaAuthAdminApi.ClientId))
+            throw new InvalidOperationException();
+
+        CheckProduct(FirstPartyClients.CloudConsoleWeb, ApplicationGrant.CloudConsole, "ManageCloudConsole");
+        CheckProduct(FirstPartyClients.PandamadeAdmin, ApplicationGrant.PandaMadeAdmin, "ManagePandaMadeAdmin");
+
+        void CheckProduct(string client, string key, string manage)
+        {
+            if (enforce.GetValue<bool>(key) && !ApplicationGrantValidation.UsesIndependentAdmission(config, client))
+                throw new InvalidOperationException();
+            if (grants.GetValue<bool>(manage) && (!actions || !AccountEmailLogin.Required(config, client)))
+                throw new InvalidOperationException();
+        }
     }
 
     internal static bool EmailIsValid(EmailOptions options, bool production) => !production ||

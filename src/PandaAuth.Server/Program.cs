@@ -37,6 +37,14 @@ await RunServerAsync(args);
 // Keep Web startup out of the decode entry point so its JIT does not resolve the hosting graph.
 static async Task RunServerAsync(string[] args)
 {
+    if (args.Contains(ClientInventoryCommand.Name, StringComparer.Ordinal))
+    {
+        Environment.ExitCode = args.Length == 1 && Environment.GetEnvironmentVariable("Auth__Issuer") == ApplicationGrantAuditCommand.Issuer
+            ? await ClientInventoryCommand.RunAsync(Environment.GetEnvironmentVariable("PANDA_AUTH_CLIENT_AUDIT_CONNECTION"), Console.Out)
+            : 1;
+        return;
+    }
+
     if (MachineRegistrationCommand.IsRequested(args))
     {
         var commandBuilder = WebApplication.CreateBuilder([]);
@@ -143,6 +151,16 @@ static async Task RunServerAsync(string[] args)
         return;
     }
 
+    if (args.Any(arg => arg is ApplicationGrantAuditCommand.Name or ApplicationGrantAuditCommand.Verify))
+    {
+        Environment.ExitCode = args.Length == 1 && Environment.GetEnvironmentVariable("Auth__Issuer") == ApplicationGrantAuditCommand.Issuer
+            ? await ApplicationGrantAuditCommand.RunAsync(
+                Environment.GetEnvironmentVariable("PANDA_AUTH_GRANT_AUDIT_CONNECTION"), Console.In, Console.Out,
+                args[0] == ApplicationGrantAuditCommand.Verify)
+            : 1;
+        return;
+    }
+
     if (args.Contains(EmailLoginReadinessCommand.Name, StringComparer.Ordinal))
     {
         Environment.ExitCode = args.Length == 1
@@ -240,6 +258,8 @@ static async Task RunServerAsync(string[] args)
     var authOptions = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
     builder.Services.AddSingleton(authOptions.TenantRouting);
     builder.Services.AddScoped<AccountAdmission>();
+    builder.Services.AddScoped<ApplicationGrantStore>();
+    builder.Services.AddScoped<ApplicationGrantValidation>();
     var nativeLogin = isMigrateCommand ? null : NativeLoginRoute.ReadSettings(builder.Configuration, builder.Environment, authOptions.TenantRouting);
     if (!isMigrateCommand &&
         (nativeLogin?.ResourceAccess ?? NativeLoginRoute.ReadResourceAccess(builder.Configuration)) is { } nativeResource)

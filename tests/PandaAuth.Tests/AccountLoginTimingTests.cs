@@ -102,6 +102,73 @@ public class AccountLoginTimingTests
         Assert.Empty(provider.GetRequiredService<PandaAuthDbContext>().LoginLogs);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("https://t0000-auth.pandacloud.cc/")]
+    [InlineData("https://auth.pandacloud.cc.invalid/")]
+    [InlineData("https://auth.pandamade.net/")]
+    public void CloudAndPandaMadeEmailLoginAreRestrictedToTheInternetIssuer(string? issuer)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config["Auth:Issuer"] = issuer;
+        config["Auth:EmailLogin:CloudConsoleWebEnabled"] = "true";
+        config["Auth:EmailLogin:PandaMadeAdminEnabled"] = "true";
+        Assert.False(AccountEmailLogin.Required(config, FirstPartyClients.CloudConsoleWeb));
+        Assert.False(AccountEmailLogin.Required(config, FirstPartyClients.PandamadeAdmin));
+    }
+
+    [Theory]
+    [InlineData("panda-account-web", "AccountWebEnabled", AccountAudience.Public)]
+    [InlineData("oasis-shared-web", "OasisSharedWebEnabled", AccountAudience.Public)]
+    [InlineData("panda-drive-desktop", "DriveDesktopEnabled", AccountAudience.Public)]
+    [InlineData("bamboo-web", "BambooWebEnabled", AccountAudience.Public)]
+    [InlineData("cloud-console-web", "CloudConsoleWebEnabled", AccountAudience.Platform)]
+    [InlineData("pandamade-admin", "PandaMadeAdminEnabled", AccountAudience.Platform)]
+    [InlineData("panda-account-admin-web", "AccountAdminEnabled", AccountAudience.Platform)]
+    public async Task AccountEmailChallenge_BindsClientAndReturnUrlAndNeverFallsBack(
+        string clientId, string setting, AccountAudience audience)
+    {
+        var hasher = new RecordingPasswordHasher();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
+            ["Auth:EmailLogin:" + setting] = "true",
+        }).Build();
+        using var provider = TestUserStoreHost.Create(passwordHasher: hasher, configuration: configuration);
+        var users = provider.GetRequiredService<UserService>();
+        var credentials = UnknownUser("owner@example.test");
+        var user = new PandaUser { UserName = "legacy", Audience = audience, Email = credentials.UserName, EmailConfirmed = true };
+        Assert.True((await users.CreateAsync(user, credentials.Password)).Succeeded);
+        Assert.False(AccountEmailLogin.UsesEmail(configuration, audience));
+        foreach (var client in new[] { "panda-account-web", "panda-account-admin-web", "bamboo-web", "bamboo-web-other",
+                     "panda-drive-desktop", "panda-drive-desktop-other", "oasis-shared-web",
+                     "oasis-web", "oasis-shared-web-other", "cloud-console-web", "cloud-console-web-other", "pandamade-admin", "pandamade-web", "pandamade-admin-other", "fleet-admin-web" })
+            Assert.Equal(client == clientId, AccountEmailLogin.Required(configuration, client));
+        Assert.True(AccountEmailLogin.ProtectsEmail(configuration, user));
+        Assert.False(AccountEmailLogin.Satisfied(configuration, clientId, null, user));
+        var controller = TestUserStoreHost.CreateAccountController(provider, hasher);
+        var target = "/connect/authorize?client_id=" + clientId;
+        var token = EmailLoginContinuation.Issue(controller.HttpContext, target, audience, clientId);
+        Assert.IsType<BadRequestResult>(await controller.Login(continuation: token + "bad"));
+        var view = Assert.IsType<ViewResult>(await controller.Login(continuation: token));
+        Assert.Equal(true, view.ViewData["EmailLogin"]);
+        Assert.Equal(audience == AccountAudience.Public, view.ViewData["PublicLogin"]);
+        LoginViewModel Form(string name) => new()
+        {
+            Continuation = token, ReturnUrl = "/wrong", UserName = name, Password = credentials.Password,
+        };
+        controller.Request.Path = "/account/login";
+        Assert.IsType<BadRequestResult>(await controller.Login(Form("legacy"), CancellationToken.None));
+        controller.Request.Path = "/account/login/email";
+        Assert.IsType<ViewResult>(await controller.Login(Form("legacy"), CancellationToken.None));
+        controller = TestUserStoreHost.CreateAccountController(provider, hasher);
+        controller.Request.Path = "/account/login/email";
+        var result = await controller.Login(Form(credentials.UserName), CancellationToken.None);
+        Assert.Equal(target, Assert.IsType<LocalRedirectResult>(result).Url);
+        configuration["Auth:EmailLogin:" + setting] = "false";
+        Assert.IsType<BadRequestResult>(await controller.Login(Form(credentials.UserName), CancellationToken.None));
+    }
+
     private static LoginViewModel UnknownUser(string userName = "ghost-user") => new()
     {
         UserName = userName,
@@ -155,7 +222,7 @@ public class AccountLoginTimingTests
         var hasher = new RecordingPasswordHasher();
         using var provider = TestUserStoreHost.Create(passwordHasher: hasher);
         var userManager = provider.GetRequiredService<UserService>();
-        var frozen = new PandaUser { UserName = "frozen-user", Status = UserStatus.Frozen };
+        var frozen = new PandaUser { Audience = AccountAudience.Platform, UserName = "frozen-user", Status = UserStatus.Frozen };
         Assert.True((await userManager.CreateAsync(frozen, "Sup3r$ecret-Password")).Succeeded);
 
         var controller = TestUserStoreHost.CreateAccountController(provider, hasher);

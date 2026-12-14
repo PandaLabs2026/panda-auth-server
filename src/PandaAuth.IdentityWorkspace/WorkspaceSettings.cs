@@ -1,8 +1,11 @@
 namespace PandaAuth.IdentityWorkspace;
 
 internal sealed record WorkspaceSettings(Uri PublicOrigin, Uri Issuer, Uri ShellOrigin, Uri AuthApiOrigin,
-    string ShellSecret, string ClientSecret, string KeyDirectory, string? ActionChannelSecret)
+    string ShellSecret, string ClientSecret, string KeyDirectory, string? ActionChannelSecret, bool GrantMigrationOnly = false,
+    bool GrantActionsOnly = false)
 {
+    internal bool GrantsOnly => GrantMigrationOnly || GrantActionsOnly;
+
     public static WorkspaceSettings Read(IConfiguration config)
     {
         string Required(string name) => config["IdentityWorkspace:" + name] is { Length: > 0 } value
@@ -24,7 +27,10 @@ internal sealed record WorkspaceSettings(Uri PublicOrigin, Uri Issuer, Uri Shell
             || actionSecret.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_')
             || actionSecret == shellSecret || actionSecret == clientSecret))
             throw new InvalidOperationException("Identity actions need a dedicated credential.");
-        return new(origin, issuer, shell, api, shellSecret, clientSecret, keys, actionSecret);
+        var migration = config.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly");
+        var actions = config.GetValue<bool>("IdentityWorkspace:GrantActionsOnly");
+        if (migration && actions) throw new InvalidOperationException("Grant modes are mutually exclusive.");
+        return new(origin, issuer, shell, api, shellSecret, clientSecret, keys, actionSecret, migration, actions);
     }
 
     private static Uri Origin(string value, bool loopback = false)

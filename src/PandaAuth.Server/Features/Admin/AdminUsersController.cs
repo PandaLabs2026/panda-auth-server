@@ -140,8 +140,69 @@ public sealed class AdminUsersController(
         var items = await ordered.ThenBy(row => row.User.Id)
             .Skip(PaginationOffset.Calculate(pageNumber, size)).Take(size)
             .Select(row => new AdminUserSummaryV2(
-                row.User.Id, row.User.Email, row.DisplayName, row.User.Status, row.User.CreatedAt))
+                row.User.Id, row.User.Email, row.DisplayName, row.User.Status, row.User.CreatedAt)
+                { EmailConfirmed = row.User.EmailConfirmed })
             .ToListAsync(cancellationToken);
+        if (items.Count > 0)
+        {
+            var ids = items.Select(item => item.Id).ToArray();
+            var actor = User.FindFirstValue(Claims.Subject) ?? "";
+            var editable = MayManageGrants(actor);
+            var assignments = await db.ApplicationGrants.AsNoTracking()
+                .Where(g => ids.Contains(g.UserId) && g.Version > 0)
+                .Select(g => new { g.UserId, g.ApplicationKey, g.Enabled, g.Version }).ToListAsync(cancellationToken);
+            var memberships = await (from membership in db.UserRoles
+                join role in db.Roles on membership.RoleId equals role.Id
+                where ids.Contains(membership.UserId) && role.Name != null
+                select new { membership.UserId, role.Name }).ToListAsync(cancellationToken);
+            // Only the independently authorized identity workspace receives this projection.
+            // Bound both queries to the page. Never return session identifiers or event metadata.
+            Dictionary<string, AdminUserSecuritySummary>? security = null;
+            if (ApplicationGrantValidation.IdentityTicket(User))
+            {
+                var services = HttpContext.RequestServices;
+                var now = services.GetRequiredService<TimeProvider>().GetUtcNow();
+                var enabled = services.GetRequiredService<LoginSessionService>().AccountSsoEnabled;
+                var versions = await db.Users.AsNoTracking().Where(u => ids.Contains(u.Id) &&
+                        u.Status == UserStatus.Active && u.SecurityStamp != null && u.SecurityStamp != "")
+                    .Select(u => new PandaUser { Id = u.Id, SecurityStamp = u.SecurityStamp })
+                    .ToListAsync(cancellationToken);
+                var current = versions.Select(AccountSecurityVersion.From).ToArray();
+                security = await db.Users.AsNoTracking().Where(u => ids.Contains(u.Id))
+                    .Select(u => new
+                    {
+                        u.Id,
+                        Bound = db.TotpFactors.Any(f => f.UserId == u.Id && f.ConfirmedAt != null && f.RevokedAt == null),
+                        Sessions = enabled ? db.AccountBrowserSessions.Count(s =>
+                            s.UserId == u.Id && s.ExpiresAt > now && current.Contains(s.SecurityVersion) &&
+                            (s.PlatformVersion == null || (u.Audience == AccountAudience.Platform &&
+                                s.PlatformVersion == u.PlatformAccessVersion)) &&
+                            !db.SessionRevocations.Any(r => r.ClientId == PandaAuthSessionApi.SsoPartition &&
+                                r.SessionIdHash == s.SessionIdHash && r.ExpiresAt > now)) : (int?)null,
+                        Latest = db.SecurityEvents.Where(e => e.UserId == u.Id)
+                            .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
+                            .Select(e => new { e.EventType, e.CreatedAt }).FirstOrDefault()
+                    })
+                    .ToDictionaryAsync(u => u.Id, u => new AdminUserSecuritySummary(
+                        u.Bound, u.Sessions, u.Latest?.EventType, u.Latest?.CreatedAt), cancellationToken);
+            }
+            var applications = assignments.ToLookup(g => g.UserId);
+            var roles = memberships.ToLookup(m => m.UserId, m => m.Name!);
+            items = items.Select(item => item with
+            {
+                Security = security?.GetValueOrDefault(item.Id),
+                Applications = applications[item.Id].Where(g => g.Enabled).Select(g => g.ApplicationKey)
+                    .Order(StringComparer.Ordinal).ToArray(),
+                EditableGrantVersions = editable && actor != item.Id
+                    ? new[] { ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin, ApplicationGrant.CloudConsole, ApplicationGrant.PandaMadeAdmin }
+                        .Where(key => CanChangeGrant(configuration, User, item.Id, key, true,
+                            applications[item.Id].SingleOrDefault(g => g.ApplicationKey == key)?.Version ?? 0))
+                        .ToDictionary(
+                        key => key, key => applications[item.Id].SingleOrDefault(g => g.ApplicationKey == key)?.Version ?? 0)
+                    : null,
+                IdentityRoles = roles[item.Id].Order(StringComparer.Ordinal).ToArray(),
+            }).ToList();
+        }
         return Ok(new AdminPageResult<AdminUserSummaryV2>(items, total, pageNumber, size));
     }
 
@@ -174,6 +235,9 @@ public sealed class AdminUsersController(
         if (request is null)
             return Problem(statusCode: StatusCodes.Status400BadRequest, title: "请求体不能为空");
 
+        var unified = AccountAdmission.IsUnified(configuration);
+        if (unified && request.GrantAdminRole)
+            return Problem(statusCode: StatusCodes.Status400BadRequest, title: "请在账号激活后单独授予管理权限。");
         var activateByEmail = request.ActivateByEmail;
         var email = string.IsNullOrWhiteSpace(request.Email) ? null : request.Email.Trim();
         if (activateByEmail)
@@ -183,7 +247,14 @@ public sealed class AdminUsersController(
             if (!string.IsNullOrEmpty(request.Password) || !string.IsNullOrEmpty(request.UserName) || request.GrantAdminRole)
                 return Problem(statusCode: StatusCodes.Status400BadRequest, title: "邮件激活由本人设置密码，激活后再授予管理员角色");
         }
-        else if (AccountEmailLogin.UsesEmail(configuration, AccountAudience.Platform))
+        else if (AccountEmailLogin.UsesEmail(configuration, AccountAudience.Platform) ||
+            AccountEmailLogin.Required(configuration, "panda-account-web") ||
+            AccountEmailLogin.Required(configuration, FirstPartyClients.CloudConsoleWeb) ||
+            AccountEmailLogin.Required(configuration, FirstPartyClients.PandamadeAdmin) ||
+            AccountEmailLogin.Required(configuration, AccountEmailLogin.OasisSharedWeb) ||
+            AccountEmailLogin.Required(configuration, AccountEmailLogin.DriveDesktop) ||
+            AccountEmailLogin.Required(configuration, AccountEmailLogin.BambooWeb) ||
+            AccountEmailLogin.Required(configuration, "panda-account-admin-web"))
         {
             return Problem(statusCode: StatusCodes.Status409Conflict, title: "此实例需要使用邮件激活建号");
         }
@@ -200,6 +271,7 @@ public sealed class AdminUsersController(
 
         var user = new PandaUser
         {
+            Audience = !unified && request.GrantAdminRole ? AccountAudience.Platform : AccountAudience.Public,
             UserName = activateByEmail ? email : request.UserName.Trim(),
             Email = email,
             EmailConfirmed = false,
@@ -447,6 +519,101 @@ public sealed class AdminUsersController(
             "管理员 {Actor} 重置了用户 {UserId}（{UserName}）的密码。", User.FindFirst(Claims.Subject)?.Value, user.Id, user.UserName);
 
         return Ok(new AdminResetPasswordResponse(password));
+    }
+
+    public sealed record ApplicationGrantRequest(string? ApplicationKey, bool? Enabled, long? ExpectedVersion);
+
+    private bool MayManageGrants(string actor) => MayManageGrants(configuration, actor);
+
+    internal static bool MayManageGrants(IConfiguration? configuration, string actor) =>
+        !string.IsNullOrWhiteSpace(actor) &&
+        configuration?["Auth:ApplicationGrants:Operators"]?.Split(',',
+            StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Contains(actor, StringComparer.Ordinal) == true;
+
+    // Before cutover, permit only individually approved first grants. Legacy
+    // tokens must never manage grants after independent admission starts.
+    internal static bool CanChangeGrant(IConfiguration? config, System.Security.Claims.ClaimsPrincipal actor,
+        string target, string application, bool enabled, long version)
+    {
+        if (config is null) return false;
+        var migration = config.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly");
+        var actions = config.GetValue<bool>("IdentityWorkspace:GrantActionsOnly");
+        if (migration == actions) return false;
+        if (application == ApplicationGrant.PandaMadeAdmin &&
+            (!actions || !config.GetValue<bool>("Auth:ApplicationGrants:ManagePandaMadeAdmin") ||
+             !AccountEmailLogin.Required(config, FirstPartyClients.PandamadeAdmin))) return false;
+        if (application == ApplicationGrant.CloudConsole &&
+            (!actions || !config.GetValue<bool>("Auth:ApplicationGrants:ManageCloudConsole") ||
+             !AccountEmailLogin.Required(config, FirstPartyClients.CloudConsoleWeb))) return false;
+        if (ApplicationGrantValidation.IdentityEnabled(config, PandaAuthAdminApi.ClientId))
+            return actions && ApplicationGrantValidation.IdentityTicket(actor);
+        return migration &&
+            enabled && version == 0 && AccountAdmission.IsUnified(config) &&
+            AccountEmailLogin.Required(config, "panda-account-admin-web") &&
+            !actor.HasClaim(c => c.Type == ApplicationGrantValidation.VersionClaim) &&
+            !config.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}") &&
+            !config.GetValue<bool>($"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}") &&
+            config[$"Auth:ApplicationGrants:Migration:{application}"]?.Split(',',
+                StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                .Contains(target, StringComparer.Ordinal) == true;
+    }
+
+    [HttpGet("~" + PandaAuthAdminApi.UserApplicationGrantsTemplate)]
+    public async Task<IActionResult> GetApplicationGrants(string id, CancellationToken ct)
+    {
+        if (!MayManageGrants(User.FindFirstValue(Claims.Subject) ?? "")) return StatusCode(StatusCodes.Status403Forbidden);
+        if (!await db.Users.AnyAsync(u => u.Id == id, ct)) return NotFound();
+        return Ok(await db.ApplicationGrants.AsNoTracking().Where(g => g.UserId == id)
+            .OrderBy(g => g.ApplicationKey)
+            .Select(g => new { g.ApplicationKey, g.Enabled, g.Version, g.GrantedAt, g.GrantedBy, g.RevokedAt, g.RevokedBy })
+            .ToListAsync(ct));
+    }
+
+    [HttpPut("~" + PandaAuthAdminApi.UserApplicationGrantsTemplate)]
+    public async Task<IActionResult> SetApplicationGrant(string id, [FromBody] ApplicationGrantRequest? request,
+        CancellationToken ct)
+    {
+        var actorId = User.FindFirstValue(Claims.Subject) ?? "";
+        if (!MayManageGrants(actorId) || actorId == id) return StatusCode(StatusCodes.Status403Forbidden);
+        if (request?.ApplicationKey is not (ApplicationGrant.AccountAdmin or ApplicationGrant.IdentityAdmin or ApplicationGrant.CloudConsole or ApplicationGrant.PandaMadeAdmin) ||
+            request.Enabled is not { } enabled || request.ExpectedVersion is not { } version || version < 0)
+            return BadRequest();
+        if (!CanChangeGrant(configuration, User, id, request.ApplicationKey, enabled, version))
+            return StatusCode(StatusCodes.Status403Forbidden);
+        var parameters = new Dictionary<string, string?>
+        {
+            ["applicationKey"] = request.ApplicationKey,
+            ["enabled"] = enabled ? "true" : "false",
+            ["expectedVersion"] = version.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        };
+        if (await MfaOperationGrantGate.ConsumeAsync(this, grants, securityEvents, actorId,
+                MfaOperations.AdminSetApplicationGrant, id, parameters, ct) is { } denied)
+            return denied;
+
+        await using var transaction = await AccountSecurityTransaction.BeginAsync(db, ct);
+        foreach (var subject in new[] { actorId, id }.Order(StringComparer.Ordinal))
+            await AccountSecurityTransaction.LockUserAsync(db, subject, ct);
+        var actor = await userManager.FindByIdAsync(actorId);
+        if (actor is not { EmailConfirmed: true } || !AccountSecurityVersion.Matches(User, actor) ||
+            !await AdminApiAuthorization.CurrentActorAsync(actor, User, userManager,
+                HttpContext.RequestServices.GetRequiredService<AccountAdmission>(), ct) ||
+            !(await userManager.GetRolesAsync(actor)).Contains(PandaUser.AdminRole, StringComparer.OrdinalIgnoreCase))
+            return StatusCode(StatusCodes.Status403Forbidden);
+        if (!ApplicationGrantValidation.IdentityTicket(User))
+        {
+            var target = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == id, ct);
+            if (target is not { Audience: AccountAudience.Platform } ||
+                !CanChangeGrant(configuration, User, id, request.ApplicationKey, enabled, version) ||
+                (request.ApplicationKey == ApplicationGrant.IdentityAdmin &&
+                    !(await userManager.GetRolesAsync(target)).Contains(PandaUser.AdminRole, StringComparer.OrdinalIgnoreCase)))
+                return StatusCode(StatusCodes.Status403Forbidden);
+        }
+        var store = HttpContext.RequestServices.GetRequiredService<ApplicationGrantStore>();
+        var state = await store.ChangeAsync(id, request.ApplicationKey, enabled, version, actorId, ct);
+        if (state is null) return Conflict();
+        await transaction.CommitAsync(ct);
+        return Ok(state);
     }
 
     [HttpGet("~" + PandaAuthAdminApi.UserPlatformAccessTemplate)]

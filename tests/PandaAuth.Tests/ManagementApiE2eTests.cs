@@ -414,8 +414,7 @@ public sealed class ManagementApiE2eTests
         {
             var admin = new NpgsqlConnectionStringBuilder(
                 Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES"));
-            if (admin.Host is not ("127.0.0.1" or "localhost"))
-                throw new InvalidOperationException("Protocol tests require a local disposable PostgreSQL.");
+            PostgresTestBoundary.ValidateEndpoint(admin, PostgresTestBoundary.SharedMode);
 
             await using var connection = new NpgsqlConnection(admin.ConnectionString);
             await connection.OpenAsync();

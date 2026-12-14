@@ -3,9 +3,10 @@
     ViewData["Title"] = "登录";
     var legacyPublic = Context.Request.Path.StartsWithSegments("/account/public/login");
     var useEmail = ViewData["EmailLogin"] is true;
-    var isPublic = legacyPublic || Model.Continuation is not null;
+    var isPublic = legacyPublic || ViewData["PublicLogin"] is true;
     var loginPath = BrowserLogin.PathFor(Context.Request, legacyPublic, useEmail);
-    var recoveryPath = isPublic ? "/account/public/forgot-password" : "/account/forgot-password";
+    var recoveryReturn = BrowserLogin.RecoveryReturn(Context.Request, Model.Continuation, Model.ReturnUrl);
+    var recoveryPath = BrowserLogin.RecoveryPath(Context.Request, isPublic);
     if (isPublic)
         ViewData["PublicIdentityName"] = "Panda Labs";
 }
@@ -26,10 +27,10 @@
         <div class="notice" role="status">@notice</div>
     }
     <button type="submit">登录</button>
-    <p class="footnote"><a href="@recoveryPath@(Model.ReturnUrl is { Length: > 0 } ? $"?returnUrl={Uri.EscapeDataString(Model.ReturnUrl)}" : "")">忘记密码？</a></p>
+    <p class="footnote"><a href="@recoveryPath@(recoveryReturn is { Length: > 0 } ? $"?returnUrl={Uri.EscapeDataString(recoveryReturn)}" : "")">忘记密码？</a></p>
     @if (!isPublic)
     {
-        <p class="footnote"><a href="/account/activate@(Model.ReturnUrl is { Length: > 0 } ? $"?returnUrl={Uri.EscapeDataString(Model.ReturnUrl)}" : "")">激活管理员创建的账号</a></p>
+        <p class="footnote"><a href="/account/activate@(recoveryReturn is { Length: > 0 } ? $"?returnUrl={Uri.EscapeDataString(recoveryReturn)}" : "")">激活管理员创建的账号</a></p>
     }
     <p class="footnote"><a href="/account/recover-email">验证恢复邮箱</a></p>
 </form>

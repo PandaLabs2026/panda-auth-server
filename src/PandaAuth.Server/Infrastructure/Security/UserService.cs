@@ -45,13 +45,14 @@ public class UserService(
         var normalized = Normalize(email);
         return db.Users.SingleOrDefaultAsync(x => x.NormalizedEmail == normalized);
     }
-    internal Task<PandaUser?> FindByVerifiedEmailAsync(string email, CancellationToken cancellationToken)
+    internal async Task<PandaUser?> FindByVerifiedEmailAsync(string email, CancellationToken cancellationToken)
     {
         if (email.Length is 0 or > 256 || !new EmailAddressAttribute().IsValid(email))
-            return Task.FromResult<PandaUser?>(null);
+            return null;
         var normalized = NormalizeEmail(email);
-        return db.Users.AsNoTracking().SingleOrDefaultAsync(
+        var match = await db.Users.AsNoTracking().SingleOrDefaultAsync(
             user => user.EmailConfirmed && !user.EmailActivationPending && user.NormalizedEmail == normalized, cancellationToken);
+        return match is not null && AccountEmailLogin.ValidAddress(match.Email, match.NormalizedEmail) ? match : null;
     }
 
     public Task<PandaUser?> GetUserAsync(ClaimsPrincipal principal)

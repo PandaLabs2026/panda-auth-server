@@ -269,17 +269,21 @@ public class UserStoreMigrationTests
         await Assert.ThrowsAsync<DbUpdateException>(() => setup.SaveChangesAsync());
     }
 
-    [PostgresFact]
-    public async Task ConcurrentInvalidPasswordResetAttempts_AreAtomicAndCapped()
+    [PostgresTheory]
+    [InlineData(AccountAudience.Platform, PasswordResetPurpose.PasswordReset)]
+    [InlineData(AccountAudience.Public, PasswordResetPurpose.PublicPasswordReset)]
+    public async Task ConcurrentInvalidPasswordResetAttempts_AreAtomicAndCapped(
+        AccountAudience audience, PasswordResetPurpose purpose)
     {
         await using var fixture = await TestDatabase.CreateAsync();
         await using var setup = fixture.Context();
         await setup.Database.MigrateAsync();
         var proofReadBarrier = new PasswordResetReadBarrier(AccountVerificationService.MaxAttempts + 3);
         using var provider = fixture.Services(includeAccountVerification: true, proofReadBarrier);
-        var user = await CreateUserAsync(provider, "attempts@example.com");
+        var user = await CreateUserAsync(provider, "attempts@example.com", audience);
         var proof = new PasswordResetRequest
         {
+            Purpose = purpose,
             SubjectId = user.Id,
             NormalizedTarget = "ATTEMPTS@EXAMPLE.COM",
             TokenHash = VerificationHasher.TokenHash($"correct-token:{user.SecurityStamp}"),
@@ -296,7 +300,7 @@ public class UserStoreMigrationTests
         {
             var results = await Task.WhenAll(scopes.Select(scope =>
                 scope.ServiceProvider.GetRequiredService<AccountVerificationService>()
-                    .ConsumePasswordResetAsync("attempts@example.com", "wrong-token", "NewStrong!Pass456")));
+                    .ConsumePasswordResetAsync("attempts@example.com", "wrong-token", "NewStrong!Pass456", audience: audience)));
 
             Assert.All(results, result => Assert.False(result.Succeeded));
         }
@@ -313,17 +317,21 @@ public class UserStoreMigrationTests
         Assert.Null(stored.ConsumedAt);
     }
 
-    [PostgresFact]
-    public async Task ConcurrentValidPasswordReset_ClaimsProofBeforeOneAccountMutation()
+    [PostgresTheory]
+    [InlineData(AccountAudience.Platform, PasswordResetPurpose.PasswordReset)]
+    [InlineData(AccountAudience.Public, PasswordResetPurpose.PublicPasswordReset)]
+    public async Task ConcurrentValidPasswordReset_ClaimsProofBeforeOneAccountMutation(
+        AccountAudience audience, PasswordResetPurpose purpose)
     {
         await using var fixture = await TestDatabase.CreateAsync();
         await using var setup = fixture.Context();
         await setup.Database.MigrateAsync();
         var proofReadBarrier = new PasswordResetReadBarrier(2);
         using var provider = fixture.Services(includeAccountVerification: true, proofReadBarrier);
-        var user = await CreateUserAsync(provider, "consume@example.com");
+        var user = await CreateUserAsync(provider, "consume@example.com", audience);
         var proof = new PasswordResetRequest
         {
+            Purpose = purpose,
             SubjectId = user.Id,
             NormalizedTarget = "CONSUME@EXAMPLE.COM",
             TokenHash = VerificationHasher.TokenHash($"correct-token:{user.SecurityStamp}"),
@@ -338,9 +346,9 @@ public class UserStoreMigrationTests
         await using var secondScope = provider.CreateAsyncScope();
         var results = await Task.WhenAll(
             firstScope.ServiceProvider.GetRequiredService<AccountVerificationService>()
-                .ConsumePasswordResetAsync("consume@example.com", "correct-token", passwords[0]),
+                .ConsumePasswordResetAsync("consume@example.com", "correct-token", passwords[0], audience: audience),
             secondScope.ServiceProvider.GetRequiredService<AccountVerificationService>()
-                .ConsumePasswordResetAsync("consume@example.com", "correct-token", passwords[1]));
+                .ConsumePasswordResetAsync("consume@example.com", "correct-token", passwords[1], audience: audience));
 
         var winner = Assert.Single(results.Select((result, index) => (result, index)), item => item.result.Succeeded);
         var loser = Assert.Single(results, result => !result.Succeeded);
@@ -396,14 +404,17 @@ public class UserStoreMigrationTests
         Assert.True(retried.Succeeded);
     }
 
-    [PostgresFact]
-    public async Task FailedPasswordResetMutation_RollsBackTokenClaim()
+    [PostgresTheory]
+    [InlineData(AccountAudience.Platform, PasswordResetPurpose.PasswordReset)]
+    [InlineData(AccountAudience.Public, PasswordResetPurpose.PublicPasswordReset)]
+    public async Task FailedPasswordResetMutation_RollsBackTokenClaim(
+        AccountAudience audience, PasswordResetPurpose purpose)
     {
         await using var fixture = await TestDatabase.CreateAsync();
         await using var setup = fixture.Context();
         await setup.Database.MigrateAsync();
         using var provider = fixture.Services(includeAccountVerification: true);
-        var user = await CreateUserAsync(provider, "rollback-password@example.com");
+        var user = await CreateUserAsync(provider, "rollback-password@example.com", audience);
         await using (var unconfirm = fixture.Context())
         {
             var storedUser = await unconfirm.Users.SingleAsync(candidate => candidate.Id == user.Id);
@@ -413,6 +424,7 @@ public class UserStoreMigrationTests
         var token = "rollback-password-token";
         setup.PasswordResetRequests.Add(new PasswordResetRequest
         {
+            Purpose = purpose,
             SubjectId = user.Id,
             NormalizedTarget = "ROLLBACK-PASSWORD@EXAMPLE.COM",
             TokenHash = VerificationHasher.TokenHash($"{token}:{user.SecurityStamp}"),
@@ -425,7 +437,7 @@ public class UserStoreMigrationTests
         var firstService = firstScope.ServiceProvider.GetRequiredService<AccountVerificationService>();
 
         var rejected = await firstService.ConsumePasswordResetAsync(
-            user.Email!, token, "Recovered!Pass456");
+            user.Email!, token, "Recovered!Pass456", audience: audience);
         Assert.Equal(AccountVerificationError.InvalidOrExpiredToken, rejected.Error);
 
         await using (var confirm = fixture.Context())
@@ -438,7 +450,7 @@ public class UserStoreMigrationTests
         await using var secondScope = provider.CreateAsyncScope();
         var secondService = secondScope.ServiceProvider.GetRequiredService<AccountVerificationService>();
         var retried = await secondService.ConsumePasswordResetAsync(
-            user.Email!, token, "Recovered!Pass456");
+            user.Email!, token, "Recovered!Pass456", audience: audience);
         Assert.True(retried.Succeeded);
     }
 
@@ -472,8 +484,7 @@ public class UserStoreMigrationTests
         public static async Task<TestDatabase> CreateAsync()
         {
             var admin = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES"));
-            if (admin.Host is not ("127.0.0.1" or "localhost"))
-                throw new InvalidOperationException("Migration tests require an explicitly configured local disposable PostgreSQL.");
+            PostgresTestBoundary.ValidateEndpoint(admin, PostgresTestBoundary.SharedMode);
             await using var connection = new NpgsqlConnection(admin.ConnectionString);
             await connection.OpenAsync();
             var name = "panda_store_test_" + Guid.NewGuid().ToString("N");
@@ -517,10 +528,11 @@ public class UserStoreMigrationTests
         public Task SendAsync(string email, string subject, string htmlBody, CancellationToken ct) => Task.CompletedTask;
     }
 
-    private static async Task<PandaUser> CreateUserAsync(IServiceProvider provider, string email)
+    private static async Task<PandaUser> CreateUserAsync(IServiceProvider provider, string email,
+        AccountAudience audience = AccountAudience.Public)
     {
         await using var scope = provider.CreateAsyncScope();
-        var user = new PandaUser { UserName = email, Email = email, EmailConfirmed = true };
+        var user = new PandaUser { Audience = audience, UserName = email, Email = email, EmailConfirmed = true };
         Assert.True((await scope.ServiceProvider.GetRequiredService<UserService>()
             .CreateAsync(user, "Strong!Pass123")).Succeeded);
         return user;

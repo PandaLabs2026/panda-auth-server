@@ -28,13 +28,58 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     public const string StampClaim = "panda_security_stamp";
     public const string AuthenticatedAtClaim = "panda_authenticated_at";
 
+    internal const string AccountSsoKey = "Auth:SessionState:AccountSsoEnabled";
+    private const string BaseSession = "panda_account_base_session";
+
+    internal bool AccountSsoEnabled => configuration?.GetValue<bool>(AccountSsoKey) == true &&
+        configuration.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled) &&
+        AccountAdmission.IsUnified(configuration);
+
+    private static string OtherScheme(string scheme) => scheme == Scheme ? PublicScheme : Scheme;
+
+    // Reuse the validated sign-in only. The authorization endpoint still checks the target
+    // audience, grant, scope, authentication age and security version before issuing a code.
+    internal async Task<(string Scheme, AuthenticateResult Ticket)> ForAuthorizationAsync(
+        HttpContext context, string scheme, string? clientId, bool workspace = false)
+    {
+        var direct = await context.AuthenticateAsync(scheme);
+        if (!AccountSsoEnabled || (!workspace && !AccountEmailLogin.Required(configuration, clientId)))
+            return (scheme, direct);
+
+        var other = OtherScheme(scheme);
+        var alternate = await context.AuthenticateAsync(other);
+        if (direct.Succeeded && alternate.Succeeded &&
+            direct.Principal!.FindFirstValue(PandaAuthClaims.SsoSessionId) !=
+            alternate.Principal!.FindFirstValue(PandaAuthClaims.SsoSessionId))
+            return (scheme, AuthenticateResult.NoResult());
+
+        if (direct.Succeeded) return (scheme, direct);
+        if (alternate.Succeeded && alternate.Principal!.HasClaim(BaseSession, "true") &&
+            alternate.Principal.HasClaim(AccountEmailLogin.Evidence, "true"))
+            return (other, alternate);
+        return (scheme, direct);
+    }
+
+    private async Task ReplaceBrowserSessionAsync(HttpContext context, ClaimsPrincipal principal)
+    {
+        if (!AccountSsoEnabled) return;
+        foreach (var scheme in new[] { Scheme, PublicScheme })
+        {
+            var existing = await context.AuthenticateAsync(scheme);
+            if (!existing.Succeeded) continue;
+            if (principal.HasClaim(BaseSession, "true") || existing.Principal!.HasClaim(BaseSession, "true"))
+                await SignOutAsync(context, scheme);
+        }
+    }
+
     public Task<LoginOutcome> CheckPasswordSignInAsync(PandaUser user, string password, bool lockoutOnFailure)
         => users.VerifyLoginAsync(user, password, lockoutOnFailure);
 
-    public async Task SignInAsync(HttpContext context, PandaUser user, bool isPersistent, AccountAudience? audience = null)
+    public async Task SignInAsync(HttpContext context, PandaUser user, bool isPersistent, AccountAudience? audience = null, bool emailLogin = false)
     {
         var sessionAudience = audience ?? user.Audience;
-        var principal = await BuildPrincipalAsync(user, sessionAudience, method: null);
+        var principal = await BuildPrincipalAsync(user, sessionAudience, method: null, emailLogin);
+        await ReplaceBrowserSessionAsync(context, principal);
         await context.SignInAsync(SchemeFor(sessionAudience), principal, new AuthenticationProperties { IsPersistent = isPersistent });
     }
 
@@ -42,7 +87,7 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     /// 登录路径 MFA 挑战成功后的签入：会话自诞生起携带 MFA 事实（Method/VerifiedAt），
     /// 不经过「先签入再 MarkMfaAsync 轮换」的两步窗口。
     /// </summary>
-    public async Task SignInWithMfaAsync(HttpContext context, PandaUser user, string method, AccountAudience? audience = null)
+    public async Task SignInWithMfaAsync(HttpContext context, PandaUser user, string method, AccountAudience? audience = null, bool emailLogin = false)
     {
         // RecoveryCode 自 AUTH-DELIVERY-002 起可作为登录挑战的完成方式（Passkey 退役后的
         // 存量账号自救通道）：签入的 amr=recovery_code 只满足普通写操作窗，高风险操作
@@ -52,7 +97,8 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             throw new ArgumentOutOfRangeException(nameof(method));
         }
         var sessionAudience = audience ?? user.Audience;
-        var principal = await BuildPrincipalAsync(user, sessionAudience, method);
+        var principal = await BuildPrincipalAsync(user, sessionAudience, method, emailLogin);
+        await ReplaceBrowserSessionAsync(context, principal);
         await context.SignInAsync(SchemeFor(sessionAudience), principal, new AuthenticationProperties { IsPersistent = false });
     }
 
@@ -63,7 +109,7 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         _ => throw new ArgumentOutOfRangeException(nameof(audience)),
     };
 
-    private async Task<ClaimsPrincipal> BuildPrincipalAsync(PandaUser user, AccountAudience audience, string? method)
+    private async Task<ClaimsPrincipal> BuildPrincipalAsync(PandaUser user, AccountAudience audience, string? method, bool emailLogin)
     {
         // Fetch again after optimistic retries; never issue a ticket from stale account state.
         var current = await users.ReloadAsync(user.Id);
@@ -79,7 +125,11 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             new(AuthenticatedAtClaim, clock.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)),
             new(PandaAuthClaims.SsoSessionId, Guid.NewGuid().ToString("N")),
         };
-        if (audience == AccountAudience.Platform)
+        if (emailLogin && current.EmailConfirmed && !current.EmailActivationPending)
+            claims.Add(new Claim(AccountEmailLogin.Evidence, "true"));
+        if (AccountSsoEnabled && emailLogin && current.EmailConfirmed)
+            claims.Add(new Claim(BaseSession, "true"));
+        if (audience == AccountAudience.Platform || (AccountSsoEnabled && emailLogin && current.Audience == AccountAudience.Platform))
             claims.Add(AccountAdmission.PlatformVersionClaim(current));
         if (method is not null)
         {
@@ -160,6 +210,28 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         await context.SignInAsync(Scheme, new ClaimsPrincipal(identity), ticket.Properties);
     }
 
+    private static Task RecordSessionAsync(HttpContext context, ClaimsPrincipal principal,
+        string scheme, DateTimeOffset expires)
+    {
+        if (!principal.HasClaim(BaseSession, "true")) return Task.CompletedTask;
+        var session = new AccountBrowserSession
+        {
+            SessionIdHash = SessionRevocationService.HashSessionId(PandaAuthSessionApi.SsoPartition,
+                principal.FindFirstValue(PandaAuthClaims.SsoSessionId)!),
+            UserId = principal.FindFirstValue(ClaimTypes.NameIdentifier)!,
+            SecurityVersion = principal.FindFirstValue(PandaAuthClaims.SecurityVersion)!,
+            PlatformVersion = scheme == Scheme ? long.Parse(principal.FindFirstValue(
+                AccountAdmission.PlatformAccessVersionClaim)!, System.Globalization.CultureInfo.InvariantCulture) : null,
+            ExpiresAt = expires
+        };
+        return context.RequestServices.GetRequiredService<SessionRevocationService>()
+            .RecordAsync(session, context.RequestAborted);
+    }
+
+    internal static Task RecordSignInAsync(CookieSignedInContext context) =>
+        RecordSessionAsync(context.HttpContext, context.Principal!, context.Scheme.Name,
+            context.Properties.ExpiresUtc!.Value);
+
     /// <summary>Each validation reads authoritative account state; a pending old read cannot restore acceptance.</summary>
     internal static async Task ValidateCookieAsync(
         CookieValidatePrincipalContext context, UserService users,
@@ -198,6 +270,16 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             return;
         }
 
+        // Mirror the cookie handler's default sliding renewal, only after validation.
+        if (principal.HasClaim(BaseSession, "true") && context.Options.SlidingExpiration &&
+            context.Properties.AllowRefresh != false && context.Properties.IssuedUtc is { } issued &&
+            context.Properties.ExpiresUtc is { } expires)
+        {
+            var now = context.Options.TimeProvider!.GetUtcNow();
+            if (now - issued > expires - now)
+                await RecordSessionAsync(context.HttpContext, principal, context.Scheme.Name, now + (expires - issued));
+        }
+
     }
 }
 
@@ -233,6 +315,7 @@ public static class UserStoreRegistration
             .AddCookie(LoginSessionService.Scheme, options =>
             {
                 options.LoginPath = "/account/login";
+                options.Events.OnSignedIn = LoginSessionService.RecordSignInAsync;
                 options.Cookie.Name = LoginSessionService.Scheme;
                 options.Cookie.HttpOnly = true;
                 options.Cookie.SameSite = SameSiteMode.Lax;
@@ -249,6 +332,7 @@ public static class UserStoreRegistration
             .AddCookie(LoginSessionService.PublicScheme, options =>
             {
                 options.LoginPath = "/account/public/login";
+                options.Events.OnSignedIn = LoginSessionService.RecordSignInAsync;
                 options.Cookie.Name = LoginSessionService.PublicScheme;
                 options.Cookie.HttpOnly = true;
                 options.Cookie.SameSite = SameSiteMode.Lax;

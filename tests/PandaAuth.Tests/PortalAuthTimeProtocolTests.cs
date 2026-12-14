@@ -576,7 +576,7 @@ public class PortalAuthTimeProtocolTests
             await using var provider = services.BuildServiceProvider();
             await using var scope = provider.CreateAsyncScope();
             Assert.True((await scope.ServiceProvider.GetRequiredService<UserService>().CreateAsync(
-                new PandaUser { UserName = "portal-time-user", Email = "fixture@example.test", EmailConfirmed = true }, _password)).Succeeded);
+                new PandaUser { Audience = AccountAudience.Platform, UserName = "portal-time-user", Email = "fixture@example.test", EmailConfirmed = true }, _password)).Succeeded);
             var manager = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
             var descriptor = new OpenIddictApplicationDescriptor
             {

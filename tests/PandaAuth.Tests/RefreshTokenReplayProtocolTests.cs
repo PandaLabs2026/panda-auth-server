@@ -363,8 +363,7 @@ public sealed class RefreshTokenReplayProtocolTests
         {
             var admin = new NpgsqlConnectionStringBuilder(
                 Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES"));
-            if (admin.Host is not ("127.0.0.1" or "localhost"))
-                throw new InvalidOperationException("Protocol tests require a local disposable PostgreSQL.");
+            PostgresTestBoundary.ValidateEndpoint(admin, PostgresTestBoundary.SharedMode);
 
             await using var connection = new NpgsqlConnection(admin.ConnectionString);
             await connection.OpenAsync();
@@ -393,7 +392,7 @@ public sealed class RefreshTokenReplayProtocolTests
             var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
             var user = new PandaUser
             {
-                UserName = "replay-user",
+                Audience = AccountAudience.Platform, UserName = "replay-user",
                 Email = "replay-user@example.com",
                 EmailConfirmed = true,
             };
@@ -473,8 +472,7 @@ public sealed class RefreshTokenReplayProtocolTests
 
         public async ValueTask DisposeAsync()
         {
-            await using var db = Context();
-            await db.Database.EnsureDeletedAsync();
+            await PostgresTestBoundary.DropOwnedDatabaseAsync(ConnectionString, "panda_protocol_test_");
         }
     }
 }

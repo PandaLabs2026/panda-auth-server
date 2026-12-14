@@ -20,6 +20,7 @@ using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Infrastructure.Messaging;
 using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Shared;
 using Xunit;
 using static PandaAuth.Tests.PublicRegistrationProtocolTests;
 
@@ -33,15 +34,24 @@ public sealed class BambooInternetJointTests
     [PostgresFact]
     public Task ExistingPlatformAccountOpensBambooOnlyAfterConsent() => RunJointAsync(unified: true);
 
-    private async Task RunJointAsync(bool unified)
+    [PostgresFact]
+    public Task BambooRegistrationSharesLoginButNeverReplaysOpeningReceiptToAccount() =>
+        RunJointAsync(unified: true, registrationOnly: true);
+
+    private async Task RunJointAsync(bool unified, bool registrationOnly = false)
     {
         const string issuer = "https://auth.pandacloud.cc/";
+        const string accountOrigin = "https://account.pandacloud.cc/";
         const string bambooOrigin = "https://bamboo.pandacloud.cc";
-        const string client = "bamboo-joint";
+        var client = unified ? "bamboo-web" : "bamboo-joint";
+        const string me = "panda-account-web";
+        var meLogout = new Uri("https://account.pandacloud.cc/me/callback/logout/pandaauth");
         const string secret = "synthetic-bamboo-joint-test-registration-secret";
         const string address = "new-bamboo-account@example.test";
         var bambooDb = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("BAMBOO_INTERNET_TEST_POSTGRES"));
-        if (bambooDb.Host != "127.0.0.1" || bambooDb.Database != "bamboo_goal_internet" ||
+        var managed = new NpgsqlConnectionStringBuilder(bambooDb.ConnectionString) { Username = "fixture" };
+        if (!(bambooDb.Host == "127.0.0.1" && bambooDb.Port is 43823 or 43824 ||
+              PostgresTestBoundary.IsManagedFixture(managed)) || bambooDb.Database != "bamboo_goal_internet" ||
             bambooDb.Username != "bamboo_goal_runtime")
             throw new InvalidOperationException("Set the isolated Bamboo workspace fixture database.");
 
@@ -56,11 +66,16 @@ public sealed class BambooInternetJointTests
         {
             ["Auth:Issuer"] = issuer, ["Auth:HttpsRequired"] = "true",
             [AccountAdmission.UnifiedConfigurationKey] = unified.ToString(),
-            ["Auth:EmailLogin:PublicEnabled"] = "true",
+            ["Auth:EmailLogin:PublicEnabled"] = (!unified).ToString(),
+            ["Auth:EmailLogin:BambooWebEnabled"] = unified.ToString(),
+            ["Auth:EmailLogin:AccountWebEnabled"] = unified.ToString(),
+            [LoginSessionService.AccountSsoKey] = unified.ToString(),
+            [PandaAuthSessionApi.SharedLogoutEnabled] = unified.ToString(),
             ["Profile:CurrentVerifiedEmailClients"] = client,
             [PublicRegistrationController.EnabledConfiguration] = "true",
         });
 
+        if (unified) await auth.RegisterClientAsync(me, publicClient: true, logoutUri: meLogout);
         const string registration = "Auth:PublicWebClientRegistration:";
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
@@ -93,10 +108,12 @@ public sealed class BambooInternetJointTests
                 ["Knowledge:Frontend"] = directory.FullName, ["Knowledge:KeyPath"] = directory.FullName,
                 ["Knowledge:ClientId"] = client, ["Knowledge:ClientSecret"] = secret,
                 ["Knowledge:VerifyCurrentInvitationEmail"] = "true",
+                ["Knowledge:AccountSsoEnabled"] = unified.ToString(),
             });
+            var faults = new SessionFaults();
             builder.Services.PostConfigure<Microsoft.Extensions.Http.HttpClientFactoryOptions>(
                 "BambooInvitationIdentity", options => options.HttpMessageHandlerBuilderActions.Add(
-                    handler => handler.PrimaryHandler = auth.Host.Server.CreateHandler()));
+                    handler => handler.PrimaryHandler = new SessionTransport(auth.Host.Server.CreateHandler(), faults)));
             builder.Services.PostConfigure<OpenIdConnectOptions>("PandaAuth", options =>
             {
                 options.Backchannel = backchannel;
@@ -112,13 +129,41 @@ public sealed class BambooInternetJointTests
             using var invitee = BambooClient();
             using var ownerAuth = AuthClient(true);
             using var inviteeAuth = AuthClient(true);
-            if (unified)
+            if (registrationOnly)
+            {
+                var workspace = await RegisterAsync(owner, ownerAuth, address);
+                var account = await auth.IssueAsync(ownerAuth, me, "openid email", silent: true, tokenClient: backchannel);
+                var token = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(account.GetProperty("id_token").GetString());
+                Assert.False(token.TryGetClaim(PandaAuthPublicRegistration.ResultClaim, out _));
+                var session = await owner.GetFromJsonAsync<JsonElement>("/api/internet/session");
+                Assert.Equal(token.Subject, session.GetProperty("subject").GetString());
+                var opened = Assert.Single(session.GetProperty("workspaces").EnumerateArray());
+                Assert.Equal(workspace, opened.GetProperty("id").GetGuid());
+                Assert.False(opened.GetProperty("isTeam").GetBoolean());
+            }
+            else if (unified)
             {
                 await SignInExistingAsync(ownerAuth);
+                var firstMe = await auth.IssueAsync(ownerAuth, me, "openid email", silent: true, tokenClient: backchannel);
+                faults.Unavailable = true;
+                using var unavailable = await owner.GetAsync("/api/internet/session");
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
+                faults.Unavailable = false;
+                faults.MissingAcknowledgment = true;
+                using var unconfirmed = await MutateAsync(owner, HttpMethod.Post, "/account/logout", new { });
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, unconfirmed.StatusCode);
+                faults.MissingAcknowledgment = false;
+                using var retry = await owner.GetAsync("/api/internet/session");
+                Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
                 using var loggedOut = await MutateAsync(owner, HttpMethod.Post, "/account/logout", new { });
                 loggedOut.EnsureSuccessStatusCode();
                 using var anonymous = await owner.GetAsync("/api/internet/session");
                 Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+
+                using var userinfo = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+                userinfo.Headers.Authorization = new("Bearer", firstMe.GetProperty("access_token").GetString());
+                using var refused = await backchannel.SendAsync(userinfo);
+                Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
 
                 using var freshAuth = AuthClient(true);
                 await SignInExistingAsync(freshAuth);
@@ -128,11 +173,33 @@ public sealed class BambooInternetJointTests
                 Assert.Equal(auth.UserId, session.GetProperty("subject").GetString());
                 Assert.False(session.GetProperty("needsOpening").GetBoolean());
                 Assert.Single(session.GetProperty("workspaces").EnumerateArray());
+                var secondMe = await auth.IssueAsync(freshAuth, me, "openid email", silent: true, tokenClient: backchannel);
+                var hint = secondMe.GetProperty("id_token").GetString()!;
+                using var ended = await freshAuth.GetAsync("/connect/logout?client_id=" + me +
+                    "&post_logout_redirect_uri=" + Uri.EscapeDataString(meLogout.AbsoluteUri) +
+                    "&id_token_hint=" + Uri.EscapeDataString(hint));
+                Assert.Equal(HttpStatusCode.Redirect, ended.StatusCode);
+                Assert.Equal(meLogout, ended.Headers.Location);
+                using var staleSession = await owner.GetAsync("/api/internet/session");
+                Assert.Equal(HttpStatusCode.Unauthorized, staleSession.StatusCode);
             }
             else
             {
                 const string inviteeAddress = "bamboo-invited@example.test";
                 var workspace = await RegisterAsync(owner, ownerAuth, address);
+                using var denied = await MutateAsync(owner, HttpMethod.Post, $"/api/internet/workspaces/{workspace}/invitations",
+                    new { email = inviteeAddress, role = "reader" });
+                Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+                // Match Bamboo's isolated team fixture. Only the fixture migration role can set the marker.
+                var migration = new NpgsqlConnectionStringBuilder(bambooDb.ConnectionString)
+                    { Username = "bamboo_goal_migration", SearchPath = "knowledge_pilot" };
+                await using (var connection = new NpgsqlConnection(migration.ConnectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var seed = new NpgsqlCommand("INSERT INTO internet_team_workspaces VALUES ($1)", connection);
+                    seed.Parameters.AddWithValue(workspace);
+                    Assert.Equal(1, await seed.ExecuteNonQueryAsync());
+                }
                 using var invitation = await MutateAsync(owner, HttpMethod.Post, $"/api/internet/workspaces/{workspace}/invitations",
                     new { email = inviteeAddress, role = "reader" });
                 invitation.EnsureSuccessStatusCode();
@@ -168,6 +235,8 @@ public sealed class BambooInternetJointTests
             {
                 using var challenge = await owner.GetAsync("/account/login");
                 Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
+                Assert.Equal((unified ? accountOrigin : issuer) + "connect/authorize",
+                    challenge.Headers.Location!.GetLeftPart(UriPartial.Path));
                 using var authorization = await authBrowser.GetAsync(challenge.Headers.Location);
                 Assert.Equal(HttpStatusCode.Redirect, authorization.StatusCode);
                 var loginUri = new Uri(authBrowser.BaseAddress!, authorization.Headers.Location!);
@@ -175,7 +244,7 @@ public sealed class BambooInternetJointTests
                 using var page = await authBrowser.GetAsync(loginUri);
                 page.EnsureSuccessStatusCode();
                 var html = await page.Content.ReadAsStringAsync();
-                Assert.Contains(@"action=""/account/login/email""", html, StringComparison.Ordinal);
+                Assert.Contains(@"action=""/login?flow=email""", html, StringComparison.Ordinal);
                 using var login = await authBrowser.PostAsync("/account/login/email", PublicRegistrationProtocolTests.Form(
                     ("Continuation", Field(html, "Continuation")), ("UserName", "security-admin@example.test"),
                     ("Password", auth.AdminPassword), ("__RequestVerificationToken", Field(html, "__RequestVerificationToken"))));
@@ -211,12 +280,16 @@ public sealed class BambooInternetJointTests
                 signup.Headers.Add("X-CSRF-TOKEN", token);
                 using var challenge = await browser.SendAsync(signup);
                 Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
+                Assert.Equal((unified ? accountOrigin : issuer) + "connect/authorize",
+                    challenge.Headers.Location!.GetLeftPart(UriPartial.Path));
                 using var authorization = await authBrowser.GetAsync(challenge.Headers.Location);
                 Assert.Equal(HttpStatusCode.Redirect, authorization.StatusCode);
                 using var registrationPage = await authBrowser.GetAsync(authorization.Headers.Location);
                 registrationPage.EnsureSuccessStatusCode();
                 var html = await registrationPage.Content.ReadAsStringAsync();
-                Assert.Contains("<title>Bamboo</title>", html, StringComparison.Ordinal);
+                Assert.Contains(unified ? "<title>Panda Account | Panda Labs</title>" : "<title>Bamboo</title>",
+                    html, StringComparison.Ordinal);
+                if (unified) Assert.Contains("href=\"/connect/authorize?", html, StringComparison.Ordinal);
                 Assert.DoesNotContain("/account/brand/pandaauth-logo-horizontal.png", html, StringComparison.Ordinal);
                 using var sent = await authBrowser.PostAsync("/account/public/register/send", PublicRegistrationProtocolTests.Form(
                     ("Intent", Field(html, "Intent")), ("Email", address),
@@ -246,8 +319,28 @@ public sealed class BambooInternetJointTests
 
         HttpClient AuthClient(bool cookies) => auth.Host.CreateClient(new WebApplicationFactoryClientOptions
         {
-            BaseAddress = new Uri(issuer), HandleCookies = cookies, AllowAutoRedirect = false,
+            BaseAddress = new Uri(cookies && unified ? accountOrigin : issuer), HandleCookies = cookies, AllowAutoRedirect = false,
         });
     }
 
+    private sealed class SessionFaults
+    {
+        internal bool Unavailable;
+        internal bool MissingAcknowledgment;
+    }
+
+    private sealed class SessionTransport(HttpMessageHandler inner, SessionFaults faults) : DelegatingHandler(inner)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (faults.Unavailable && request.RequestUri?.AbsolutePath == "/connect/userinfo")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+            if (faults.MissingAcknowledgment && request.RequestUri?.AbsolutePath == "/connect/logout")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Redirect)
+                {
+                    Headers = { Location = new Uri("https://bamboo.pandacloud.cc/callback/logout/pandaauth") },
+                });
+            return base.SendAsync(request, ct);
+        }
+    }
 }

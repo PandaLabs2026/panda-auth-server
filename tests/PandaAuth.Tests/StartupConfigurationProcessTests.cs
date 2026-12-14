@@ -28,6 +28,15 @@ public sealed class StartupConfigurationProcessTests
     }
 
     [Theory]
+    [InlineData("Auth__ApplicationGrants__Enforce__account-admin", "sentinel-do-not-disclose", "account_cutover_invalid")]
+    [InlineData("Auth__ApplicationGrants__Enforce__account-admin__enabled", "true", "account_cutover_invalid")]
+    [InlineData("Auth__ApplicationGrants__Enforce__sentinel-do-not-disclose", "true", "account_cutover_invalid")]
+    [InlineData("Auth__ApplicationGrants__Enforce__pandamade-admin", "true", "account_cutover_invalid")]
+    [InlineData("Auth__ApplicationGrants__Enforce__cloud-console", "true", "account_cutover_invalid")]
+    [InlineData("Auth__ApplicationGrants__AdminShell", "true", "account_cutover_invalid")]
+    [InlineData("Auth__SessionState__AccountSsoEnabled", "true", "account_cutover_invalid")]
+    [InlineData("IdentityWorkspace__GrantActionsOnly", "true", "account_cutover_invalid")]
+    [InlineData("IdentityWorkspace__GrantMigrationOnly", "true", "account_cutover_invalid")]
     [InlineData("Auth__DataProtectionKeyPath", "", "dp_required")]
     [InlineData("Auth__CookieSecure", "SameAsRequest", "secure_cookie_required")]
     [InlineData("Auth__CookieSecure", "Never", "auth_binding_invalid")]
@@ -47,6 +56,37 @@ public sealed class StartupConfigurationProcessTests
         Assert.False(json.RootElement.GetProperty("valid").GetBoolean());
         Assert.Contains(json.RootElement.GetProperty("errors").EnumerateArray(), error => error.GetProperty("code").GetString() == code);
         Assert.DoesNotContain("sentinel-do-not-disclose", result.Output + result.Error);
+    }
+
+    [Fact]
+    public async Task AccountCutoverValidationSeparatesMigrationFromEnforcedActions()
+    {
+        await using var fixture = new ProcessFixture();
+        var env = fixture.Environment;
+        env["Auth__Issuer"] = PandaMadeScopes.CloudIssuer;
+        env["Auth__UnifiedAccountAdmission__Enabled"] = "true";
+        env["Auth__EmailLogin__AccountAdminEnabled"] = "true";
+        env["IdentityWorkspace__GrantMigrationOnly"] = "true";
+        env["Auth__ApplicationGrants__Operators"] = "synthetic-operator";
+        async Task<int> Validate() => (await fixture.RunAsync(["--validate-config", "--mode", "runtime"])).Code;
+        Assert.Equal(0, await Validate());
+        env["Auth__ApplicationGrants__Enforce__account-admin"] = "true";
+        Assert.Equal(2, await Validate());
+        env["Auth__ApplicationGrants__Enforce__identity-admin"] = "true";
+        env["Auth__ApplicationGrants__AdminShell"] = "true";
+        env["IdentityWorkspace__GrantActionsOnly"] = "true";
+        Assert.Equal(2, await Validate());
+        env["IdentityWorkspace__GrantMigrationOnly"] = "false";
+        env["Auth__SessionState__AccountSsoEnabled"] = "true";
+        env["Auth__SessionState__SharedLogoutEnabled"] = "true";
+        Assert.Equal(0, await Validate());
+        env["Auth__ApplicationGrants__ManagePandaMadeAdmin"] = "true";
+        Assert.Equal(2, await Validate());
+        env["Auth__EmailLogin__PandaMadeAdminEnabled"] = "true";
+        env["Auth__ApplicationGrants__Enforce__pandamade-admin"] = "true";
+        Assert.Equal(0, await Validate());
+        env["Auth__Issuer"] = PandaMadeScopes.Issuer;
+        Assert.Equal(2, await Validate());
     }
 
     [Fact]
@@ -99,6 +139,106 @@ public sealed class StartupConfigurationProcessTests
         fixture.Environment["Email__ApiKey"] = "";
         var result = await fixture.RunAsync(["--validate-config", "--mode", "runtime"]);
         Assert.Equal(0, result.Code);
+    }
+
+    [PostgresFact]
+    public async Task ClientInventory_SeparatesCallbacksAndLiveTokensWithoutExposingPayloads()
+    {
+        await using var database = await AuthQualityPostgresFixture.CreateAsync();
+        using var scope = database.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var app = new OpenIddictEntityFrameworkCoreApplication
+        {
+            ClientId = "synthetic-web", ClientSecret = "private-marker",
+            RedirectUris = """["https://auth.pandacloud.cc/public/me/callback?private-marker","https://account.pandacloud.cc/me/callback"]""",
+            PostLogoutRedirectUris = """["https://auth.pandacloud.cc/admin/logout","https://auth.pandacloud.cc/administer"]"""
+        };
+        db.Add(app);
+        db.Add(new OpenIddictEntityFrameworkCoreApplication { ClientId = "machine" });
+        void Token(string status, int hours, string type = "refresh_token") => db.Add(new OpenIddictEntityFrameworkCoreToken
+        {
+            Application = app, Status = status, Type = type, Subject = "private-marker",
+            ExpirationDate = DateTime.UtcNow.AddHours(hours)
+        });
+        Token("valid", 1);
+        Token("valid", -1);
+        Token("revoked", 1);
+        Token("valid", 1, OpenIddictConstants.TokenTypeIdentifiers.Private.AuthorizationCode);
+        await db.SaveChangesAsync();
+
+        await using var process = new ProcessFixture();
+        process.Environment["PANDA_AUTH_CLIENT_AUDIT_CONNECTION"] = db.Database.GetConnectionString()!;
+        const string command = "--audit-account-clients";
+        Assert.Equal(1, (await process.RunAsync([command])).Code);
+        process.Environment["Auth__Issuer"] = ApplicationGrantAuditCommand.Issuer;
+        Assert.Equal(1, (await process.RunAsync([command, "--migrate"])).Code);
+        var result = await process.RunAsync([command]);
+        Assert.Equal(0, result.Code);
+        Assert.DoesNotContain("private-marker", result.Output + result.Error);
+        using var json = JsonDocument.Parse(result.Output);
+        var clients = json.RootElement.GetProperty("clients");
+        Assert.Equal(2, clients.GetArrayLength());
+        Assert.Equal(0, clients[0].GetProperty("login").GetArrayLength());
+        var web = clients[1];
+        Assert.Equal("synthetic-web", web.GetProperty("clientId").GetString());
+        Assert.Equal(1, web.GetProperty("refreshTokens").GetInt64());
+        Assert.Equal(1, web.GetProperty("authorizationCodes").GetInt64());
+        var exact = System.Text.Encoding.UTF8.GetBytes("https://auth.pandacloud.cc/public/me/callback?private-marker");
+        Assert.Equal(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(exact)),
+            web.GetProperty("login")[0].GetProperty("sha256").GetString());
+        Assert.Equal("public-me", web.GetProperty("login")[0].GetProperty("target").GetString());
+        Assert.Equal("account", web.GetProperty("login")[1].GetProperty("target").GetString());
+        Assert.Equal("admin", web.GetProperty("logout")[0].GetProperty("target").GetString());
+        Assert.Equal("other", web.GetProperty("logout")[1].GetProperty("target").GetString());
+        app.RedirectUris = "private-marker";
+        await db.SaveChangesAsync();
+        var invalid = await process.RunAsync([command]);
+        Assert.Equal(1, invalid.Code);
+        Assert.DoesNotContain("private-marker", invalid.Output + invalid.Error);
+        Assert.DoesNotContain("synthetic-web", invalid.Output);
+    }
+
+    [PostgresFact]
+    public async Task AccountRolloutMigration_PreservesSubjectsAndRevocationsWithoutSeeding()
+    {
+        await using var database = await AuthQualityPostgresFixture.CreateAsync(migrate: false);
+        using var scope = database.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        await db.GetService<IMigrator>().MigrateAsync("20261210174043_AddEmailActivationPending");
+        var existing = new PandaUser { Audience = AccountAudience.Platform, PasswordHash = "unchanged" };
+        var ordinary = new PandaUser();
+        db.Users.AddRange(existing, ordinary);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        // Before R1 the database still defaults omitted values to platform access.
+        Assert.Equal(AccountAudience.Public, (await db.Users.SingleAsync(x => x.Id == ordinary.Id)).Audience);
+
+        await using var process = new ProcessFixture();
+        process.Environment["ConnectionStrings__Migration"] = db.Database.GetConnectionString()!;
+        process.Environment["Auth__Seed__Enabled"] = "false";
+        Assert.Equal(0, (await process.RunAsync(["--migrate"])).Code);
+        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        Assert.Empty(await db.ApplicationGrants.ToListAsync());
+        Assert.Empty(await db.AccountBrowserSessions.ToListAsync());
+        Assert.Equal(1, await db.Database.ExecuteSqlInterpolatedAsync(
+            $"UPDATE panda_users SET \"Audience\" = DEFAULT WHERE \"Id\" = {ordinary.Id}"));
+        var grant = new ApplicationGrant { UserId = existing.Id, ApplicationKey = ApplicationGrant.AccountAdmin };
+        grant.Change(true, "operator", DateTimeOffset.UtcNow);
+        grant.Change(false, "operator", DateTimeOffset.UtcNow);
+        db.ApplicationGrants.Add(grant);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        Assert.Equal(0, (await process.RunAsync(["--migrate"])).Code);
+        Assert.Equal(2, await db.Users.CountAsync());
+        var preserved = await db.Users.SingleAsync(x => x.Id == existing.Id);
+        Assert.Equal(AccountAudience.Platform, preserved.Audience);
+        Assert.Equal("unchanged", preserved.PasswordHash);
+        Assert.Equal(AccountAudience.Public, (await db.Users.SingleAsync(x => x.Id == ordinary.Id)).Audience);
+        var revoked = await db.ApplicationGrants.SingleAsync();
+        Assert.False(revoked.Enabled);
+        Assert.Equal(2, revoked.Version);
+        Assert.Equal("operator", revoked.RevokedBy);
     }
 
     [PostgresFact]
@@ -505,6 +645,7 @@ public sealed class StartupConfigurationProcessTests
                 RedirectStandardOutput = true, RedirectStandardError = true
             };
             foreach (var name in start.Environment.Keys.Where(name => name.StartsWith("Auth__", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("IdentityWorkspace__", StringComparison.OrdinalIgnoreCase) ||
                 name.StartsWith("Email__", StringComparison.OrdinalIgnoreCase) || name.StartsWith("ConnectionStrings__", StringComparison.OrdinalIgnoreCase) ||
                 name.StartsWith("PANDA_AUTH_", StringComparison.OrdinalIgnoreCase)).ToArray()) start.Environment.Remove(name);
             foreach (var (name, value) in Environment) start.Environment[name] = value;

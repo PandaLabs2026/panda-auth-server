@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using PandaAuth.Server.Features.Account;
 using Microsoft.AspNetCore.TestHost;
 using PandaAuth.Server.IdentityViewTests;
@@ -6,6 +8,62 @@ namespace PandaAuth.Tests;
 
 public sealed class IdentityViewRenderingTests
 {
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, true)]
+    public void DirectAccountLoginWaitsForBothClientCutovers(bool web, bool admin, bool required)
+    {
+        var request = new Microsoft.AspNetCore.Http.DefaultHttpContext().Request;
+        request.Scheme = "https";
+        request.Host = new("account.pandacloud.cc");
+        var config = new ConfigurationManager();
+        config["Auth:EmailLogin:AccountWebEnabled"] = web.ToString();
+        config["Auth:EmailLogin:AccountAdminEnabled"] = admin.ToString();
+        Assert.Equal(required, BrowserLogin.RequiresAccountEmail(request, config));
+        request.Host = new("auth.pandacloud.cc");
+        Assert.False(BrowserLogin.RequiresAccountEmail(request, config));
+    }
+
+    [Fact]
+    public async Task EmailRecoveryLinksKeepTheOriginalLoginTransaction()
+    {
+        await using var app = IdentityPreview.Build(RepositoryRoot(), host => host.UseTestServer());
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+        client.BaseAddress = new Uri("https://account.pandacloud.cc/fixture/");
+        client.DefaultRequestHeaders.Add("X-Panda-Recovery-Page", "enabled");
+        var login = await client.GetStringAsync("email-login");
+        const string target = "/login?continuation=email.test_1";
+        var query = "?returnUrl=" + Uri.EscapeDataString(target);
+        Assert.Contains("/account/forgot-password" + query, login);
+        Assert.Contains("/account/activate" + query, login);
+        Assert.Contains("href=\"" + target + "\"", await client.GetStringAsync("email-forgot"));
+        var reset = await client.GetStringAsync("email-reset");
+        Assert.Contains("href=\"" + target + "\"", reset);
+        Assert.Contains("/account/forgot-password" + query, reset);
+        app.Services.GetRequiredService<IConfiguration>()["Auth:UnifiedAccountAdmission:Enabled"] = "true";
+        Assert.Contains("href=\"/forgot-password" + query, await client.GetStringAsync("email-login"));
+        Assert.Contains("href=\"/forgot-password" + query, await client.GetStringAsync("email-reset"));
+        client.DefaultRequestHeaders.Remove("X-Panda-Recovery-Page");
+        Assert.Contains("/account/forgot-password" + query, await client.GetStringAsync("email-login"));
+    }
+
+    [Theory]
+    [InlineData("//other.invalid/login?continuation=email.test")]
+    [InlineData("/login?continuation=email.test&flow=public")]
+    [InlineData("/login?continuation=email.")]
+    [InlineData("/login?continuation=email.test%23fragment")]
+    [InlineData("/account/login?continuation=email.test")]
+    public void RecoveryNeverDirectlyRedirectsToArbitraryInput(string target)
+    {
+        var request = new Microsoft.AspNetCore.Http.DefaultHttpContext().Request;
+        request.Scheme = "https";
+        request.Host = new("account.pandacloud.cc");
+        Assert.False(BrowserLogin.IsRecoveryLogin(request, target));
+    }
+
     [Theory]
     [InlineData(false, false, "/login")]
     [InlineData(false, true, "/login?flow=email")]

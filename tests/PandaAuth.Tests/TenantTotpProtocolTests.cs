@@ -27,7 +27,7 @@ public sealed class TenantTotpProtocolTests
         await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: settings);
         await NativeLoginRouteTests.RegisterAsync(fixture, NativeLoginRouteTests.ClientId);
         const string password = "Isolated!PolicyPass12345";
-        var member = new PandaUser { UserName = "policy-member", EmailConfirmed = true };
+        var member = new PandaUser { Audience = AccountAudience.Platform, UserName = "policy-member", EmailConfirmed = true };
         await using (var setup = fixture.Host.Services.CreateAsyncScope())
         {
             var users = setup.ServiceProvider.GetRequiredService<UserService>();

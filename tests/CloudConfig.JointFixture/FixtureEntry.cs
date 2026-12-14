@@ -54,7 +54,8 @@ public static class FixtureEntry
             await using(var provider=services.BuildServiceProvider())
             {
                 var users=provider.GetRequiredService<UserService>();
-                var user=new PandaUser{UserName="config-joint-user",Email="config-joint@example.test",EmailConfirmed=true};
+                // This legacy control-plane fixture requires explicit eligibility. Ordinary new users remain unprivileged.
+                var user=new PandaUser{Audience=AccountAudience.Platform,UserName="config-joint-user",Email="config-joint@example.test",EmailConfirmed=true};
                 if(!(await users.CreateAsync(user,p.UserPassword)).Succeeded)throw new InvalidOperationException();
                 await DbSeeder.SeedAsync(provider);
                 var roles=provider.GetRequiredService<RoleService>();

@@ -42,7 +42,7 @@ public class AuthorizationUserinfoTests
             new Claim("amr", "totp"),
             new Claim("panda_mfa_at", DateTimeOffset.UtcNow.AddSeconds(-age).ToUnixTimeSeconds().ToString())
         ]);
-        var result = Assert.IsType<OkObjectResult>(await InvokeResultAsync(principal));
+        var result = Assert.IsType<OkObjectResult>(await InvokeResultAsync(principal, audience: AccountAudience.Platform));
         var claims = Assert.IsType<Dictionary<string, object?>>(result.Value);
         Assert.Equal(expected, claims.ContainsKey("provisioning_mfa"));
         if (expected) Assert.Equal(true, claims["provisioning_mfa"]);
@@ -208,13 +208,13 @@ public class AuthorizationUserinfoTests
         return Assert.IsType<Dictionary<string, object?>>(Assert.IsType<OkObjectResult>(result).Value);
     }
 
-    private static async Task<IActionResult> InvokeResultAsync(ClaimsPrincipal principal, bool seed = true, UserStatus status = UserStatus.Active, string? displayName = null)
+    private static async Task<IActionResult> InvokeResultAsync(ClaimsPrincipal principal, bool seed = true, UserStatus status = UserStatus.Active, string? displayName = null, AccountAudience audience = AccountAudience.Public)
     {
         using var provider = TestUserStoreHost.Create();
         if (seed)
         {
             var db = provider.GetRequiredService<PandaAuthDbContext>();
-            db.Users.Add(new PandaUser { Id = "user-1", UserName = "database-name", Email = "database@example.test", SecurityStamp = "userinfo-test-stamp", Status = status });
+            db.Users.Add(new PandaUser { Audience = audience, Id = "user-1", UserName = "database-name", Email = "database@example.test", SecurityStamp = "userinfo-test-stamp", Status = status });
             if (displayName is not null) db.UserProfiles.Add(new UserProfile { UserId = "user-1", DisplayName = displayName, Revision = new string('a', 32) });
             await db.SaveChangesAsync();
         }

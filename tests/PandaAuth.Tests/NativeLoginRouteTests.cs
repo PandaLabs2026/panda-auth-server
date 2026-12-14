@@ -399,7 +399,7 @@ public sealed class NativeLoginRouteTests
             var users = setup.ServiceProvider.GetRequiredService<UserService>();
             Assert.True((await users.CreateAsync(new PandaUser
             {
-                Id = PilotSubject, UserName = "policy-member", EmailConfirmed = true,
+                Audience = AccountAudience.Platform, Id = PilotSubject, UserName = "policy-member", EmailConfirmed = true,
             }, fixture.AdminPassword)).Succeeded);
             var policy = setup.ServiceProvider.GetRequiredService<TenantTotpPolicyService>();
             Assert.Equal(TenantTotpMode.Disabled, (await policy.ActivateAsync(default))?.Mode);

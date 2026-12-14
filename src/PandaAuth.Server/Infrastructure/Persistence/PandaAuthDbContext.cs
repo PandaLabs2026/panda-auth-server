@@ -6,6 +6,7 @@ namespace PandaAuth.Server.Infrastructure.Persistence;
 public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     : DbContext(options)
 {
+    internal DbSet<ApplicationGrant> ApplicationGrants => Set<ApplicationGrant>();
     public DbSet<PandaUser> Users => Set<PandaUser>();
     public DbSet<PublicRegistrationChallenge> PublicRegistrationChallenges => Set<PublicRegistrationChallenge>();
     public DbSet<UserProfile> UserProfiles => Set<UserProfile>();
@@ -23,6 +24,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
 
     public DbSet<SecurityEvent> SecurityEvents => Set<SecurityEvent>();
 
+    public DbSet<AccountBrowserSession> AccountBrowserSessions => Set<AccountBrowserSession>();
     public DbSet<SessionRevocation> SessionRevocations => Set<SessionRevocation>();
 
     public DbSet<PandaUserClaim> UserClaims => Set<PandaUserClaim>();
@@ -53,6 +55,24 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     protected override void OnModelCreating(ModelBuilder builder)
     {
         base.OnModelCreating(builder);
+
+        builder.Entity<ApplicationGrant>(entity =>
+        {
+            entity.ToTable("panda_application_grants", table =>
+            {
+                table.HasCheckConstraint("CK_application_grant_version", """ "Version" > 0 """);
+                table.HasCheckConstraint("CK_application_grant_revocation", """
+                    ("Enabled" AND "RevokedAt" IS NULL AND "RevokedBy" IS NULL)
+                    OR (NOT "Enabled" AND "RevokedAt" IS NOT NULL AND "RevokedBy" IS NOT NULL)
+                    """);
+            });
+            entity.HasKey(x => new { x.UserId, x.ApplicationKey });
+            entity.Property(x => x.ApplicationKey).HasMaxLength(128);
+            entity.Property(x => x.Version).IsConcurrencyToken();
+            entity.Property(x => x.GrantedBy).HasMaxLength(450);
+            entity.Property(x => x.RevokedBy).HasMaxLength(450);
+            entity.HasOne<PandaUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Restrict);
+        });
 
         builder.Entity<TenantTotpPolicy>(entity =>
         {
@@ -99,7 +119,8 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
         {
             entity.ToTable("panda_users", table =>
                 table.HasCheckConstraint("CK_panda_users_audience", "\"Audience\" IN (0, 1)"));
-            entity.Property(x => x.Audience).HasDefaultValue(AccountAudience.Platform);
+            // Always send both account values. Pre-R1 databases default an omitted value to Platform.
+            entity.Property(x => x.Audience).HasDefaultValue(AccountAudience.Public).ValueGeneratedNever();
             entity.Property(x => x.EmailActivationPending).HasDefaultValue(false);
             entity.HasKey(x => x.Id);
             entity.Property(x => x.UserName).HasMaxLength(256);
@@ -219,6 +240,17 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.ToTable("admin_notification_cursors");
             entity.HasKey(x => x.AdminUserId);
             entity.Property(x => x.AdminUserId).HasMaxLength(450);
+        });
+
+        builder.Entity<AccountBrowserSession>(entity =>
+        {
+            entity.ToTable("panda_account_browser_sessions");
+            entity.HasKey(s => s.SessionIdHash);
+            entity.Property(s => s.SessionIdHash).HasMaxLength(64);
+            entity.Property(s => s.SecurityVersion).HasMaxLength(64);
+            entity.HasOne<PandaUser>().WithMany().HasForeignKey(s => s.UserId).OnDelete(DeleteBehavior.Cascade);
+            entity.HasIndex(s => new { s.UserId, s.ExpiresAt });
+            entity.HasIndex(s => s.ExpiresAt);
         });
 
         builder.Entity<SessionRevocation>(entity =>

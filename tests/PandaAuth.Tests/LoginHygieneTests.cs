@@ -30,7 +30,7 @@ public class LoginHygieneTests
         var hasher = new RecordingHasher();
         using var provider = TestUserStoreHost.Create(passwordHasher: hasher);
         var users = provider.GetRequiredService<UserService>();
-        var frozen = new PandaUser { UserName = "frozen-hygiene", Status = UserStatus.Frozen };
+        var frozen = new PandaUser { Audience = AccountAudience.Platform, UserName = "frozen-hygiene", Status = UserStatus.Frozen };
         Assert.True((await users.CreateAsync(frozen, CorrectPassword)).Succeeded);
 
         var view = Assert.IsType<ViewResult>(await Controller(provider, hasher: hasher).Login(
@@ -53,7 +53,7 @@ public class LoginHygieneTests
         options.RateLimit.AccountPerMinute = 30;
         using var provider = TestUserStoreHost.Create(options);
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "locked-hygiene" };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "locked-hygiene" };
         await users.CreateAsync(user, CorrectPassword);
 
         for (var attempt = 1; attempt <= 6; attempt++)
@@ -122,7 +122,7 @@ public class LoginHygieneTests
         // 口径对齐的另一半：无活跃因子时维持重配置路径（回归锚点，防止复核逻辑把真重配置也放行）。
         using var provider = TestUserStoreHost.Create();
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = "reconfig-hygiene", TwoFactorEnabled = true };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "reconfig-hygiene", TwoFactorEnabled = true };
         Assert.True((await users.CreateAsync(user, CorrectPassword)).Succeeded);
 
         var controller = Controller(provider, withMfa: true);
@@ -145,7 +145,7 @@ public class LoginHygieneTests
             LoginMfa = new LoginMfaOptions { Enabled = loginMfaEnabled },
         });
         var users = provider.GetRequiredService<UserService>();
-        var user = new PandaUser { UserName = $"stale-2fa-{Guid.NewGuid():N}", TwoFactorEnabled = true };
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = $"stale-2fa-{Guid.NewGuid():N}", TwoFactorEnabled = true };
         await users.CreateAsync(user, CorrectPassword);
         await SeedTotpFactorAsync(provider, user.Id);
         return (provider, user);

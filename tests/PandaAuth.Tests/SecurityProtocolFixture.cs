@@ -74,7 +74,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
             var users = scope.ServiceProvider.GetRequiredService<UserService>();
             var roles = scope.ServiceProvider.GetRequiredService<RoleService>();
             Assert.True((await roles.CreateAsync(new PandaRole { Name = PandaAuthRoles.Admin })).Succeeded);
-            var user = new PandaUser { UserName = "security-admin", Email = "security-admin@example.test", EmailConfirmed = true };
+            var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "security-admin", Email = "security-admin@example.test", EmailConfirmed = true };
             if (userId is not null) user.Id = userId;
             Assert.True((await users.CreateAsync(user, fixture.password)).Succeeded);
             Assert.True((await users.AddToRoleAsync(user, PandaAuthRoles.Admin)).Succeeded);
@@ -84,7 +84,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         catch { await fixture.DisposeAsync(); throw; }
     }
 
-    internal async Task RegisterClientAsync(string clientId, string? scopeName = null, string? audience = null, Uri? callbackUri = null, bool publicClient = false)
+    internal async Task RegisterClientAsync(string clientId, string? scopeName = null, string? audience = null, Uri? callbackUri = null, bool publicClient = false, Uri? logoutUri = null)
     {
         using var scope = Host.Services.CreateScope();
         if (scopeName is not null)
@@ -111,6 +111,11 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
             },
             Requirements = { Requirements.Features.ProofKeyForCodeExchange },
         };
+        if (logoutUri is not null)
+        {
+            descriptor.Permissions.Add(Permissions.Endpoints.EndSession);
+            descriptor.PostLogoutRedirectUris.Add(logoutUri);
+        }
         if (scopeName is not null) descriptor.Permissions.Add(Permissions.Prefixes.Scope + scopeName);
         if (publicClient) descriptor.Properties[AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement("public");
         await scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>().CreateAsync(descriptor);
@@ -145,23 +150,32 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
 
     internal async Task<JsonElement> IssueAsync(HttpClient browser, string clientId, string scopes = "openid roles offline_access",
         Func<Task>? beforeExchange = null, HttpStatusCode expected = HttpStatusCode.OK, Uri? callbackUri = null,
-        string userName = "security-admin")
+        string userName = "security-admin", bool silent = false, bool publicClient = false, HttpClient? tokenClient = null)
     {
         var redirectUri = callbackUri?.AbsoluteUri ?? "http://localhost/callback";
         var authorize = "/connect/authorize?client_id=" + Uri.EscapeDataString(clientId) +
             "&redirect_uri=" + Uri.EscapeDataString(redirectUri) + "&response_type=code&scope=" + Uri.EscapeDataString(scopes) +
             "&state=security-state&nonce=security-nonce&code_challenge_method=S256&code_challenge=" +
             Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(SHA256.HashData(Encoding.ASCII.GetBytes(Verifier)));
-        var callback = await CompleteAuthorizationAsync(browser, authorize, userName);
+        Uri callback;
+        if (silent)
+        {
+            using var redirected = await browser.GetAsync(authorize + "&prompt=none");
+            Assert.Equal(HttpStatusCode.Redirect, redirected.StatusCode);
+            callback = redirected.Headers.Location!;
+        }
+        else callback = await CompleteAuthorizationAsync(browser, authorize, userName);
         var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(callback.Query);
         Assert.True(query.ContainsKey("code"), "Authorization did not return a code.");
         if (beforeExchange is not null) await beforeExchange();
-        using var exchange = new FormUrlEncodedContent(new Dictionary<string, string>
+        var fields = new Dictionary<string, string>
         {
-            ["client_id"] = clientId, ["client_secret"] = Secret, ["grant_type"] = GrantTypes.AuthorizationCode,
+            ["client_id"] = clientId, ["grant_type"] = GrantTypes.AuthorizationCode,
             ["code"] = query["code"].ToString(), ["redirect_uri"] = redirectUri, ["code_verifier"] = Verifier,
-        });
-        using var response = await browser.PostAsync("/connect/token", exchange);
+        };
+        if (!publicClient) fields["client_secret"] = Secret;
+        using var exchange = new FormUrlEncodedContent(fields);
+        using var response = await (tokenClient ?? browser).PostAsync("/connect/token", exchange);
         Assert.Equal(expected, response.StatusCode);
         using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         return result.RootElement.Clone();
@@ -183,7 +197,9 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         var continuation = Regex.Match(html, "name=\"Continuation\"[^>]*value=\"([^\"]+)\"");
         if (continuation.Success) fields["Continuation"] = WebUtility.HtmlDecode(continuation.Groups[1].Value);
         using var form = new FormUrlEncodedContent(fields);
-        using var login = await browser.PostAsync(new Uri(browser.BaseAddress!, challenge.Headers.Location!).AbsolutePath, form);
+        var action = Regex.Match(html, """<form[^>]*action="(/account/(?:public/)?login(?:/email)?)"(?=[ >])""");
+        Assert.True(action.Success, "Expected a local login form.");
+        using var login = await browser.PostAsync(action.Groups[1].Value, form);
         Assert.Equal(HttpStatusCode.Redirect, login.StatusCode);
         if (login.Headers.Location!.OriginalString.StartsWith("/account/mfa/challenge", StringComparison.Ordinal))
         {

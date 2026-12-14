@@ -1,3 +1,4 @@
+using PandaAuth.Server.Configuration;
 using System.Text.RegularExpressions;
 using Npgsql;
 
@@ -33,10 +34,14 @@ internal static class PostgresTestBoundary
 
     internal static void ValidateEndpoint(NpgsqlConnectionStringBuilder connection, bool shared)
     {
+        if (!shared && IsManagedFixture(connection)) return;
         var disposable = connection.Port == 43823;
         var approvedShared = shared && connection.Port == 5432 && connection.Username is not null &&
             Regex.IsMatch(connection.Username, "^panda_auth_quality_runner_[0-9a-f]{16}$", RegexOptions.CultureInvariant);
         if (connection.Host != "127.0.0.1" || (!disposable && !approvedShared))
             throw new InvalidOperationException("PostgreSQL tests require an isolated loopback endpoint or explicitly approved shared mode with a task-owned test role.");
     }
+
+    internal static bool IsManagedFixture(NpgsqlConnectionStringBuilder connection) =>
+        ManagedPostgresFixture.IsManagedFixture(connection);
 }

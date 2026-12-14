@@ -185,7 +185,8 @@ internal static class T0000WebRegistrationCommand
                 Username: "panda_auth_t0000_migrator" };
 
         const string prefix = "panda_auth_quality_";
-        return environment.IsDevelopment() && connection is { Host: "127.0.0.1", Port: 43823, Database: { } name }
+        return environment.IsDevelopment() && (connection is { Host: "127.0.0.1", Port: 43823 } ||
+                ManagedPostgresFixture.IsManagedFixture(connection)) && connection.Database is { } name
             && name.StartsWith(prefix, StringComparison.Ordinal) && name.Length == prefix.Length + 32
             && name.AsSpan(prefix.Length).IndexOfAnyExcept("0123456789abcdef") < 0;
     }

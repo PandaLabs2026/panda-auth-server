@@ -55,6 +55,8 @@ internal static class TestUserStoreHost
         services.AddScoped<LoginAuditWriter>();
         services.AddScoped<ClaimsPolicyService>();
         services.AddScoped<AccountAdmission>();
+        services.AddScoped<ApplicationGrantStore>();
+        services.AddScoped<ApplicationGrantValidation>();
         services.AddScoped<ExternalIdentityService>();
         services.AddScoped<SecurityEventWriter>();
         services.AddScoped<TenantTotpPolicyService>();
@@ -118,22 +120,22 @@ internal static class TestUserStoreHost
         };
 
     internal static async Task<ClaimsPrincipal> AuthenticatedPrincipalAsync(
-        ServiceProvider provider, PandaUser user, string? mfaMethod = null)
+        ServiceProvider provider, PandaUser user, string? mfaMethod = null, bool emailLogin = false)
     {
         using var issueScope = provider.CreateScope();
         var context = new DefaultHttpContext { RequestServices = issueScope.ServiceProvider };
         context.Request.Scheme = "https";
         context.Request.Host = new HostString("localhost");
         var sessions = issueScope.ServiceProvider.GetRequiredService<LoginSessionService>();
-        if (mfaMethod is null) await sessions.SignInAsync(context, user, false);
-        else await sessions.SignInWithMfaAsync(context, user, mfaMethod);
+        if (mfaMethod is null) await sessions.SignInAsync(context, user, false, emailLogin: emailLogin);
+        else await sessions.SignInWithMfaAsync(context, user, mfaMethod, emailLogin: emailLogin);
 
         using var verificationScope = provider.CreateScope();
         var verification = new DefaultHttpContext { RequestServices = verificationScope.ServiceProvider };
         verification.Request.Scheme = "https";
         verification.Request.Host = new HostString("localhost");
         verification.Request.Headers.Cookie = context.Response.Headers.SetCookie.Single()!.Split(';')[0];
-        var ticket = await verification.AuthenticateAsync(LoginSessionService.Scheme);
+        var ticket = await verification.AuthenticateAsync(LoginSessionService.SchemeFor(user.Audience));
         if (!ticket.Succeeded) throw new InvalidOperationException("Test login cookie did not authenticate.");
         return ticket.Principal!;
     }

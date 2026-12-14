@@ -147,7 +147,10 @@ public sealed class CredentialController(
         if (activation)
         {
             TempData["Notice"] = "账号已激活，请使用邮箱和新密码登录。";
-            return RedirectToAction("Login", "Account", new { returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl) });
+            if (BrowserLogin.IsRecoveryLogin(Request, model.ReturnUrl)) return LocalRedirect(model.ReturnUrl!);
+            var activated = await userManager.FindByIdAsync(outcome.SecurityEvent!.SubjectId);
+            return RedirectToAction(activated?.Audience == AccountAudience.Public ? "PublicLogin" : "Login", "Account",
+                new { returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl) });
         }
 
         logger.LogInformation("用户通过邮箱恢复重置密码 userId={UserId}", outcome.SecurityEvent!.SubjectId);
@@ -164,6 +167,7 @@ public sealed class CredentialController(
         }
 
         TempData["Notice"] = "密码已重置，请使用新密码登录。";
+        if (BrowserLogin.IsRecoveryLogin(Request, model.ReturnUrl)) return LocalRedirect(model.ReturnUrl!);
         return RedirectToAction(RecoveryAudience(prefix) == AccountAudience.Public ? "PublicLogin" : "Login", "Account",
             new { returnUrl = NormalizeLocalReturnUrl(model.ReturnUrl) });
     }
