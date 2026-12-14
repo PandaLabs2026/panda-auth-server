@@ -24,6 +24,12 @@ namespace PandaAuth.Tests;
 
 public sealed partial class PandaAccountBrowserJointTests
 {
+    [PostgresTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task SharedOasisAndAccountRevokeTheSameBrowserSession(bool oasisFirst) =>
+        RunJointAsync(unified: true, emailOnly: true, oasisFirst: oasisFirst);
+
     [PostgresFact]
     public async Task Platform_opens_two_organizations_from_Account_Admin()
     {
@@ -61,6 +67,70 @@ public sealed partial class PandaAccountBrowserJointTests
             oasis = server;
             database = db;
             product = new HttpMessageInvoker(oasis.Server.CreateHandler());
+        }
+
+        private sealed class LoseFirstLogoutResponse : DelegatingHandler
+        {
+            private int acknowledgements;
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                var response = await base.SendAsync(request, ct);
+                if (request.Method == HttpMethod.Post && request.RequestUri?.AbsolutePath == "/connect/logout" &&
+                    response.Headers.Contains("X-Panda-Sso-Revoked") && Interlocked.Increment(ref acknowledgements) == 1)
+                {
+                    response.Dispose();
+                    throw new HttpRequestException("Lost first logout acknowledgement after issuer commit");
+                }
+                return response;
+            }
+        }
+
+        internal static async Task VerifySharedIdentityAsync(WebApplicationFactory<OasisHost::Program> server)
+        {
+            using var scope = server.Services.CreateScope();
+            var users = scope.ServiceProvider.GetRequiredService<IUserRepository>();
+            var user = await users.GetByExternalIdentityAsync(new global::oasis.application.Identity.ExternalIdentityKey(Issuer, OperatorSubject));
+            Assert.NotNull(user);
+            Assert.Equal(OperatorSubject, user.ProviderSubject);
+            Assert.Equal(Issuer, user.ProviderIssuer);
+        }
+
+        internal static async Task<WebApplicationFactory<OasisHost::Program>> SharedHostAsync(
+            SecurityProtocolFixture auth, HttpMessageInvoker transport, Uri billing)
+        {
+            const string origin = "https://oasis.pandacloud.cc";
+            const string client = "oasis-shared-web";
+            await auth.RegisterClientAsync(client, callbackUri: new Uri(origin + "/signin-oidc"),
+                publicClient: true, logoutUri: new Uri(origin + "/"));
+            var settings = new Dictionary<string, string?>
+            {
+                ["OASIS_DEPLOYMENT_MODE"] = "Multi",
+                ["Oasis:Auth:Oidc:Issuer"] = Issuer,
+                ["Oasis:Auth:Oidc:ClientId"] = client,
+                ["Oasis:Auth:Oidc:ClientSecret"] = SecurityProtocolFixture.Secret,
+                ["Oasis:IdentityBinding:SharedOrganizations"] = "true",
+                ["Oasis:IdentityBinding:AccountSsoEnabled"] = "true",
+                ["Oasis:IdentityBinding:AccountProfileEnabled"] = "true",
+                ["Oasis:IdentityBinding:Issuer"] = Issuer,
+                ["Oasis:IdentityBinding:PublicOrigin"] = origin,
+            };
+            return CreateFactory(configureAppConfig: config =>
+            {
+                foreach (var setting in settings) config[setting.Key] = setting.Value;
+            }, configureServices: services =>
+            {
+                services.AddOasisOidcAuth(new ConfigurationBuilder().AddInMemoryCollection(settings).Build());
+                // The HTTP-only test factory disables Secure, so Chromium rejects the __Host- cookie.
+                services.Configure<Microsoft.AspNetCore.Authentication.Cookies.CookieAuthenticationOptions>(
+                    OasisCookieAuthentication.Scheme, options => options.Cookie.SecurePolicy = CookieSecurePolicy.Always);
+                services.ConfigureAll<Microsoft.Extensions.Http.HttpClientFactoryOptions>(options =>
+                    options.HttpMessageHandlerBuilderActions.Add(http =>
+                    {
+                        if (http.Name == "OasisAccountLogout") http.AdditionalHandlers.Add(new LoseFirstLogoutResponse());
+                        http.AdditionalHandlers.Add(new RouteAuthBackchannel(transport, billing));
+                    }));
+            });
         }
 
         internal static async Task<OrganizationBridge> StartAsync(SecurityProtocolFixture auth, HttpMessageInvoker transport, string socket)

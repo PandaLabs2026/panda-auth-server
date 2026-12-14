@@ -79,11 +79,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task PersonalLoginReusesSessionForIdentityAdminAndLogsOutBoth() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, personalFirst: true);
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false)
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null)
     {
+        var oasisLogin = oasisFirst.HasValue;
         var independent = identityAdmin && emailOnly;
+        var sharedLogin = independent || oasisLogin;
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
-        var isolatedOnly = hostedSecurity || identityAdmin;
+        var isolatedOnly = hostedSecurity || identityAdmin || oasisLogin;
         var billing = new Uri(isolatedOnly ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
         var hostedAssets = hostedSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
         if (hostedAssets is not null) Assert.True(File.Exists(Path.Combine(hostedAssets, "index.html")));
@@ -110,15 +112,16 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             ["Auth:Issuer"] = Issuer, ["Auth:HttpsRequired"] = "true",
             [AccountAdmission.UnifiedConfigurationKey] = unified.ToString(),
             ["Auth:EmailLogin:AccountAdminEnabled"] = independent.ToString(),
-            ["Auth:EmailLogin:AccountWebEnabled"] = independent.ToString(),
+            ["Auth:EmailLogin:AccountWebEnabled"] = sharedLogin.ToString(),
+            ["Auth:EmailLogin:OasisSharedWebEnabled"] = oasisLogin.ToString(),
             ["Auth:ApplicationGrants:AdminShell"] = independent.ToString(),
             ["Auth:ApplicationGrants:Operators"] = independent ? OperatorSubject : "",
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = independent.ToString(),
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = independent.ToString(),
-            [LoginSessionService.AccountSsoKey] = independent.ToString(),
-            [PandaAuthSessionApi.SharedLogoutEnabled] = independent.ToString(),
-            ["Auth:EmailLogin:PublicEnabled"] = (emailOnly && !independent).ToString(),
-            ["Auth:EmailLogin:PlatformEnabled"] = (emailOnly && !independent).ToString(),
+            [LoginSessionService.AccountSsoKey] = sharedLogin.ToString(),
+            [PandaAuthSessionApi.SharedLogoutEnabled] = sharedLogin.ToString(),
+            ["Auth:EmailLogin:PublicEnabled"] = (emailOnly && !sharedLogin).ToString(),
+            ["Auth:EmailLogin:PlatformEnabled"] = (emailOnly && !sharedLogin).ToString(),
             [AuthorizationController.SuppressLegacyNameKey] = emailOnly.ToString(),
             [PublicRegistrationController.EnabledConfiguration] = "true",
             ["Auth:PublicRegistration:ClientAllowlist"] = Client,
@@ -156,6 +159,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
 
         using var authTransport = new HttpMessageInvoker(auth.Host.Server.CreateHandler());
 #if ORGANIZATION_JOINT
+        await using var oasis = oasisLogin ? await OrganizationBridge.SharedHostAsync(auth, authTransport, billing) : null;
+        using var oasisTransport = oasis is null ? null : new HttpMessageInvoker(oasis.Server.CreateHandler());
         await using var bridge = organizations ? await OrganizationBridge.StartAsync(auth, authTransport, productSocket!) : null;
 #endif
         await using var web = new WebApplicationFactory<AccountWeb::Program>().WithWebHostBuilder(builder =>
@@ -163,7 +168,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseEnvironment(Environments.Development).UseContentRoot(Path.Combine(webRoot, "src/PandaAuth.Me"));
             builder.UseSetting("Auth:Issuer", Issuer);
             builder.UseSetting("Auth:IdpInternalBaseAddress", Issuer);
-            builder.UseSetting(PandaAuthSessionApi.SharedLogoutEnabled, independent.ToString());
+            builder.UseSetting(PandaAuthSessionApi.SharedLogoutEnabled, sharedLogin.ToString());
             builder.UseSetting("Auth:PublicAccounts", "true");
             builder.UseSetting("Auth:ClientId", Client);
             builder.UseSetting("Auth:ClientSecret", SecurityProtocolFixture.Secret);
@@ -176,7 +181,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
             if (hostedSecurity)
                 builder.UseSetting("AccountCenter:HostedSecurityEnabled", "true");
-            else if (!identityAdmin && !organizations)
+            else if (!identityAdmin && !organizations && !oasisLogin)
             {
                 builder.UseSetting("AccountCenter:CatalogueUrl", billing.AbsoluteUri);
                 builder.UseSetting("AccountCenter:CatalogueToken", Required("ACCOUNT_TEST_TOKEN"));
@@ -228,7 +233,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 });
             });
         });
-        using var adminTransport = hostedSecurity ? null : new HttpMessageInvoker(admin.Server.CreateHandler());
+        using var adminTransport = hostedSecurity || oasisLogin ? null : new HttpMessageInvoker(admin.Server.CreateHandler());
         using var workspaceKeys = new FixtureDirectory();
         await using var workspace = identityAdmin ? new WebApplicationFactory<IdentityWorkspace::Program>().WithWebHostBuilder(builder =>
         {
@@ -262,6 +267,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var names = new SubjectAlternativeNameBuilder();
         names.AddDnsName("auth.pandacloud.cc");
         names.AddDnsName("account.pandacloud.cc");
+        if (oasisLogin) names.AddDnsName("oasis.pandacloud.cc");
         certificateRequest.CertificateExtensions.Add(names.Build());
         using var certificate = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
         var builder = WebApplication.CreateBuilder();
@@ -269,6 +275,17 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.UseHttps(certificate)));
         await using var gateway = builder.Build();
         var contentTypes = new FileExtensionContentTypeProvider();
+        using var sales = oasisLogin
+            ? new Microsoft.Extensions.FileProviders.PhysicalFileProvider(Required("PANDA_OASIS_SALES_DIST")) : null;
+        if (sales is not null)
+        {
+            gateway.MapWhen(context => context.Request.Host.Host == "oasis.pandacloud.cc" &&
+                context.Request.Path.StartsWithSegments("/sales-workbench"), app =>
+            {
+                app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = sales, RequestPath = "/sales-workbench" });
+                app.UseStaticFiles(new StaticFileOptions { FileProvider = sales, RequestPath = "/sales-workbench" });
+            });
+        }
         gateway.Run(async context =>
         {
             var host = context.Request.Host.Host;
@@ -313,6 +330,9 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             var transport = host switch
             {
                 "auth.pandacloud.cc" => authTransport,
+#if ORGANIZATION_JOINT
+                "oasis.pandacloud.cc" => oasisTransport,
+#endif
                 "account.pandacloud.cc" when context.Request.Path.StartsWithSegments("/me") => webTransport,
                 "account.pandacloud.cc" when identityAdmin && (context.Request.Path.StartsWithSegments("/admin/api/identity")
                     || context.Request.Path == "/admin/identity/challenge" || context.Request.Path == "/admin/identity/callback/login/pandaauth") => identityTransport,
@@ -337,7 +357,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -346,6 +366,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await gateway.StopAsync();
 #if ORGANIZATION_JOINT
         bridge?.Verify();
+        if (oasis is not null) await OrganizationBridge.VerifySharedIdentityAsync(oasis);
 #endif
         if (identityAdmin)
         {
@@ -468,7 +489,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst)
     {
         using var process = new Process
         {
@@ -481,6 +502,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     port.ToString(System.Globalization.CultureInfo.InvariantCulture), certificatePin,
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
+                    oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
                     personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : hostedSecurity ? "hosted-security" : string.Empty,
                 },
             },

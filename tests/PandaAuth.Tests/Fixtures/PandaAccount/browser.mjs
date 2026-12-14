@@ -16,7 +16,7 @@ const fixture = await mkdtemp(join(tmpdir(), 'account-browser-joint-'));
 const browser = spawn(chrome, [
   '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run', '--disable-background-networking',
   '--no-proxy-server', '--proxy-server=direct://', `--user-data-dir=${fixture}`, '--remote-debugging-port=0',
-  `--host-resolver-rules=MAP auth.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP account.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP * ~NOTFOUND`,
+  `--host-resolver-rules=MAP auth.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP account.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP oasis.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP * ~NOTFOUND`,
   `--ignore-certificate-errors-spki-list=${pin}`, 'about:blank',
 ], { stdio: 'ignore', env: Object.fromEntries(Object.entries(process.env)
   .filter(([name]) => !/^(?:https?_proxy|all_proxy|no_proxy)$/i.test(name))) });
@@ -119,7 +119,9 @@ try {
   });
   await command('Network.enable');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
-  if (journeyMode === 'organizations') {
+  if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
+    await sharedOasis(journeyMode === 'oasis-first');
+  } else if (journeyMode === 'organizations') {
     await identityAdmin('/admin/organizations');
     for (const name of ['alpha', 'bravo']) {
       await clickLabel('新建组织');
@@ -196,6 +198,57 @@ try {
     else { browser.once('exit', resolve); browser.kill(); }
   });
   await rm(fixture, { recursive: true, force: true, maxRetries: 4 });
+}
+
+async function sharedOasis(oasisFirst) {
+  const oasis = 'https://oasis.pandacloud.cc';
+  const accountLogin = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
+  const oasisLogin = oasis + '/api/v1/auth/oidc/challenge';
+  const go = url => command('Page.navigate', { url });
+  const session = (product, active) => {
+    const base = product ? oasis : origin;
+    const endpoint = product ? '/api/v1/auth/me' : '/me/api/session';
+    const expected = !active ? 'r.status === 401' : product ? 'r.ok' :
+      'r.ok && r.json().then(x => x.subject === ' + JSON.stringify(platformSubject) + ')';
+    return waitFor(() => evaluate(`location.origin === ${JSON.stringify(base)} &&
+      location.pathname !== '/signin-oidc' &&
+      fetch(${JSON.stringify(endpoint)}).then(r => ${expected})`), base + (active ? ' signed in' : ' revoked'));
+  };
+  await go(oasisFirst ? oasisLogin : accountLogin);
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/login'`), 'email login');
+  const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
+  await login(operatorLogin, password);
+  await session(oasisFirst, true);
+  await go(oasisFirst ? accountLogin : oasisLogin);
+  await session(!oasisFirst, true);
+  assert.equal(network.filter(x => x.startsWith('POST ' + issuer + '/account/login')).length, 1);
+  await visible('[data-slot="sidebar-footer"] button');
+  await evaluate(`document.querySelector('[data-slot="sidebar-footer"] button')
+    .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
+  if (!oasisFirst) await visible('a[href="https://account.pandacloud.cc/me/profile"][target="_blank"]');
+  await waitFor(() => evaluate(`(() => {
+    const logout = [...document.querySelectorAll('[role="menuitem"]')].find(item =>
+      /退出登录|log out|sign out/i.test(item.textContent));
+    if (!logout) return false;
+    logout.click();
+    return true;
+  })()`), 'account menu logout');
+  if (oasisFirst) {
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`),
+      'Me logout return');
+    await session(false, false);
+    await go(oasis + '/api/v1/auth/provider');
+  } else {
+    await rendered('退出未完成');
+    await clickLabel('重试退出');
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(oasis)} && location.pathname === '/'`), 'Oasis logout return');
+    await session(true, false);
+    await go(origin + '/me/signed-out');
+  }
+  await session(oasisFirst, false);
+  await go(oasisFirst ? oasisLogin : accountLogin);
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} && location.pathname === '/account/login'`),
+    'explicit login required after logout');
 }
 
 async function identityAdmin(users = '/admin/identity/users') {

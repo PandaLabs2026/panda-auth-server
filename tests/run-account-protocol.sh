@@ -29,19 +29,30 @@ SQL
 fi
 # For identity-browser build with -p:PandaAccountBrowserJoint=true first,
 # build the sibling standalone Me and Admin frontends and supply absolute Node and Chromium paths.
-if [[ $# == 1 && $1 == identity-browser ]]; then
+if [[ $# == 1 && ( $1 == identity-browser || $1 == oasis-browser ) ]]; then
     [[ "$PANDA_ACCOUNT_TEST_NODE" == /* && -x "$PANDA_ACCOUNT_TEST_NODE" ]]
     [[ "$PANDA_ACCOUNT_TEST_CHROMIUM" == /* && -x "$PANDA_ACCOUNT_TEST_CHROMIUM" ]]
     PANDA_ACCOUNT_WEB_ROOT="$(cd ../panda-account-web && pwd -P)"
     export PANDA_ACCOUNT_WEB_ROOT
+    [[ -f "$PANDA_ACCOUNT_WEB_ROOT/src/PandaAuth.Me/wwwroot/me/index.html" ]]
+    # Release compiler memory before starting the browser and three test hosts.
+    joint=(tests/PandaAuth.Tests/PandaAuth.Tests.csproj --no-build -m:1 -p:PandaAccountBrowserJoint=true)
+    if [[ $1 == oasis-browser ]]; then
+        # Build with both PandaAccountBrowserJoint and OrganizationJoint enabled.
+        PANDA_OASIS_SALES_DIST="$(cd ../panda-oasis-sales-workbench/frontend/dist && pwd -P)"
+        export PANDA_OASIS_SALES_DIST
+        [[ -f "$PANDA_OASIS_SALES_DIST/index.html" ]]
+        joint+=(-p:OrganizationJoint=true)
+        discovered=$("$DOTNET_ROOT/dotnet" test "${joint[@]}" --list-tests)
+        grep -Fq 'PandaAccountBrowserJointTests.SharedOasisAndAccountRevokeTheSameBrowserSession' <<< "$discovered"
+        exec "$DOTNET_ROOT/dotnet" test "${joint[@]}" --filter 'FullyQualifiedName~SharedOasisAndAccountRevokeTheSameBrowserSession'
+    fi
     dist=../panda-account-admin/frontend/dist
-    [[ -f "$dist/index.html" && -f "$PANDA_ACCOUNT_WEB_ROOT/src/PandaAuth.Me/wwwroot/me/index.html" ]]
+    [[ -f "$dist/index.html" ]]
     PANDA_ACCOUNT_ADMIN_ROOT=$(mktemp -d "$TMPDIR/account-admin.XXXXXXXX")
     export PANDA_ACCOUNT_ADMIN_ROOT
     mkdir -p "$PANDA_ACCOUNT_ADMIN_ROOT/wwwroot/admin/ui"
     cp -R "$dist/." "$PANDA_ACCOUNT_ADMIN_ROOT/wwwroot/admin/ui/"
-    # Release compiler memory before starting the browser and three test hosts.
-    joint=(tests/PandaAuth.Tests/PandaAuth.Tests.csproj --no-build -m:1 -p:PandaAccountBrowserJoint=true)
     discovered=$("$DOTNET_ROOT/dotnet" test "${joint[@]}" --list-tests)
     for name in PersonalLoginReusesSessionForIdentityAdminAndLogsOutBoth IdentityOnlyOperatorGrantsBusinessAccessThroughAccount IdentityRoleChangeUsesTheIssuerAndSurvivesBrowserReturn; do
         grep -Fq "PandaAccountBrowserJointTests.$name" <<< "$discovered" || {
