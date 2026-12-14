@@ -260,15 +260,30 @@ async function identityAdmin(users = '/admin/identity/users') {
   const grantLabel = made ? '授予PandaMade 管理台' : cloud ? '授予云控制台' : '授予业务运营';
   const loginOrigin = emailOnly ? origin : issuer;
   const personalFirst = journeyMode === 'personal-first';
+  const switchAccount = emailOnly && journeyMode === 'identity-admin';
   const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
   const admin = origin + '/admin/challenge?returnUrl=' + encodeURIComponent(users);
   const personalReady = () => waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
     location.pathname === '/me/security' &&
     fetch('/me/api/session').then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
     'personal session for the same subject');
-  await command('Page.navigate', { url: personalFirst ? personal : admin });
+  await command('Page.navigate', { url: personalFirst || switchAccount ? personal : admin });
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} && location.pathname === ${JSON.stringify(emailOnly ? '/login' : '/account/login')}`), 'issuer login');
   const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
+  if (switchAccount) {
+    await login('browser-role-target@example.test', password);
+    await waitFor(() => evaluate(`location.pathname === '/me/security' &&
+      fetch('/me/api/session').then(r => r.ok && r.json()).then(x => x.subject && x.subject !== ${JSON.stringify(platformSubject)})`),
+      'ordinary personal session');
+    await command('Page.navigate', { url: admin + encodeURIComponent('?page=7') });
+    await rendered('当前账号没有管理权限');
+    assert.equal(await evaluate("new URLSearchParams(location.search).get('returnUrl')"), users);
+    assert.equal(await evaluate("fetch('/me/api/session').then(r => r.status)"), 200);
+    await evaluate(`document.querySelector('a[href*="switchAccount=1"]').click()`);
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/login'`),
+      'switch account login');
+    assert.equal(await evaluate("fetch('/me/api/session').then(r => r.status)"), 401);
+  }
   await login(operatorLogin, password);
   await visible('input[name=Code]');
   await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
@@ -337,7 +352,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   if (emailOnly && !migration) {
     await command('Page.navigate', { url: personal });
     await personalReady();
-    assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, 1);
+    assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, switchAccount ? 2 : 1);
     assert.equal(network.some(x => x.startsWith('POST ' + issuer + '/account/login')), false);
     for (const path of ['/admin/api/session', '/admin/api/identity/users'])
       assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 200, path);
