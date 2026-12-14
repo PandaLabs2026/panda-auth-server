@@ -222,6 +222,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             });
         });
         using var webTransport = (identityAdmin && !independent) || organizations ? null : new HttpMessageInvoker(web.Server.CreateHandler());
+        HttpMessageInvoker? cleanupTransport = null;
         using var adminKeys = new FixtureDirectory();
         using var adminBackchannel = new HttpClient(new RouteAuthBackchannel(authTransport, billing)
         {
@@ -232,6 +233,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseEnvironment(Environments.Development).UseContentRoot(Required("PANDA_ACCOUNT_ADMIN_ROOT"));
             builder.UseSetting("Admin:RequireApplicationGrants", independent.ToString());
             builder.UseSetting("Admin:SharedLogoutEnabled", independent.ToString());
+            if (independent) builder.UseSetting("Admin:IdentityWorkspaceInternalOrigin", "http://127.0.0.1:5213/");
             builder.UseSetting("Admin:PublicOrigin", AccountOrigin);
             builder.UseSetting("Admin:OperationsOrigin", billing.AbsoluteUri);
             builder.UseSetting("Admin:OperationsToken", isolatedOnly ? new string('f', 64) : Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
@@ -246,7 +248,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 if (identityAdmin) services.AddSingleton<IStartupFilter>(new LoopbackPeer());
                 services.ConfigureAll<HttpClientFactoryOptions>(options =>
                     options.HttpMessageHandlerBuilderActions.Add(http =>
-                        http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing))));
+                        http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing, cleanup: () => cleanupTransport))));
                 services.PostConfigure<OpenIdConnectOptions>("PandaAuth", options =>
                 {
                     options.Backchannel = adminBackchannel;
@@ -274,6 +276,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.ConfigureLogging(logging => logging.ClearProviders());
             builder.ConfigureServices(services =>
             {
+                services.AddSingleton<IStartupFilter>(new LoopbackPeer());
                 services.ConfigureAll<HttpClientFactoryOptions>(options => options.HttpMessageHandlerBuilderActions.Add(
                     http => http.AdditionalHandlers.Add(new IdentityBackchannel(authTransport, adminTransport!, journey))));
                 services.PostConfigure<OpenIdConnectOptions>("AccountIdentityWorkspaceOidc", options =>
@@ -286,6 +289,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             });
         }) : null;
         using var identityTransport = workspace is null ? null : new HttpMessageInvoker(workspace.Server.CreateHandler());
+        cleanupTransport = identityTransport;
         using var key = RSA.Create(2048);
         var certificateRequest = new CertificateRequest("CN=auth.pandacloud.cc", key, HashAlgorithmName.SHA256,
             RSASignaturePadding.Pkcs1);
@@ -580,12 +584,21 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         public void Dispose() => directory.Delete(recursive: true);
     }
 
-    private sealed class RouteAuthBackchannel(HttpMessageInvoker auth, Uri billing, bool accountWeb = false) : DelegatingHandler
+    private sealed class RouteAuthBackchannel(HttpMessageInvoker auth, Uri billing, bool accountWeb = false,
+        Func<HttpMessageInvoker?>? cleanup = null) : DelegatingHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (request.RequestUri is { } uri)
             {
+                if (uri.IsLoopback && uri.Port == 5213 && cleanup is not null)
+                {
+                    if (request.Method == HttpMethod.Post && uri.AbsoluteUri.StartsWith(
+                        "http://127.0.0.1:5213/internal/identity/shell-revocations/", StringComparison.Ordinal)
+                        && cleanup() is { } workspace)
+                        return workspace.SendAsync(request, cancellationToken);
+                    throw new InvalidOperationException("Unexpected identity cleanup route.");
+                }
                 // Standalone Me uses the local Auth listener only for session operations.
                 // Never send these requests to a real listener on the developer host.
                 if (accountWeb && uri.AbsolutePath is PandaAuthSessionApi.Check or PandaAuthSessionApi.Revoke
