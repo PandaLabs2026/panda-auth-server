@@ -32,8 +32,11 @@ internal sealed class ApplicationGrantStore(PandaAuthDbContext db, TimeProvider 
 
         await using var transaction = await AccountSecurityTransaction.BeginAsync(db, ct);
         await AccountSecurityTransaction.LockUserAsync(db, subject, ct);
-        if (!await db.Users.AsNoTracking().AnyAsync(u => u.Id == subject &&
-                (!enabled || (u.Status == UserStatus.Active && u.EmailConfirmed && !u.EmailActivationPending)), ct))
+        var target = await db.Users.AsNoTracking().Where(u => u.Id == subject)
+            .Select(u => new { u.Status, u.EmailConfirmed, u.EmailActivationPending, u.Email, u.NormalizedEmail })
+            .SingleOrDefaultAsync(ct);
+        if (target is null || (enabled && (target.Status != UserStatus.Active || !target.EmailConfirmed ||
+            target.EmailActivationPending || !AccountEmailLogin.ValidAddress(target.Email, target.NormalizedEmail))))
             return null;
 
         var grant = await db.ApplicationGrants.SingleOrDefaultAsync(

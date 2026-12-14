@@ -81,7 +81,7 @@ public sealed class ApplicationGrantTests
         config[$"Auth:ApplicationGrants:Enforce:{second}"] = "true";
         using var host = TestUserStoreHost.Create(configuration: config);
         var db = host.GetRequiredService<PandaAuthDbContext>();
-        var user = new PandaUser { EmailConfirmed = true };
+        var user = new PandaUser { EmailConfirmed = true, Email = "user@example.test", NormalizedEmail = "USER@EXAMPLE.TEST" };
         db.Users.Add(user);
         await db.SaveChangesAsync();
         var gate = host.GetRequiredService<ApplicationGrantValidation>();
@@ -148,7 +148,7 @@ public sealed class ApplicationGrantTests
     {
         using var host = TestUserStoreHost.Create();
         var db = host.GetRequiredService<PandaAuthDbContext>();
-        var user = new PandaUser { Email = "user@example.test", EmailConfirmed = true, Audience = AccountAudience.Public };
+        var user = new PandaUser { Email = "user@example.test", NormalizedEmail = "USER@EXAMPLE.TEST", EmailConfirmed = true, Audience = AccountAudience.Public };
         db.Users.Add(user);
         await db.SaveChangesAsync();
         var grants = new ApplicationGrantStore(db, TimeProvider.System);
@@ -187,7 +187,7 @@ public sealed class ApplicationGrantTests
         var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
         using var host = TestUserStoreHost.Create(configuration: config);
         var db = host.GetRequiredService<PandaAuthDbContext>();
-        var user = new PandaUser { EmailConfirmed = true };
+        var user = new PandaUser { EmailConfirmed = true, Email = "user@example.test", NormalizedEmail = "USER@EXAMPLE.TEST" };
         db.Users.Add(user);
         await db.SaveChangesAsync();
         var store = host.GetRequiredService<ApplicationGrantStore>();

@@ -34,6 +34,7 @@ public class MfaOperationGrantTests
         using var provider = TestUserStoreHost.Create(configuration: config);
         var (user, secret) = await SeedTotpUserAsync(provider);
         user.Audience = AccountAudience.Public;
+        user.Email = "operator@example.test";
         Assert.True((await provider.GetRequiredService<UserService>().UpdateAsync(user)).Succeeded);
         var store = provider.GetRequiredService<ApplicationGrantStore>();
         const string key = ApplicationGrant.IdentityAdmin;

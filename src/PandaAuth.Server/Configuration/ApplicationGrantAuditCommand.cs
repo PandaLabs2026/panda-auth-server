@@ -1,3 +1,4 @@
+using PandaAuth.Server.Infrastructure.Security;
 using System.Text.Json;
 using Npgsql;
 using PandaAuth.Server.Domain;
@@ -14,6 +15,9 @@ internal static class ApplicationGrantAuditCommand
         long? BusinessVersion, bool BusinessEnabled, long? IdentityVersion, bool IdentityEnabled);
     internal sealed record Difference(string Subject, string Application, string[] Permissions,
         bool LegacyAccess, bool GrantEnabled, long Version, string Decision);
+
+    private static bool Eligible(NpgsqlDataReader reader) => reader.GetBoolean(1) &&
+        AccountEmailLogin.ValidAddress(reader["Email"] as string, reader["NormalizedEmail"] as string);
 
     internal static Dictionary<string, string[]> Operators(string input)
     {
@@ -110,8 +114,9 @@ internal static class ApplicationGrantAuditCommand
         var staffCount = staff.Count;
         await using var query = new NpgsqlCommand("""
             SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending"
-                AND NULLIF(btrim(u."Email"), '') IS NOT NULL AND u."Audience" = $2,
-                g."Version", COALESCE(g."Enabled", false)
+                AND u."Audience" = $2,
+                g."Version", COALESCE(g."Enabled", false),
+                u."Email", u."NormalizedEmail"
             FROM panda_users u
             LEFT JOIN panda_application_grants g ON g."UserId" = u."Id" AND g."ApplicationKey" = $3
             """, connection, tx);
@@ -130,7 +135,7 @@ internal static class ApplicationGrantAuditCommand
             var assigned = staff.Remove(id, out var staffVersion);
             var existing = !reader.IsDBNull(2);
             if (!assigned && !existing) continue;
-            var legacy = assigned && reader.GetBoolean(1);
+            var legacy = assigned && Eligible(reader);
             var enabled = reader.GetBoolean(3);
             var decision = (legacy, enabled) switch
             {
@@ -169,11 +174,11 @@ internal static class ApplicationGrantAuditCommand
             throw new InvalidDataException();
         Array.Sort(roles, StringComparer.Ordinal);
         await using var query = new NpgsqlCommand("""
-            SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending"
-                AND NULLIF(btrim(u."Email"), '') IS NOT NULL, u."Audience" = $2,
+            SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending", u."Audience" = $2,
                 g."Version", COALESCE(g."Enabled", false),
                 ARRAY(SELECT r."Name" FROM panda_user_roles ur JOIN panda_roles r ON r."Id" = ur."RoleId"
-                      WHERE ur."UserId" = u."Id" AND r."Name" = ANY($4))
+                      WHERE ur."UserId" = u."Id" AND r."Name" = ANY($4)),
+                u."Email", u."NormalizedEmail"
             FROM panda_users u
             LEFT JOIN panda_application_grants g ON g."UserId" = u."Id" AND g."ApplicationKey" = $3
             ORDER BY u."Id"
@@ -191,7 +196,7 @@ internal static class ApplicationGrantAuditCommand
             var platform = reader.GetBoolean(2);
             var existing = !reader.IsDBNull(3);
             if (!platform && !existing) continue;
-            var eligible = reader.GetBoolean(1) && platform;
+            var eligible = Eligible(reader) && platform;
             var enabled = reader.GetBoolean(4);
             var permissions = reader.GetFieldValue<string[]>(5).Order(StringComparer.Ordinal).ToArray();
             var decision = (eligible, enabled) switch
@@ -241,11 +246,11 @@ internal static class ApplicationGrantAuditCommand
             if (product)
                 return await ConsoleAsync(connection, tx, snapshot, verify ? root.GetProperty("baseline") : null, output);
             await using var query = new NpgsqlCommand("""
-                SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending"
-                    AND NULLIF(btrim(u."Email"), '') IS NOT NULL, u."Audience" = $2,
+                SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending", u."Audience" = $2,
                     EXISTS (SELECT 1 FROM panda_user_roles ur JOIN panda_roles r ON r."Id" = ur."RoleId"
                             WHERE ur."UserId" = u."Id" AND r."NormalizedName" = $3),
-                    b."Version", COALESCE(b."Enabled", false), i."Version", COALESCE(i."Enabled", false)
+                    b."Version", COALESCE(b."Enabled", false), i."Version", COALESCE(i."Enabled", false),
+                    u."Email", u."NormalizedEmail"
                 FROM panda_users u
                 LEFT JOIN panda_application_grants b ON b."UserId" = u."Id" AND b."ApplicationKey" = $4
                 LEFT JOIN panda_application_grants i ON i."UserId" = u."Id" AND i."ApplicationKey" = $5
@@ -258,7 +263,7 @@ internal static class ApplicationGrantAuditCommand
             await using var reader = await query.ExecuteReaderAsync();
             var users = new List<Subject>();
             while (await reader.ReadAsync())
-                users.Add(new(reader.GetString(0), reader.GetBoolean(1), reader.GetBoolean(2), reader.GetBoolean(3),
+                users.Add(new(reader.GetString(0), Eligible(reader), reader.GetBoolean(2), reader.GetBoolean(3),
                     reader.IsDBNull(4) ? null : reader.GetInt64(4), reader.GetBoolean(5),
                     reader.IsDBNull(6) ? null : reader.GetInt64(6), reader.GetBoolean(7)));
             var differences = Compare(users, operators!);

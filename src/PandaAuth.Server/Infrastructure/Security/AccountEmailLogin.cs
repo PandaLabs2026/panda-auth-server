@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using PandaAuth.Server.Domain;
 using PandaAuth.Shared;
 using PandaAuth.Server.Infrastructure.Persistence;
@@ -33,11 +34,17 @@ internal static class AccountEmailLogin
         _ => false
     };
 
+    internal static bool ValidAddress(string? email, string? normalized)
+    {
+        var address = email?.Trim();
+        return address is { Length: > 0 and <= 256 } && new EmailAddressAttribute().IsValid(address)
+            && normalized == UserService.Normalize(address);
+    }
+
     internal static bool Satisfied(IConfiguration? configuration, string? clientId,
         System.Security.Claims.ClaimsPrincipal? source, PandaUser user, bool workspace = false) =>
         (!workspace && !Required(configuration, clientId)) ||
-        (user.EmailConfirmed && !user.EmailActivationPending && !string.IsNullOrWhiteSpace(user.Email)
-            && user.NormalizedEmail == UserService.Normalize(user.Email.Trim())
+        (user.EmailConfirmed && !user.EmailActivationPending && ValidAddress(user.Email, user.NormalizedEmail)
             && source?.FindAll(Evidence).Select(c => c.Value).SequenceEqual(["true"]) == true);
 
     internal static bool ProtectsEmail(IConfiguration? configuration, PandaUser user) =>

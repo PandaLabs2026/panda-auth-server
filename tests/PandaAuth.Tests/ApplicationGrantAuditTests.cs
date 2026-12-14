@@ -40,13 +40,59 @@ public sealed class ApplicationGrantAuditTests
             "{\"issuer\":\"" + issuer + "\",\"operators\":{" + operators + "}}"));
     }
 
+    [PostgresTheory]
+    [InlineData("verified@example.test", "STALE@EXAMPLE.TEST")]
+    [InlineData("malformed", "MALFORMED")]
+    public async Task UnusableEmailBlocksCandidatesAndNewGrantsButNotRevocation(string email, string normalized)
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser { Audience = AccountAudience.Platform, Email = email, NormalizedEmail = normalized,
+            EmailConfirmed = true, UserName = "legacy", NormalizedUserName = "LEGACY" };
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+        var users = new UserService(db, new Argon2idPasswordHasher(), TimeProvider.System);
+        Assert.Null(await users.FindByVerifiedEmailAsync(normalized, default));
+        const string issuer = ApplicationGrantAuditCommand.Issuer;
+        object[] snapshots = [
+            new { issuer, operators = new Dictionary<string, string> { [user.Id] = "read" } },
+            new { issuer, application = "cloud-console", requiredRoles = new[] { "cloud-admin" } },
+            new { issuer, application = "pandamade-admin", staff = new Dictionary<string, long> { [user.Id] = 1 } }
+        ];
+        foreach (var snapshot in snapshots)
+        {
+            var report = new StringWriter();
+            Assert.Equal(2, await ApplicationGrantAuditCommand.RunAsync(db.Database.GetConnectionString(),
+                new StringReader(JsonSerializer.Serialize(snapshot)), report));
+            Assert.DoesNotContain(email, report.ToString());
+            var row = JsonSerializer.Deserialize<JsonElement>(report.ToString()).GetProperty("differences")[0];
+            Assert.Equal("review-ineligible", row.GetProperty("Decision").GetString());
+        }
+        var store = new ApplicationGrantStore(db, TimeProvider.System);
+        Task<ApplicationGrantState?> Change(bool enabled, long version) =>
+            store.ChangeAsync(user.Id, ApplicationGrant.AccountAdmin, enabled, version, "operator", default);
+        Assert.Null(await Change(true, 0));
+        Assert.Empty(await db.SecurityEvents.ToListAsync());
+        var current = await db.Users.SingleAsync();
+        current.Email = "valid@example.test";
+        current.NormalizedEmail = "VALID@EXAMPLE.TEST";
+        await db.SaveChangesAsync();
+        Assert.NotNull(await Change(true, 0));
+        current.Email = email;
+        current.NormalizedEmail = normalized;
+        await db.SaveChangesAsync();
+        Assert.Equal(new ApplicationGrantState(false, 2), await Change(false, 1));
+        Assert.Null(await Change(true, 2));
+    }
+
     [PostgresFact]
     public async Task PandaMadeAuditRequiresCurrentCloudStaffVersionAndDoesNotRestoreRevocations()
     {
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
         await using var scope = fixture.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
-        var user = new PandaUser { Audience = AccountAudience.Platform, Email = "staff@example.test",
+        var user = new PandaUser { Audience = AccountAudience.Platform, Email = "staff@example.test", NormalizedEmail = "STAFF@EXAMPLE.TEST",
             EmailConfirmed = true, UserName = "staff", NormalizedUserName = "STAFF" };
         db.Users.Add(user);
         await db.SaveChangesAsync();
@@ -85,7 +131,7 @@ public sealed class ApplicationGrantAuditTests
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
         await using var scope = fixture.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
-        var user = new PandaUser { Audience = AccountAudience.Platform, Email = "cloud@example.test",
+        var user = new PandaUser { Audience = AccountAudience.Platform, Email = "cloud@example.test", NormalizedEmail = "CLOUD@EXAMPLE.TEST",
             EmailConfirmed = true, UserName = "cloud", NormalizedUserName = "CLOUD" };
         db.Users.Add(user);
         var role = new PandaRole { Name = "admin", NormalizedName = "ADMIN" };
@@ -127,7 +173,7 @@ public sealed class ApplicationGrantAuditTests
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
         await using var scope = fixture.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
-        var user = new PandaUser { Audience = AccountAudience.Platform, Email = "migration@example.test",
+        var user = new PandaUser { Audience = AccountAudience.Platform, Email = "migration@example.test", NormalizedEmail = "MIGRATION@EXAMPLE.TEST",
             EmailConfirmed = true, UserName = "migration", NormalizedUserName = "MIGRATION" };
         db.Users.Add(user);
         await db.SaveChangesAsync();
