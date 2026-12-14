@@ -218,7 +218,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             {
                 services.AddDataProtection().UseEphemeralDataProtectionProvider();
                 services.ConfigureAll<HttpClientFactoryOptions>(options => options.HttpMessageHandlerBuilderActions.Add(
-                    http => http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing))));
+                    http => http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing, accountWeb: true))));
             });
         });
         using var webTransport = (identityAdmin && !independent) || organizations ? null : new HttpMessageInvoker(web.Server.CreateHandler());
@@ -580,12 +580,21 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         public void Dispose() => directory.Delete(recursive: true);
     }
 
-    private sealed class RouteAuthBackchannel(HttpMessageInvoker auth, Uri billing) : DelegatingHandler
+    private sealed class RouteAuthBackchannel(HttpMessageInvoker auth, Uri billing, bool accountWeb = false) : DelegatingHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (request.RequestUri is { } uri)
             {
+                // Standalone Me uses the local Auth listener only for session operations.
+                // Never send these requests to a real listener on the developer host.
+                if (accountWeb && uri.AbsolutePath is PandaAuthSessionApi.Check or PandaAuthSessionApi.Revoke
+                    or PandaAuthSessionApi.SsoCheck or PandaAuthSessionApi.SsoRevoke)
+                {
+                    if (request.Method == HttpMethod.Post && uri.AbsoluteUri == "http://127.0.0.1:5200" + uri.AbsolutePath)
+                        return auth.SendAsync(request, cancellationToken);
+                    throw new InvalidOperationException("Unexpected standalone Account session route.");
+                }
                 if (uri.Scheme == "https" && uri.Host == "auth.pandacloud.cc" && uri.IsDefaultPort)
                     return auth.SendAsync(request, cancellationToken);
                 if (uri.IsLoopback && uri.Port == billing.Port) return base.SendAsync(request, cancellationToken);
