@@ -598,7 +598,7 @@ public sealed class UnifiedAccountAdmissionTests
         }
     }
 
-    private static string AuthorizeUrl(string client) =>
+    internal static string AuthorizeUrl(string client) =>
         "/connect/authorize?client_id=" + client +
         "&redirect_uri=http%3A%2F%2Flocalhost%2Fcallback&response_type=code&scope=openid" +
         "&state=unified-state&nonce=unified-nonce&code_challenge_method=S256&code_challenge=" + new string('a', 43);
@@ -613,7 +613,7 @@ public sealed class UnifiedAccountAdmissionTests
     private static AuthenticationHeaderValue Bearer(JsonElement tokens) =>
         new("Bearer", tokens.GetProperty("access_token").GetString());
 
-    private static async Task<JsonElement> GetUserInfoAsync(HttpClient browser, JsonElement tokens)
+    internal static async Task<JsonElement> GetUserInfoAsync(HttpClient browser, JsonElement tokens)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
         request.Headers.Authorization = Bearer(tokens);
@@ -622,7 +622,7 @@ public sealed class UnifiedAccountAdmissionTests
         return await response.Content.ReadFromJsonAsync<JsonElement>();
     }
 
-    private static async Task<HttpResponseMessage> RefreshAsync(HttpClient browser, string client, JsonElement tokens)
+    internal static async Task<HttpResponseMessage> RefreshAsync(HttpClient browser, string client, JsonElement tokens)
     {
         using var form = new FormUrlEncodedContent(new Dictionary<string, string>
         {

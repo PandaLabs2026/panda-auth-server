@@ -584,23 +584,36 @@ public class CredentialControllerTests
             cookie => cookie.StartsWith((legacyPlatform ? LoginSessionService.Scheme : LoginSessionService.PublicScheme) + "=", StringComparison.Ordinal));
     }
 
-    [PostgresFact]
-    public async Task PanelEmailChange_HttpRequiresSignedInCookieAndAntiforgeryForBothWrites()
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PanelEmailChange_HttpRequiresSignedInCookieAndAntiforgeryForBothWrites(bool account)
     {
-        const string start = "/account/change-email";
-        const string confirm = "/account/confirm-email-change";
-        const string client = "email-panel-test";
+        var prefix = account ? "/account/public/" : "/account/";
+        var start = prefix + "change-email";
+        var confirm = prefix + "confirm-email-change";
+        var client = account ? "panda-account-web" : "email-panel-test";
         const string email = "new@example.test";
+        const string previous = "security-admin@example.test";
         var sender = new StubEmailSender();
-        await using var fixture = await SecurityProtocolFixture.CreateAsync(services => services.AddSingleton<IEmailSender>(sender));
-        await fixture.RegisterClientAsync(client);
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(services => services.AddSingleton<IEmailSender>(sender),
+            settings: account ? new Dictionary<string, string>
+            {
+                [AccountAdmission.UnifiedConfigurationKey] = "true",
+                ["Auth:EmailLogin:AccountWebEnabled"] = "true",
+                [LoginSessionService.AccountSsoKey] = "true",
+                [PandaAuthSessionApi.SharedLogoutEnabled] = "true"
+            } : null);
+        await fixture.RegisterClientAsync(client, publicClient: account);
         await fixture.EnableTotpAsync();
         using var browser = fixture.Browser();
 
         using (var anonymous = await browser.SendAsync(PanelRequest(HttpMethod.Get, start)))
             Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
-        await fixture.IssueAsync(browser, client);
-        using (var legacy = await browser.GetAsync(start))
+        var tokens = await fixture.IssueAsync(browser, client, userName: account ? previous : "security-admin");
+        using var other = fixture.Browser();
+        var separate = account ? await fixture.IssueAsync(other, client, userName: previous) : default;
+        using (var legacy = await browser.GetAsync(account ? start + "?subject=" + fixture.UserId : start))
         {
             Assert.Equal(HttpStatusCode.OK, legacy.StatusCode);
             Assert.Equal("text/html", legacy.Content.Headers.ContentType?.MediaType);
@@ -623,6 +636,28 @@ public class CredentialControllerTests
             Assert.Equal(HttpStatusCode.NoContent, completed.StatusCode);
         using (var signedOut = await browser.SendAsync(PanelRequest(HttpMethod.Get, start)))
             Assert.Equal(HttpStatusCode.Unauthorized, signedOut.StatusCode);
+
+        if (account)
+        {
+            using var scope = fixture.Host.Services.CreateScope();
+            var users = scope.ServiceProvider.GetRequiredService<UserService>();
+            Assert.Null(await users.FindByVerifiedEmailAsync(previous, default));
+            Assert.Equal(fixture.UserId, (await users.FindByVerifiedEmailAsync(email, default))?.Id);
+            using var refresh = await UnifiedAccountAdmissionTests.RefreshAsync(browser, client, tokens);
+            Assert.Equal(HttpStatusCode.BadRequest, refresh.StatusCode);
+            Assert.Equal("invalid_grant", (await refresh.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
+            using var info = new HttpRequestMessage(HttpMethod.Get, "/connect/userinfo");
+            info.Headers.Authorization = new("Bearer", separate.GetProperty("access_token").GetString());
+            using var rejected = await other.SendAsync(info);
+            Assert.Equal(HttpStatusCode.Unauthorized, rejected.StatusCode);
+            using var silent = await other.GetAsync(UnifiedAccountAdmissionTests.AuthorizeUrl(client) + "&prompt=none");
+            Assert.Equal(HttpStatusCode.Redirect, silent.StatusCode);
+            Assert.Contains("error=login_required", silent.Headers.Location!.OriginalString);
+            var current = await fixture.IssueAsync(browser, client, "openid roles email offline_access", userName: email);
+            var claims = await UnifiedAccountAdmissionTests.GetUserInfoAsync(browser, current);
+            Assert.Equal(fixture.UserId, claims.GetProperty("sub").GetString());
+            Assert.Equal(email, claims.GetProperty("email").GetString());
+        }
 
         HttpRequestMessage PanelRequest(HttpMethod method, string path, string? field = null, string? value = null, string? csrfToken = null)
         {
