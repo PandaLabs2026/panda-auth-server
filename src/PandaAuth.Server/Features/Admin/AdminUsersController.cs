@@ -250,6 +250,7 @@ public sealed class AdminUsersController(
         else if (AccountEmailLogin.UsesEmail(configuration, AccountAudience.Platform) ||
             AccountEmailLogin.Required(configuration, "panda-account-web") ||
             AccountEmailLogin.Required(configuration, FirstPartyClients.CloudConsoleWeb) ||
+            AccountEmailLogin.Required(configuration, FirstPartyClients.PandamadeAdmin) ||
             AccountEmailLogin.Required(configuration, AccountEmailLogin.OasisSharedWeb) ||
             AccountEmailLogin.Required(configuration, AccountEmailLogin.DriveDesktop) ||
             AccountEmailLogin.Required(configuration, AccountEmailLogin.BambooWeb) ||

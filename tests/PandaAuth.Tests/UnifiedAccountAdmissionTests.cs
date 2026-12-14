@@ -26,7 +26,8 @@ public sealed class UnifiedAccountAdmissionTests
         SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
         {
             [AccountAdmission.UnifiedConfigurationKey] = "true",
-            ["Auth:Issuer"] = product == "cloud-console-web" ? "https://auth.pandacloud.cc/" : "http://localhost/",
+            ["Auth:Issuer"] = product is "cloud-console-web" or PandaMadeScopes.AdminClient ? PandaMadeScopes.CloudIssuer : "http://localhost/",
+            ["Auth:EmailLogin:PandaMadeAdminEnabled"] = (product == PandaMadeScopes.AdminClient).ToString(),
             ["Auth:EmailLogin:CloudConsoleWebEnabled"] = (product == "cloud-console-web").ToString(),
             ["Auth:EmailLogin:AccountWebEnabled"] = "true",
             ["Auth:EmailLogin:BambooWebEnabled"] = (product == "bamboo-web").ToString(),
@@ -129,19 +130,32 @@ public sealed class UnifiedAccountAdmissionTests
         Assert.Equal(fixture.UserId, (await GetUserInfoAsync(browser, personal)).GetProperty("sub").GetString());
     }
 
+    [PostgresTheory]
+    [InlineData(PandaMadeScopes.AdminClient, "panda-account-web")]
+    [InlineData("panda-account-web", PandaMadeScopes.AdminClient)]
+    public Task PandaMadeAdminSharesLoginAndLogoutWithoutPlatformRoles(string first, string second) =>
+        VerifySharedSessionAsync(PandaMadeScopes.AdminClient, first, second);
+
     private static async Task VerifySharedSessionAsync(string product, string first, string second)
     {
         await using var fixture = await AccountFixtureAsync(product);
         var logout = new Uri(product == "oasis-shared-web" ? "https://oasis.example/" : "http://localhost/logout");
         foreach (var client in new[] { first, second })
-            await fixture.RegisterClientAsync(client, publicClient: client != "cloud-console-web", logoutUri: logout);
+        {
+            if (client == PandaMadeScopes.AdminClient)
+                await fixture.RegisterClientAsync(client, PandaMadeScopes.Manage, PandaMadeScopes.Api, logoutUri: logout);
+            else
+                await fixture.RegisterClientAsync(client, publicClient: client != "cloud-console-web", logoutUri: logout);
+        }
+        static string RequestedScopes(string client) => client == PandaMadeScopes.AdminClient
+            ? "openid profile offline_access " + PandaMadeScopes.Manage : Scopes;
         await fixture.EnableTotpAsync();
         using var browser = fixture.Browser();
         using var other = fixture.Browser();
         const string email = "security-admin@example.test";
-        var original = await fixture.IssueAsync(browser, first, Scopes, userName: email);
-        var shared = await fixture.IssueAsync(browser, second, Scopes, silent: true);
-        var separate = await fixture.IssueAsync(other, second, Scopes, userName: email);
+        var original = await fixture.IssueAsync(browser, first, RequestedScopes(first), userName: email);
+        var shared = await fixture.IssueAsync(browser, second, RequestedScopes(second), silent: true);
+        var separate = await fixture.IssueAsync(other, second, RequestedScopes(second), userName: email);
         foreach (var (client, tokens) in new[] { (first, original), (second, shared) })
         {
             var identity = await GetUserInfoAsync(browser, tokens);
@@ -154,7 +168,7 @@ public sealed class UnifiedAccountAdmissionTests
             Assert.False(idToken.TryGetClaim(PandaAuthPublicRegistration.ResultClaim, out _));
         }
         var hint = original.GetProperty("id_token").GetString()!;
-        if (first is "oasis-shared-web" or "cloud-console-web")
+        if (first is "oasis-shared-web" or "cloud-console-web" or PandaMadeScopes.AdminClient)
         {
             using var backchannel = fixture.Browser();
             using var form = new FormUrlEncodedContent(new Dictionary<string, string>
