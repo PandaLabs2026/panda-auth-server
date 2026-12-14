@@ -24,6 +24,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
 
     public DbSet<SecurityEvent> SecurityEvents => Set<SecurityEvent>();
 
+    public DbSet<AccountBrowserSession> AccountBrowserSessions => Set<AccountBrowserSession>();
     public DbSet<SessionRevocation> SessionRevocations => Set<SessionRevocation>();
 
     public DbSet<PandaUserClaim> UserClaims => Set<PandaUserClaim>();
@@ -238,6 +239,17 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.ToTable("admin_notification_cursors");
             entity.HasKey(x => x.AdminUserId);
             entity.Property(x => x.AdminUserId).HasMaxLength(450);
+        });
+
+        builder.Entity<AccountBrowserSession>(entity =>
+        {
+            entity.ToTable("panda_account_browser_sessions");
+            entity.HasKey(s => s.SessionIdHash);
+            entity.Property(s => s.SessionIdHash).HasMaxLength(64);
+            entity.Property(s => s.SecurityVersion).HasMaxLength(64);
+            entity.HasOne<PandaUser>().WithMany().HasForeignKey(s => s.UserId).OnDelete(DeleteBehavior.Cascade);
+            entity.HasIndex(s => new { s.UserId, s.ExpiresAt });
+            entity.HasIndex(s => s.ExpiresAt);
         });
 
         builder.Entity<SessionRevocation>(entity =>

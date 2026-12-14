@@ -230,6 +230,36 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("OpenIddictTokens", (string)null);
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.AccountBrowserSession", b =>
+                {
+                    b.Property<string>("SessionIdHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<long?>("PlatformVersion")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("SecurityVersion")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("UserId")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("SessionIdHash");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.HasIndex("UserId", "ExpiresAt");
+
+                    b.ToTable("panda_account_browser_sessions", (string)null);
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.AdminAuditLog", b =>
                 {
                     b.Property<long>("Id")
@@ -1367,6 +1397,15 @@ namespace PandaAuth.Server.Migrations
                     b.Navigation("Application");
 
                     b.Navigation("Authorization");
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.AccountBrowserSession", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("PandaAuth.Server.Domain.ApplicationGrant", b =>

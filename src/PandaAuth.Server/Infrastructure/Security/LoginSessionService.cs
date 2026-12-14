@@ -210,6 +210,28 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         await context.SignInAsync(Scheme, new ClaimsPrincipal(identity), ticket.Properties);
     }
 
+    private static Task RecordSessionAsync(HttpContext context, ClaimsPrincipal principal,
+        string scheme, DateTimeOffset expires)
+    {
+        if (!principal.HasClaim(BaseSession, "true")) return Task.CompletedTask;
+        var session = new AccountBrowserSession
+        {
+            SessionIdHash = SessionRevocationService.HashSessionId(PandaAuthSessionApi.SsoPartition,
+                principal.FindFirstValue(PandaAuthClaims.SsoSessionId)!),
+            UserId = principal.FindFirstValue(ClaimTypes.NameIdentifier)!,
+            SecurityVersion = principal.FindFirstValue(PandaAuthClaims.SecurityVersion)!,
+            PlatformVersion = scheme == Scheme ? long.Parse(principal.FindFirstValue(
+                AccountAdmission.PlatformAccessVersionClaim)!, System.Globalization.CultureInfo.InvariantCulture) : null,
+            ExpiresAt = expires
+        };
+        return context.RequestServices.GetRequiredService<SessionRevocationService>()
+            .RecordAsync(session, context.RequestAborted);
+    }
+
+    internal static Task RecordSignInAsync(CookieSignedInContext context) =>
+        RecordSessionAsync(context.HttpContext, context.Principal!, context.Scheme.Name,
+            context.Properties.ExpiresUtc!.Value);
+
     /// <summary>Each validation reads authoritative account state; a pending old read cannot restore acceptance.</summary>
     internal static async Task ValidateCookieAsync(
         CookieValidatePrincipalContext context, UserService users,
@@ -248,6 +270,16 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             return;
         }
 
+        // Mirror the cookie handler's default sliding renewal, only after validation.
+        if (principal.HasClaim(BaseSession, "true") && context.Options.SlidingExpiration &&
+            context.Properties.AllowRefresh != false && context.Properties.IssuedUtc is { } issued &&
+            context.Properties.ExpiresUtc is { } expires)
+        {
+            var now = context.Options.TimeProvider!.GetUtcNow();
+            if (now - issued > expires - now)
+                await RecordSessionAsync(context.HttpContext, principal, context.Scheme.Name, now + (expires - issued));
+        }
+
     }
 }
 
@@ -283,6 +315,7 @@ public static class UserStoreRegistration
             .AddCookie(LoginSessionService.Scheme, options =>
             {
                 options.LoginPath = "/account/login";
+                options.Events.OnSignedIn = LoginSessionService.RecordSignInAsync;
                 options.Cookie.Name = LoginSessionService.Scheme;
                 options.Cookie.HttpOnly = true;
                 options.Cookie.SameSite = SameSiteMode.Lax;
@@ -299,6 +332,7 @@ public static class UserStoreRegistration
             .AddCookie(LoginSessionService.PublicScheme, options =>
             {
                 options.LoginPath = "/account/public/login";
+                options.Events.OnSignedIn = LoginSessionService.RecordSignInAsync;
                 options.Cookie.Name = LoginSessionService.PublicScheme;
                 options.Cookie.HttpOnly = true;
                 options.Cookie.SameSite = SameSiteMode.Lax;

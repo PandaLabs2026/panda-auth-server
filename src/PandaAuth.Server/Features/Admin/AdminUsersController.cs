@@ -155,10 +155,42 @@ public sealed class AdminUsersController(
                 join role in db.Roles on membership.RoleId equals role.Id
                 where ids.Contains(membership.UserId) && role.Name != null
                 select new { membership.UserId, role.Name }).ToListAsync(cancellationToken);
+            // Only the independently authorized identity workspace receives this projection.
+            // Bound both queries to the page. Never return session identifiers or event metadata.
+            Dictionary<string, AdminUserSecuritySummary>? security = null;
+            if (ApplicationGrantValidation.IdentityTicket(User))
+            {
+                var services = HttpContext.RequestServices;
+                var now = services.GetRequiredService<TimeProvider>().GetUtcNow();
+                var enabled = services.GetRequiredService<LoginSessionService>().AccountSsoEnabled;
+                var versions = await db.Users.AsNoTracking().Where(u => ids.Contains(u.Id) &&
+                        u.Status == UserStatus.Active && u.SecurityStamp != null && u.SecurityStamp != "")
+                    .Select(u => new PandaUser { Id = u.Id, SecurityStamp = u.SecurityStamp })
+                    .ToListAsync(cancellationToken);
+                var current = versions.Select(AccountSecurityVersion.From).ToArray();
+                security = await db.Users.AsNoTracking().Where(u => ids.Contains(u.Id))
+                    .Select(u => new
+                    {
+                        u.Id,
+                        Bound = db.TotpFactors.Any(f => f.UserId == u.Id && f.ConfirmedAt != null && f.RevokedAt == null),
+                        Sessions = enabled ? db.AccountBrowserSessions.Count(s =>
+                            s.UserId == u.Id && s.ExpiresAt > now && current.Contains(s.SecurityVersion) &&
+                            (s.PlatformVersion == null || (u.Audience == AccountAudience.Platform &&
+                                s.PlatformVersion == u.PlatformAccessVersion)) &&
+                            !db.SessionRevocations.Any(r => r.ClientId == PandaAuthSessionApi.SsoPartition &&
+                                r.SessionIdHash == s.SessionIdHash && r.ExpiresAt > now)) : (int?)null,
+                        Latest = db.SecurityEvents.Where(e => e.UserId == u.Id)
+                            .OrderByDescending(e => e.CreatedAt).ThenByDescending(e => e.Id)
+                            .Select(e => new { e.EventType, e.CreatedAt }).FirstOrDefault()
+                    })
+                    .ToDictionaryAsync(u => u.Id, u => new AdminUserSecuritySummary(
+                        u.Bound, u.Sessions, u.Latest?.EventType, u.Latest?.CreatedAt), cancellationToken);
+            }
             var applications = assignments.ToLookup(g => g.UserId);
             var roles = memberships.ToLookup(m => m.UserId, m => m.Name!);
             items = items.Select(item => item with
             {
+                Security = security?.GetValueOrDefault(item.Id),
                 Applications = applications[item.Id].Where(g => g.Enabled).Select(g => g.ApplicationKey)
                     .Order(StringComparer.Ordinal).ToArray(),
                 EditableGrantVersions = editable && actor != item.Id

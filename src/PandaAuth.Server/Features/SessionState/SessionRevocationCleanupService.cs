@@ -1,3 +1,5 @@
+using Microsoft.EntityFrameworkCore;
+using PandaAuth.Server.Infrastructure.Persistence;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -17,6 +19,13 @@ public sealed class SessionRevocationCleanupService(
             {
                 await using var scope = scopeFactory.CreateAsyncScope();
                 var service = scope.ServiceProvider.GetRequiredService<SessionRevocationService>();
+                var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+                if (db.Database.IsNpgsql())
+                {
+                    var now = scope.ServiceProvider.GetRequiredService<TimeProvider>().GetUtcNow();
+                    await db.AccountBrowserSessions.Where(s => s.ExpiresAt <= now)
+                        .OrderBy(s => s.ExpiresAt).Take(500).ExecuteDeleteAsync(stoppingToken);
+                }
                 var deleted = await service.DeleteExpiredBatchAsync(stoppingToken);
                 if (deleted > 0) logger.LogInformation("Removed {Count} expired session revocation records.", deleted);
             }

@@ -1,10 +1,13 @@
 using PandaAuth.Server.Configuration;
+using PandaAuth.Server.Features.SessionState;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using OpenIddict.EntityFrameworkCore.Models;
+using static OpenIddict.Abstractions.OpenIddictConstants;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
@@ -298,14 +301,64 @@ public sealed class UnifiedAccountAdmissionTests
             Assert.False(item.TryGetProperty("audience", out _));
             return item;
         }
+        await using (var db = fixture.Context())
+        {
+            foreach (var (status, type, expires) in new[]
+            {
+                (Statuses.Valid, TokenTypeHints.RefreshToken, 1),
+                (Statuses.Valid, TokenTypeHints.RefreshToken, -1),
+                (Statuses.Revoked, TokenTypeHints.RefreshToken, 1),
+                (Statuses.Valid, TokenTypeHints.AccessToken, 1)
+            })
+                db.Set<OpenIddictEntityFrameworkCoreToken>().Add(new()
+                {
+                    Subject = ordinary.Id, Type = type, Status = status,
+                    ExpirationDate = DateTime.UtcNow.AddHours(expires), Payload = "sensitive-test-payload"
+                });
+            db.SecurityEvents.Add(new SecurityEvent
+            {
+                UserId = ordinary.Id, CreatedAt = DateTimeOffset.UtcNow, EventType = "application.revoked",
+                Metadata = "sensitive-test-metadata", IpAddress = "192.0.2.1"
+            });
+            await db.SaveChangesAsync();
+        }
         var entry = await DirectoryEntry(ordinary.Id);
+        var security = entry.GetProperty("security");
+        Assert.False(security.GetProperty("totpBound").GetBoolean());
+        Assert.Equal(0, security.GetProperty("activeSsoSessions").GetInt32());
+        Assert.Equal("application.revoked", security.GetProperty("latestEvent").GetString());
+        Assert.True(security.GetProperty("latestEventAt").TryGetDateTimeOffset(out _));
+        Assert.Equal(4, security.EnumerateObject().Count());
+        Assert.DoesNotContain("sensitive-test-", entry.GetRawText());
+        Assert.DoesNotContain("192.0.2.1", entry.GetRawText());
         Assert.Empty(entry.GetProperty("applications").EnumerateArray());
         Assert.Empty(entry.GetProperty("identityRoles").EnumerateArray());
         Assert.False(entry.GetProperty("emailConfirmed").GetBoolean());
         entry = await DirectoryEntry(user.Id);
+        Assert.Equal(1, entry.GetProperty("security").GetProperty("activeSsoSessions").GetInt32());
+        Assert.True(entry.GetProperty("security").GetProperty("totpBound").GetBoolean());
         Assert.Equal(ApplicationGrant.IdentityAdmin, Assert.Single(entry.GetProperty("applications").EnumerateArray()).GetString());
         Assert.Equal(PandaAuthRoles.Admin, Assert.Single(entry.GetProperty("identityRoles").EnumerateArray()).GetString());
         Assert.True(entry.GetProperty("emailConfirmed").GetBoolean());
+        // A second browser counts once even after renewal. Stale tickets do not count.
+        var sessions = scope.ServiceProvider.GetRequiredService<SessionRevocationService>();
+        var second = Guid.NewGuid().ToString("N");
+        Task Record(string sid, string version, int hours) => sessions.RecordAsync(new AccountBrowserSession
+        {
+            UserId = user.Id, SecurityVersion = version, ExpiresAt = DateTimeOffset.UtcNow.AddHours(hours),
+            SessionIdHash = SessionRevocationService.HashSessionId(PandaAuthSessionApi.SsoPartition, sid)
+        }, default);
+        var stamp = AccountSecurityVersion.From(user);
+        await Record(second, stamp, 1);
+        await Record(second, stamp, 2);
+        await Record(Guid.NewGuid().ToString("N"), stamp, -1);
+        await Record(Guid.NewGuid().ToString("N"), "old-version", 1);
+        async Task<int> ActiveSessions() =>
+            (await DirectoryEntry(user.Id)).GetProperty("security").GetProperty("activeSsoSessions").GetInt32();
+        Assert.Equal(2, await ActiveSessions());
+        await sessions.RevokeAsync(PandaAuthSessionApi.SsoPartition, second, default);
+        await Record(second, stamp, 3);
+        Assert.Equal(1, await ActiveSessions());
         await Change(ApplicationGrant.AccountAdmin, true, 0);
         Assert.False((await GetUserInfoAsync(browser, identityOnly)).GetProperty("account_business_access").GetBoolean());
         var both = await fixture.IssueAsync(browser, shell, "openid email offline_access", silent: true);

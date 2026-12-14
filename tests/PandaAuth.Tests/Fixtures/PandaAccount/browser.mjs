@@ -287,6 +287,18 @@ async function identityAdmin(users = '/admin/identity/users') {
   await rendered('browser-role-target@example.test');
   if (emailOnly) {
     await rendered(grantLabel);
+    const security = await evaluate(`(() => {
+      const row = [...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'));
+      const summary = row?.querySelector('details summary');
+      if (!summary) return null;
+      summary.click();
+      return summary.innerText;
+    })()`);
+    if (migration) assert.equal(security, null);
+    else {
+      assert.equal(security, '未绑定验证器');
+      await rendered('有效共享会话 0 条');
+    }
     if (!cloud) assert.equal(await evaluate("document.body.innerText.includes('授予云控制台')"), false);
     assert.equal(await evaluate("document.body.innerText.includes('变更角色')"), false);
     if (migration) {

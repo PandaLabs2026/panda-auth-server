@@ -801,6 +801,17 @@ public class AdminUsersControllerTests
     // ---- 在线会话只读视图（Sessions）与列表排序 ----
 
     [Fact]
+    public async Task LegacyAdminDirectoryDoesNotExposeWorkspaceSecuritySummary()
+    {
+        var (controller, provider, _) = Create();
+        var user = await SeedUserAsync(provider, "directory-member");
+        ActAs(controller, "legacy", "admin");
+        var result = await controller.ListV2(null, null, null, null, null, null, default);
+        var page = Assert.IsType<AdminPageResult<AdminUserSummaryV2>>(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Null(Assert.Single(page.Items, item => item.Id == user.Id).Security);
+    }
+
+    [Fact]
     public async Task Sessions_ReturnsOnlyValidRefreshTokens_WithoutSensitiveFields()
     {
         var (controller, provider, _) = Create();
