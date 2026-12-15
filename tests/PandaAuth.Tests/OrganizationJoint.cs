@@ -31,7 +31,7 @@ public sealed partial class PandaAccountBrowserJointTests
         RunJointAsync(unified: true, emailOnly: true, oasisFirst: oasisFirst);
 
     [PostgresFact]
-    public async Task Platform_opens_two_organizations_from_Account_Admin()
+    public async Task Platform_opens_organizations_with_shared_administrator_from_Account_Admin()
     {
         using var cluster = new FixtureDirectory();
         var bin = Required("JOINT_PG_BIN");
@@ -236,24 +236,33 @@ public sealed partial class PandaAccountBrowserJointTests
             cmd.Parameters.AddWithValue("actor", OperatorSubject);
             using var rows = cmd.ExecuteReader();
             Assert.True(rows.Read());
-            for (var i = 0; i < 4; i++) Assert.Equal(2L, rows.GetInt64(i));
+            Assert.Equal(3L, rows.GetInt64(0));
+            Assert.Equal(2L, rows.GetInt64(1));
+            Assert.Equal(3L, rows.GetInt64(2));
+            Assert.Equal(3L, rows.GetInt64(3));
             rows.Close();
-            // The platform operator was explicitly selected only for Bravo. Acting on
-            // Alpha must not have created any membership there for that same identity.
+            // The operator administers Bravo and Charlie, but only opened Alpha.
             cmd.CommandText = """
-                SELECT t.name, m.roles, m.status, o.administrator_id = u.id
+                SELECT t.name, m.roles, m.status, o.administrator_id = u.id, u.id::text
                 FROM oasis_user u JOIN tenantmember m ON m.user_id = u.id
                 JOIN tenant t ON t.id = m.tenant_id
                 JOIN organization_opening o ON o.tenant_id = t.id
                 WHERE u.provider_subject = @actor AND u.provider_issuer = @issuer
+                ORDER BY t.name
                 """;
             cmd.Parameters.AddWithValue("issuer", Issuer);
             using var memberships = cmd.ExecuteReader();
-            Assert.True(memberships.Read());
-            Assert.Equal("Fixture bravo", memberships.GetString(0));
-            Assert.Contains("tenantadmin", memberships.GetString(1));
-            Assert.Equal("active", memberships.GetString(2));
-            Assert.True(memberships.GetBoolean(3));
+            string? administrator = null;
+            foreach (var tenant in new[] { "Fixture bravo", "Fixture charlie" })
+            {
+                Assert.True(memberships.Read());
+                Assert.Equal(tenant, memberships.GetString(0));
+                Assert.Contains("tenantadmin", memberships.GetString(1));
+                Assert.Equal("active", memberships.GetString(2));
+                Assert.True(memberships.GetBoolean(3));
+                administrator ??= memberships.GetString(4);
+                Assert.Equal(administrator, memberships.GetString(4));
+            }
             Assert.False(memberships.Read());
         }
 

@@ -20,6 +20,8 @@ cleanup() {
     rm -rf -- "$job"
 }
 trap cleanup EXIT
+auth_socket=
+if [[ -n ${PANDALABS_TEST_RUN:-} && ${PGHOST:-} == "$TMPDIR" ]]; then auth_socket=$PGHOST; fi
 unset PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE PGOPTIONS
 "$JOINT_PG_BIN/initdb" -D "$job/db" --no-locale -E UTF8 -A trust >/dev/null
 "$JOINT_PG_BIN/pg_ctl" -D "$job/db" -l "$job/pg.log" -o "-k $job -h '' -c jit=off" -w start
@@ -30,7 +32,7 @@ CREATE ROLE panda_account_admin_runtime LOGIN;
 CREATE DATABASE panda_account;
 SQL
 account=$workspace/panda-account-server
-for sql in "$account"/db/00{1,2,3,4}-*.sql "$account/tests/provisioning-fixture.sql"; do
+for sql in "$account"/db/00{1,2,3,4}-*.sql; do
     "${psql[@]}" -d panda_account -f "$sql" >/dev/null
 done
 export PANDA_ACCOUNT_TEST_NODE=$(command -v node) PANDA_ACCOUNT_WEB_ROOT=$workspace/panda-account-web
@@ -45,7 +47,7 @@ source "$root/tests/PandaAuth.Tests/Fixtures/PandaAccount/private-channels.sh"
     export ConnectionStrings__Account="Host=$job;Database=panda_account;Username=panda_account_runtime"
     export ConnectionStrings__Operations="Host=$job;Database=panda_account;Username=panda_account_admin_runtime"
     export Catalogue__ServiceToken=$(openssl rand -hex 32) Operations__ServiceToken=$ACCOUNT_TEST_OPERATIONS_TOKEN
-    export Operations__Operators__ffe34276d82143239ca92c6a581e8007=read,provision
+    export Operations__Operators__ffe34276d82143239ca92c6a581e8007=read,edit,publish,provision
     export Provisioning__AdminToken=$JOINT_ADMIN Provisioning__OasisToken=$JOINT_PRODUCT
     export Provisioning__DirectoryToken=$JOINT_DIRECTORY Provisioning__DirectoryOrigin=https://localhost:$account_directory
     export Provisioning__DirectoryClientPem=$job/account-directory.pem Provisioning__DirectoryServerCa=$job/account-directory-server-ca.crt
@@ -58,6 +60,20 @@ for i in {1..150}; do grep -q 'Now listening on:' "$job/account.log" && break; s
 export ACCOUNT_TEST_URL=$(awk '/Now listening on:/{print $NF;exit}' "$job/account.log")
 [[ "$ACCOUNT_TEST_URL" = http://127.0.0.1:* ]]
 cd "$root"
+# The managed Auth fixture validates its own socket against the run manifest.
+if [[ -n $auth_socket ]]; then export PGHOST=$auth_socket; fi
 dotnet test tests/PandaAuth.Tests --no-build -p:PandaAccountBrowserJoint=true -p:OrganizationJoint=true \
-    --filter FullyQualifiedName~Platform_opens_two_organizations
-[[ $("${psql[@]}" -d panda_account -Atc "SELECT COUNT(*) FROM account_provisioning.operations WHERE state='opened'") == 2 ]]
+    --filter FullyQualifiedName~Platform_opens_organizations_with_shared_administrator
+receipts=$("${psql[@]}" -d panda_account -At <<'SQL'
+SELECT string_agg(operation, ',' ORDER BY id)
+FROM account_operations.audit
+WHERE app_id = 'oasis-sales-workbench'
+  AND actor IN (SELECT actor FROM account_provisioning.operations WHERE state = 'opened');
+SELECT count(*), count(DISTINCT organization_id), count(DISTINCT tenant_id),
+       count(DISTINCT actor), count(*) FILTER (WHERE actor = administrator)
+FROM account_provisioning.operations
+JOIN account_provisioning.products USING (organization_id, product_id)
+WHERE state = 'opened' AND app_id = 'oasis-sales-workbench';
+SQL
+)
+[[ "$receipts" == $'app.draft,app.publish\n3|3|3|1|2' ]]
