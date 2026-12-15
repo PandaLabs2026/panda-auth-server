@@ -119,7 +119,9 @@ try {
   });
   await command('Network.enable');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
-  if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
+  if (journeyMode === 'devices' || journeyMode === 'devices-second') {
+    await deviceSessions();
+  } else if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
     await sharedOasis(journeyMode === 'oasis-first');
   } else if (journeyMode === 'organizations') {
     await identityAdmin('/admin/organizations');
@@ -198,6 +200,32 @@ try {
     else { browser.once('exit', resolve); browser.kill(); }
   });
   await rm(fixture, { recursive: true, force: true, maxRetries: 4 });
+}
+
+async function deviceSessions() {
+  await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=%2Fme%2Fdevices' });
+  await waitFor(() => evaluate('location.pathname === "/login"'), 'Account login');
+  const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
+  await login(operatorLogin, password);
+  await waitFor(() => evaluate('location.pathname === "/me/devices"'), 'device directory');
+  await rendered('Current session');
+  const session = () => evaluate('fetch("/me/api/session").then(r => r.status)');
+  assert.equal(await session(), 200);
+  if (journeyMode === 'devices-second') {
+    await clickLabel('Sign out this session');
+    await clickLabel('Confirm sign-out');
+    await waitFor(() => evaluate('!document.body.innerText.includes("Sign out this session") && document.body.innerText.includes("Current session")'), 'only current session remains');
+    assert.equal(await session(), 200);
+    return;
+  }
+  // A second Chromium profile signs in independently. No session cookies are copied.
+  const second = spawn(process.execPath, [...process.argv.slice(1, -1), 'devices-second'], { stdio: 'inherit' });
+  await new Promise((resolve, reject) => {
+    second.once('error', reject);
+    second.once('exit', code => code === 0 ? resolve() : reject(new Error('Second browser failed')));
+  });
+  assert.equal(await session(), 401);
+  assert.equal(await evaluate('fetch("/me/api/devices").then(r => r.status)'), 401);
 }
 
 async function sharedOasis(oasisFirst) {
@@ -498,7 +526,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && ['made-grant', 'cloud-grant', 'grant-migration', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
+  const accountLogin = emailOnly && ['devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);
