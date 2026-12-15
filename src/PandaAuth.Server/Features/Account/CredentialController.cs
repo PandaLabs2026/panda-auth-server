@@ -274,12 +274,12 @@ public sealed class CredentialController(
 
     [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
     [HttpGet("public/change-email")]
-    public IActionResult PublicChangeEmail([FromServices] IAntiforgery antiforgery, string? subject = null)
+    public IActionResult PublicChangeEmail([FromServices] IAntiforgery antiforgery, string? subject = null, string? source = null)
     {
         if (CredentialPanelRequest) return ChangeEmail(antiforgery);
         if (!MatchesPublicCredentialSubject(subject)) return Conflict();
         Response.Headers.CacheControl = "no-store";
-        return View(nameof(ChangeEmail), new ChangeEmailViewModel { TargetSubject = subject });
+        return View(nameof(ChangeEmail), new ChangeEmailViewModel { TargetSubject = subject, FromProfile = source == "profile" });
     }
 
     [Authorize(AuthenticationSchemes = LoginSessionService.PublicScheme)]
@@ -355,6 +355,7 @@ public sealed class CredentialController(
             return View(nameof(ConfirmEmailChange), new ConfirmEmailChangeViewModel
             {
                 NewEmail = model.NewEmail.Trim(),
+                FromProfile = model.FromProfile,
                 TargetSubject = user.Id,
             });
         }
@@ -406,7 +407,7 @@ public sealed class CredentialController(
         if (scheme == LoginSessionService.PublicScheme)
         {
             Response.Headers.CacheControl = "no-store";
-            return View("PublicEmailChanged");
+            return View("PublicEmailChanged", model.FromProfile);
         }
         return Redirect(NormalizeLocalReturnUrl(model.ReturnUrl));
     }
