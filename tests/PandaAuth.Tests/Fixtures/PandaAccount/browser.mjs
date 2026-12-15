@@ -126,7 +126,20 @@ try {
   } else if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
     await sharedOasis(journeyMode === 'oasis-first');
   } else if (journeyMode === 'organizations') {
-    await identityAdmin('/admin/organizations');
+    await identityAdmin('/admin');
+    const appId = 'oasis-sales-workbench';
+    const title = 'Oasis Sales Workbench';
+    const entry = 'https://oasis.pandacloud.cc/sales-workbench/';
+    await fill('input[name=appId]', appId);
+    await fill('input[name=name]', title);
+    await fill('input[name=url]', entry);
+    await clickLabel('保存应用草稿');
+    const row = status => `[...document.querySelectorAll('tbody tr')].find(tr =>
+      ${JSON.stringify([appId, title, entry, status])}.every((value, i) => tr.cells[i]?.textContent === value))`;
+    await waitFor(() => evaluate(`!!(${row('草稿')}?.querySelector('button:not(:disabled)'))`), 'Sales draft');
+    await evaluate(`${row('草稿')}.querySelector('button').click()`);
+    await waitFor(() => evaluate(`!!(${row('已上架')})`), 'Sales listing');
+    await navigate('/admin/organizations');
     for (const name of ['alpha', 'bravo', 'charlie']) {
       await clickLabel('新建组织');
       await fill('input[maxlength="200"]', 'Fixture ' + name);
@@ -323,7 +336,7 @@ async function identityAdmin(users = '/admin/identity/users') {
     await command('Page.navigate', { url: admin });
   }
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(users)}`), 'Account shell return');
-  if (users === '/admin/organizations') return;
+  if (journeyMode === 'organizations') return;
   await waitFor(() => evaluate(`(() => {
     if (document.body.innerText.includes('browser-role-target@example.test')) return true;
     const link = [...document.querySelectorAll('a')].find(x => x.textContent.trim() === '验证身份管理权限');
