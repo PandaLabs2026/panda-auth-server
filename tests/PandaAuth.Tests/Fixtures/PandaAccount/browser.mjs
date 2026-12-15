@@ -119,7 +119,9 @@ try {
   });
   await command('Network.enable');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
-  if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
+  if (journeyMode === 'devices' || journeyMode === 'devices-second') {
+    await deviceSessions();
+  } else if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
     await sharedOasis(journeyMode === 'oasis-first');
   } else if (journeyMode === 'organizations') {
     await identityAdmin('/admin/organizations');
@@ -198,6 +200,32 @@ try {
     else { browser.once('exit', resolve); browser.kill(); }
   });
   await rm(fixture, { recursive: true, force: true, maxRetries: 4 });
+}
+
+async function deviceSessions() {
+  await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=%2Fme%2Fdevices' });
+  await waitFor(() => evaluate('location.pathname === "/login"'), 'Account login');
+  const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
+  await login(operatorLogin, password);
+  await waitFor(() => evaluate('location.pathname === "/me/devices"'), 'device directory');
+  await rendered('Current session');
+  const session = () => evaluate('fetch("/me/api/session").then(r => r.status)');
+  assert.equal(await session(), 200);
+  if (journeyMode === 'devices-second') {
+    await clickLabel('Sign out this session');
+    await clickLabel('Confirm sign-out');
+    await waitFor(() => evaluate('!document.body.innerText.includes("Sign out this session") && document.body.innerText.includes("Current session")'), 'only current session remains');
+    assert.equal(await session(), 200);
+    return;
+  }
+  // A second Chromium profile signs in independently. No session cookies are copied.
+  const second = spawn(process.execPath, [...process.argv.slice(1, -1), 'devices-second'], { stdio: 'inherit' });
+  await new Promise((resolve, reject) => {
+    second.once('error', reject);
+    second.once('exit', code => code === 0 ? resolve() : reject(new Error('Second browser failed')));
+  });
+  assert.equal(await session(), 401);
+  assert.equal(await evaluate('fetch("/me/api/devices").then(r => r.status)'), 401);
 }
 
 async function sharedOasis(oasisFirst) {
@@ -406,6 +434,7 @@ async function registerAndSubscribe() {
   const publicSubject = await evaluate('fetch("/me/api/session").then(r => r.json()).then(s => s.subject)');
   assert(publicSubject, "Authenticated subject is missing");
   await navigate('/me/profile');
+  await clickLabel('Edit profile');
   await fill('#profile-name', 'PandaAccount Browser Fixture');
   await evaluate('document.querySelector("#profile-name").closest("form").requestSubmit()');
   await waitFor(() => evaluate('fetch("/me/api/profile").then(r => r.ok && r.json()).then(p => p.displayName === "PandaAccount Browser Fixture")'),
@@ -453,10 +482,18 @@ async function registerAndSubscribe() {
   }
   await navigate('/me/subscriptions');
   await rendered('Fixture · bamboo');
+  await rendered('Bamboo · Free');
+  await rendered('Pandy · Free');
   await clickLabel('Confirm free subscription');
+  await clickLabel('Confirm subscription');
+  await rendered('Subscription confirmed.');
   await rendered('Zero-value order');
   await clickLabel('Cancel subscription');
-  await rendered('No active entitlements.');
+  await clickLabel('Confirm cancellation');
+  await rendered('Subscription canceled.');
+  await rendered('No optional subscriptions.');
+  await rendered('Bamboo · Free');
+  await rendered('Pandy · Free');
   assert.equal(await evaluate('fetch("/me/api/billing/entitlements").then(r => r.json()).then(data => data.length)'), 0);
 
   await logoutPublic();
@@ -470,26 +507,26 @@ async function registerAndSubscribe() {
     assert.equal(await evaluate('fetch("/me/api/billing/entitlements").then(r => r.json()).then(items => items.length)'), 0);
     await logoutPublic();
   }
-  await navigate('/admin');
-  await visible('a[href="/admin/challenge"]');
-  await evaluate(`document.querySelector('a[href="/admin/challenge"]').click()`);
+  await command('Page.navigate', { url: origin + '/admin' });
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)}`), 'admin challenge on the Auth issuer');
   const operatorPassword = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
   assert(operatorPassword, "Platform operator fixture is unavailable");
   await login(operatorLogin, operatorPassword);
   await rendered('订单与权益');
   assert(network.some(request => request.includes(`${origin}/admin/callback/pandaauth`)), 'Admin login must return to /admin');
-  await navigate('/admin/?subject=' + encodeURIComponent(publicSubject));
+  await navigate('/admin/orders?subject=' + encodeURIComponent(publicSubject));
   await rendered(publicSubject);
   await rendered('已取消');
 
+  await navigate('/admin/');
   const draft = 'form:has(input[name=operation][value="app.draft"])';
   await fill(draft + ' input[name=appId]', 'browser-admin-app');
   await fill(draft + ' input[name=name]', 'Admin joint fixture');
   await submit(draft);
   const publish = 'form:has(input[name=operation][value="app.publish"]):has(input[name=appId][value="browser-admin-app"])';
+  await visible(publish + ' button');
   await submit(publish);
-  await waitFor(() => evaluate(`Array.from(document.querySelectorAll("#apps tr")).some(
+  await waitFor(() => evaluate(`Array.from(document.querySelectorAll("table tr")).some(
     row => row.innerText.includes("browser-admin-app") && row.innerText.includes("已上架"))`), 'published application');
   console.log('Real public registration and zero-value subscription plus platform operator order review and publication verified.');
 }
@@ -498,7 +535,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && ['made-grant', 'cloud-grant', 'grant-migration', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
+  const accountLogin = emailOnly && ['devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);

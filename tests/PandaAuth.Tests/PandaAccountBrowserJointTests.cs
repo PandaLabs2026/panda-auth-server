@@ -91,15 +91,19 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task LegacyOperatorMigratesOnlyApprovedGrantThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, migration: true);
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false)
+    [PostgresFact]
+    public Task AccountDevicesRevokeOnlyTheOtherBrowser() =>
+        RunJointAsync(unified: true, emailOnly: true, devices: true);
+
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false)
     {
         var oasisLogin = oasisFirst.HasValue;
         var independent = identityAdmin && emailOnly && !migration;
         var candidate = Guid.NewGuid().ToString("N");
-        var sharedLogin = independent || oasisLogin;
+        var sharedLogin = independent || oasisLogin || devices;
         var sameOrigin = migration || sharedLogin;
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
-        var isolatedOnly = hostedSecurity || identityAdmin || oasisLogin;
+        var isolatedOnly = hostedSecurity || identityAdmin || oasisLogin || devices;
         var billing = new Uri(isolatedOnly ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
         var hostedAssets = hostedSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
         if (hostedAssets is not null) Assert.True(File.Exists(Path.Combine(hostedAssets, "index.html")));
@@ -204,7 +208,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
             if (hostedSecurity)
                 builder.UseSetting("AccountCenter:HostedSecurityEnabled", "true");
-            else if (!identityAdmin && !organizations && !oasisLogin)
+            else if (!identityAdmin && !organizations && !oasisLogin && !devices)
             {
                 builder.UseSetting("AccountCenter:CatalogueUrl", billing.AbsoluteUri);
                 builder.UseSetting("AccountCenter:CatalogueToken", Required("ACCOUNT_TEST_TOKEN"));
@@ -397,7 +401,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -546,7 +550,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices)
     {
         using var process = new Process
         {
@@ -559,7 +563,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     port.ToString(System.Globalization.CultureInfo.InvariantCulture), certificatePin,
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
-                    oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
+                    devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
                     migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : hostedSecurity ? "hosted-security" : string.Empty,
                 },
             },
@@ -602,7 +606,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 // Standalone Me uses the local Auth listener only for session operations.
                 // Never send these requests to a real listener on the developer host.
                 if (accountWeb && uri.AbsolutePath is PandaAuthSessionApi.Check or PandaAuthSessionApi.Revoke
-                    or PandaAuthSessionApi.SsoCheck or PandaAuthSessionApi.SsoRevoke)
+                    or PandaAuthSessionApi.SsoCheck or PandaAuthSessionApi.SsoRevoke
+                    or PandaAuthSessionApi.SsoList or PandaAuthSessionApi.SsoRevokeOthers)
                 {
                     if (request.Method == HttpMethod.Post && uri.AbsoluteUri == "http://127.0.0.1:5200" + uri.AbsolutePath)
                         return auth.SendAsync(request, cancellationToken);

@@ -1,3 +1,5 @@
+using Microsoft.Extensions.DependencyInjection;
+using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Security;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Http;
@@ -74,6 +76,88 @@ public sealed class SsoSessionApiTests
         var admin = Controller(db, PandaAuthSessionApi.AdminClientId);
         var result = Assert.IsType<OkObjectResult>((await admin.CheckSso(new(sid), default)).Result);
         Assert.True(Assert.IsType<SessionStateCheckResponse>(result.Value).Revoked);
+    }
+
+    [Fact]
+    public async Task DirectoryRequiresActiveOwnerAndScopedSelection()
+    {
+        await using var db = Database();
+        await ExerciseDirectory(db);
+    }
+
+    [PostgresFact]
+    public async Task DirectoryFiltersAndRevokesOnPostgres()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        await ExerciseDirectory(scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>());
+    }
+
+    private static async Task ExerciseDirectory(PandaAuthDbContext db)
+    {
+        var owner = new PandaUser();
+        var foreign = new PandaUser();
+        db.Users.AddRange(owner, foreign);
+        const string partition = PandaAuthSessionApi.SsoPartition;
+        string Add(PandaUser user, int hours = 1, long? platform = null, string? version = null)
+        {
+            var id = Guid.NewGuid().ToString("N");
+            db.AccountBrowserSessions.Add(new AccountBrowserSession
+            {
+                UserId = user.Id, SessionIdHash = SessionRevocationService.HashSessionId(partition, id),
+                ExpiresAt = DateTimeOffset.UtcNow.AddHours(hours), PlatformVersion = platform,
+                SecurityVersion = version ?? AccountSecurityVersion.From(user),
+            });
+            return id;
+        }
+        var current = Add(owner);
+        var other = Add(owner, 3);
+        var remaining = Add(owner, 2);
+        var last = Add(owner);
+        var outsider = Add(foreign);
+        Add(owner, -1);
+        Add(owner, platform: 0);
+        Add(owner, version: new string('0', 64));
+        await db.SaveChangesAsync();
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        var service = new SessionRevocationService(db, TimeProvider.System);
+        var controller = new SessionStateController(service, config)
+        { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+        var list = new BrowserSessionListRequest(owner.Id, current);
+        Task<IActionResult> Revoke(string target) => controller.RevokeOthers(new(owner.Id, current, target), default);
+        config[LoginSessionService.AccountSsoKey] = "true";
+        config[AccountAdmission.UnifiedConfigurationKey] = "true";
+        controller.HttpContext.User = Principal("panda-account-session-api");
+        Assert.IsType<ForbidResult>(await Revoke("others"));
+        config[PandaAuthSessionApi.SharedLogoutEnabled] = "true";
+        controller.HttpContext.User = Principal(PandaAuthSessionApi.AdminClientId);
+        Assert.IsType<ForbidResult>(await controller.ListSessions(list, default));
+        Assert.IsType<ForbidResult>(await Revoke("others"));
+        controller.HttpContext.User = Principal("panda-account-session-api");
+        Assert.IsType<ForbidResult>(await controller.ListSessions(new(owner.Id, outsider), default));
+        Assert.IsType<ForbidResult>(await controller.RevokeOthers(new(foreign.Id, current, "others"), default));
+        var result = Assert.IsType<OkObjectResult>(await controller.ListSessions(list, default));
+        Assert.Equal("no-store", controller.Response.Headers.CacheControl.ToString());
+        var entries = Assert.IsType<BrowserSessionEntry[]>(result.Value);
+        Assert.Equal(4, entries.Length);
+        Assert.True(entries[0].Current);
+        Assert.NotEqual(SessionRevocationService.HashSessionId(partition, other), entries[1].Selector);
+        Assert.IsType<NotFoundResult>(await Revoke(entries[0].Selector));
+        Assert.IsType<NotFoundResult>(await controller.RevokeOthers(new(owner.Id, remaining, entries[1].Selector), default));
+        Assert.IsType<BadRequestResult>(await Revoke(""));
+        Assert.IsType<NoContentResult>(await Revoke(entries[1].Selector));
+        Assert.IsType<NotFoundResult>(await Revoke(entries[1].Selector));
+        Assert.True(await service.IsRevokedAsync(partition, other, default));
+        Assert.False(await service.IsRevokedAsync(partition, remaining, default));
+        Assert.IsType<NoContentResult>(await Revoke("others"));
+        Assert.True(await service.IsRevokedAsync(partition, remaining, default));
+        Assert.True(await service.IsRevokedAsync(partition, last, default));
+        Assert.False(await service.IsRevokedAsync(partition, current, default));
+        Assert.False(await service.IsRevokedAsync(partition, outsider, default));
+        Assert.IsType<ForbidResult>(await controller.ListSessions(new(owner.Id, other), default));
+        owner.SecurityStamp = Guid.NewGuid().ToString();
+        await db.SaveChangesAsync();
+        Assert.IsType<ForbidResult>(await Revoke("others"));
     }
 
     private static PandaAuthDbContext Database() => new(new DbContextOptionsBuilder<PandaAuthDbContext>()

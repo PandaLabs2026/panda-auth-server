@@ -698,6 +698,12 @@ public class CredentialControllerTests
 
         using (var platform = await browser.SendAsync(Request(HttpMethod.Get, "/account/change-email")))
             Assert.Equal(HttpStatusCode.Unauthorized, platform.StatusCode);
+        using (var unsafeSource = await browser.GetAsync(start + "?subject=" + account.Id + "&source=https://outside.invalid"))
+        {
+            var page = await unsafeSource.Content.ReadAsStringAsync();
+            Assert.Contains("https://account.pandacloud.cc/me/security", page);
+            Assert.DoesNotContain("outside.invalid", page);
+        }
         using var admission = await browser.SendAsync(Request(HttpMethod.Get, start));
         admission.EnsureSuccessStatusCode();
         var csrf = (await admission.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString()!;
@@ -729,6 +735,28 @@ public class CredentialControllerTests
         var recovered = await users.FindByIdAsync(account.Id);
         Assert.Equal(newEmail, recovered!.Email);
         Assert.True(recovered.EmailConfirmed);
+
+        Assert.True(sender.Messages.TryDequeue(out var notice));
+        Assert.Equal(oldEmail, notice.Email);
+        using var profilePage = await fresh.GetAsync(start + "?subject=" + account.Id + "&source=profile");
+        var form = await profilePage.Content.ReadAsStringAsync();
+        Assert.Contains("https://account.pandacloud.cc/me/profile", form);
+        const string nextEmail = "changed-again@example.test";
+        using var challenge = await fresh.PostAsync(start, PublicRegistrationProtocolTests.Form(
+            ("NewEmail", nextEmail), ("CurrentPassword", password), ("TargetSubject", account.Id),
+            ("FromProfile", PublicRegistrationProtocolTests.Field(form, "FromProfile")),
+            ("__RequestVerificationToken", PublicRegistrationProtocolTests.Field(form, "__RequestVerificationToken"))));
+        var confirmation = await challenge.Content.ReadAsStringAsync();
+        Assert.Contains("https://account.pandacloud.cc/me/profile", confirmation);
+        Assert.Equal(newEmail, (await users.FindByIdAsync(account.Id))!.Email);
+        using var done = await fresh.PostAsync(confirm, PublicRegistrationProtocolTests.Form(
+            ("NewEmail", nextEmail), ("Token", sender.TakeToken()), ("TargetSubject", account.Id),
+            ("FromProfile", PublicRegistrationProtocolTests.Field(confirmation, "FromProfile")),
+            ("__RequestVerificationToken", PublicRegistrationProtocolTests.Field(confirmation, "__RequestVerificationToken"))));
+        Assert.Contains("returnUrl=%2Fme%2Fprofile", await done.Content.ReadAsStringAsync());
+        Assert.Equal(nextEmail, (await users.FindByIdAsync(account.Id))!.Email);
+        Assert.True(sender.Messages.TryDequeue(out var secondNotice));
+        Assert.Equal(newEmail, secondNotice.Email);
 
         async Task SignInAsync(HttpClient access, string email, HttpStatusCode expected)
         {

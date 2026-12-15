@@ -69,6 +69,8 @@ public sealed class ConfirmEmailViewModel
 
 public sealed class ChangeEmailViewModel
 {
+    public bool FromProfile { get; init; }
+
     [Required]
     [EmailAddress]
     public string NewEmail { get; init; } = string.Empty;
@@ -86,6 +88,8 @@ public sealed class ChangeEmailViewModel
 
 public sealed class ConfirmEmailChangeViewModel
 {
+    public bool FromProfile { get; init; }
+
     [Required]
     [EmailAddress]
     public string NewEmail { get; init; } = string.Empty;

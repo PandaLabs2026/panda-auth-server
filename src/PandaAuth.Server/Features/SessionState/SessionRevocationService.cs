@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
 
 namespace PandaAuth.Server.Features.SessionState;
@@ -38,36 +39,80 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
         return record is not null && record.ExpiresAt > clock.GetUtcNow() && retention > TimeSpan.Zero;
     }
 
-    public async Task RevokeAsync(string clientId, string sessionId, CancellationToken cancellationToken)
+    internal async Task<List<AccountBrowserSession>?> LiveSessionsAsync(
+        string subject, string sid, CancellationToken cancellationToken)
+    {
+        var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == subject, cancellationToken);
+        if (user is not { Status: UserStatus.Active } || string.IsNullOrEmpty(user.SecurityStamp)) return null;
+        var version = AccountSecurityVersion.From(user);
+        var now = clock.GetUtcNow();
+        var sessions = await db.AccountBrowserSessions.AsNoTracking()
+            .Where(s => s.UserId == subject && s.SecurityVersion == version && s.ExpiresAt > now &&
+                (s.PlatformVersion == null || (user.Audience == AccountAudience.Platform &&
+                    s.PlatformVersion == user.PlatformAccessVersion)) &&
+                !db.SessionRevocations.Any(r => r.ClientId == PandaAuthSessionApi.SsoPartition &&
+                    r.SessionIdHash == s.SessionIdHash && r.ExpiresAt > now))
+            .OrderByDescending(s => s.ExpiresAt).ThenBy(s => s.SessionIdHash)
+            .ToListAsync(cancellationToken);
+        var current = HashSessionId(PandaAuthSessionApi.SsoPartition, sid);
+        return sessions.Any(s => s.SessionIdHash == current) ? sessions : null;
+    }
+
+    internal static BrowserSessionEntry Describe(AccountBrowserSession session, string sid)
+    {
+        var selector = HMACSHA256.HashData(Encoding.UTF8.GetBytes(sid), Encoding.UTF8.GetBytes(session.SessionIdHash));
+        return new(Convert.ToHexString(selector),
+            session.SessionIdHash == HashSessionId(PandaAuthSessionApi.SsoPartition, sid), session.ExpiresAt);
+    }
+
+    internal async Task<bool?> RevokeOthersAsync(string subject, string sid, string target, CancellationToken cancellationToken)
+    {
+        var live = await LiveSessionsAsync(subject, sid, cancellationToken);
+        if (live is null) return null;
+        var hashes = live.Where(s =>
+        {
+            var entry = Describe(s, sid);
+            return !entry.Current && (target == PandaAuthSessionApi.AllOtherSessions || target == entry.Selector);
+        }).Select(s => s.SessionIdHash).ToArray();
+        if (hashes.Length == 0) return target == PandaAuthSessionApi.AllOtherSessions;
+        await RevokeHashesAsync(PandaAuthSessionApi.SsoPartition, hashes, cancellationToken);
+        return true;
+    }
+
+    public Task RevokeAsync(string clientId, string sessionId, CancellationToken cancellationToken) =>
+        RevokeHashesAsync(clientId, [HashSessionId(clientId, sessionId)], cancellationToken);
+
+    private async Task RevokeHashesAsync(string clientId, string[] hashes, CancellationToken cancellationToken)
     {
         var retention = GetRetention(clientId);
-        var hash = HashSessionId(clientId, sessionId);
         var expiresAt = clock.GetUtcNow().Add(retention);
         if (db.Database.IsNpgsql())
         {
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO panda_session_revocations ("ClientId", "SessionIdHash", "ExpiresAt")
-                VALUES ({clientId}, {hash}, {expiresAt})
+                SELECT {clientId}, h, {expiresAt} FROM unnest({hashes}) AS targets(h) ORDER BY h
                 ON CONFLICT ("ClientId", "SessionIdHash") DO UPDATE
                 SET "ExpiresAt" = GREATEST(panda_session_revocations."ExpiresAt", EXCLUDED."ExpiresAt")
                 """, cancellationToken);
             return;
         }
-        var record = await db.SessionRevocations.FindAsync([clientId, hash], cancellationToken);
-        if (record is null)
+        foreach (var hash in hashes)
         {
-            db.SessionRevocations.Add(new SessionRevocation
+            var record = await db.SessionRevocations.FindAsync([clientId, hash], cancellationToken);
+            if (record is null)
             {
-                ClientId = clientId,
-                SessionIdHash = hash,
-                ExpiresAt = expiresAt,
-            });
+                db.SessionRevocations.Add(new SessionRevocation
+                {
+                    ClientId = clientId,
+                    SessionIdHash = hash,
+                    ExpiresAt = expiresAt,
+                });
+            }
+            else if (record.ExpiresAt < expiresAt)
+            {
+                record.ExpiresAt = expiresAt;
+            }
         }
-        else if (record.ExpiresAt < expiresAt)
-        {
-            record.ExpiresAt = expiresAt;
-        }
-
         await db.SaveChangesAsync(cancellationToken);
     }
 
