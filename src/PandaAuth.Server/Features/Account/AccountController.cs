@@ -94,7 +94,7 @@ public sealed class AccountController(
                 return Task.FromResult<IActionResult>(BadRequest());
             ModelState.Remove(nameof(LoginViewModel.ReturnUrl));
             model.ReturnUrl = flow.ReturnUrl;
-            return SignInAccountAsync(model, flow.Audience, cancellationToken, requireEmail: true);
+            return SignInAccountAsync(model, flow.Audience, cancellationToken, flow);
         }
         if (ReadPublicContinuation(model.Continuation) is not { } returnUrl)
             return Task.FromResult<IActionResult>(BadRequest());
@@ -120,10 +120,10 @@ public sealed class AccountController(
     }
 
     private async Task<IActionResult> SignInAccountAsync(
-        LoginViewModel model, AccountAudience audience, CancellationToken cancellationToken, bool requireEmail = false)
+        LoginViewModel model, AccountAudience audience, CancellationToken cancellationToken, EmailLoginContinuation? emailFlow = null)
     {
         ViewData["PublicLogin"] = audience == AccountAudience.Public;
-        var useEmail = requireEmail || UsesEmailLogin(audience, model.Continuation);
+        var useEmail = emailFlow is not null || UsesEmailLogin(audience, model.Continuation);
         var submittedAsEmail = Request.Path.Value?.EndsWith("/email", StringComparison.OrdinalIgnoreCase) == true;
         if (submittedAsEmail != useEmail)
             return BadRequest();
@@ -270,6 +270,7 @@ public sealed class AccountController(
         {
             UserId = user?.Id,
             UserName = identifier,
+            ClientId = emailFlow?.ClientId,
             IpAddress = ipAddress,
             UserAgent = userAgent,
             Succeeded = succeeded,

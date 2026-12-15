@@ -69,12 +69,14 @@ public class AccountLoginTimingTests
         controller.Request.Path = audience == AccountAudience.Public
             ? (emailMode ? "/account/public/login/email" : "/account/public/login")
             : (emailMode ? "/account/login/email" : "/account/login");
+        credentials.ReturnUrl = "/connect/authorize?client_id=untrusted";
         var result = audience == AccountAudience.Public
             ? await controller.PublicLogin(credentials, CancellationToken.None)
             : await controller.Login(credentials, CancellationToken.None);
 
         var audit = await provider.GetRequiredService<PandaAuthDbContext>().LoginLogs.SingleAsync();
         Assert.Equal(subject, audit.UserId);
+        Assert.Null(audit.ClientId);
         Assert.Equal(subject is not null, audit.Succeeded);
         Assert.Equal(1, hasher.VerifyCalls);
         if (subject is null)
@@ -155,7 +157,7 @@ public class AccountLoginTimingTests
         Assert.Equal(audience == AccountAudience.Public, view.ViewData["PublicLogin"]);
         LoginViewModel Form(string name) => new()
         {
-            Continuation = token, ReturnUrl = "/wrong", UserName = name, Password = credentials.Password,
+            Continuation = token, ReturnUrl = "/connect/authorize?client_id=untrusted", UserName = name, Password = credentials.Password,
         };
         controller.Request.Path = "/account/login";
         Assert.IsType<BadRequestResult>(await controller.Login(Form("legacy"), CancellationToken.None));
@@ -167,6 +169,11 @@ public class AccountLoginTimingTests
         Assert.Equal(target, Assert.IsType<LocalRedirectResult>(result).Url);
         configuration["Auth:EmailLogin:" + setting] = "false";
         Assert.IsType<BadRequestResult>(await controller.Login(Form(credentials.UserName), CancellationToken.None));
+
+        var entries = await provider.GetRequiredService<PandaAuthDbContext>().LoginLogs.ToListAsync();
+        Assert.Equal(2, entries.Count);
+        Assert.Single(entries, entry => entry.Succeeded);
+        Assert.All(entries, entry => Assert.Equal(clientId, entry.ClientId));
     }
 
     private static LoginViewModel UnknownUser(string userName = "ghost-user") => new()
