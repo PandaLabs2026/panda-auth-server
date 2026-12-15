@@ -20,6 +20,8 @@ cleanup() {
     rm -rf -- "$job"
 }
 trap cleanup EXIT
+auth_socket=
+if [[ -n ${PANDALABS_TEST_RUN:-} && ${PGHOST:-} == "$TMPDIR" ]]; then auth_socket=$PGHOST; fi
 unset PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE PGOPTIONS
 "$JOINT_PG_BIN/initdb" -D "$job/db" --no-locale -E UTF8 -A trust >/dev/null
 "$JOINT_PG_BIN/pg_ctl" -D "$job/db" -l "$job/pg.log" -o "-k $job -h '' -c jit=off" -w start
@@ -58,6 +60,16 @@ for i in {1..150}; do grep -q 'Now listening on:' "$job/account.log" && break; s
 export ACCOUNT_TEST_URL=$(awk '/Now listening on:/{print $NF;exit}' "$job/account.log")
 [[ "$ACCOUNT_TEST_URL" = http://127.0.0.1:* ]]
 cd "$root"
+# The managed Auth fixture validates its own socket against the run manifest.
+if [[ -n $auth_socket ]]; then export PGHOST=$auth_socket; fi
 dotnet test tests/PandaAuth.Tests --no-build -p:PandaAccountBrowserJoint=true -p:OrganizationJoint=true \
-    --filter FullyQualifiedName~Platform_opens_two_organizations
-[[ $("${psql[@]}" -d panda_account -Atc "SELECT COUNT(*) FROM account_provisioning.operations WHERE state='opened'") == 2 ]]
+    --filter FullyQualifiedName~Platform_opens_organizations_with_shared_administrator
+receipts=$("${psql[@]}" -d panda_account -At <<'SQL'
+SELECT count(*), count(DISTINCT organization_id), count(DISTINCT tenant_id),
+       count(DISTINCT actor), count(*) FILTER (WHERE actor = administrator)
+FROM account_provisioning.operations
+JOIN account_provisioning.products USING (organization_id, product_id)
+WHERE state = 'opened' AND app_id = 'oasis-sales-workbench';
+SQL
+)
+[[ "$receipts" == '3|3|3|1|2' ]]

@@ -103,7 +103,9 @@ try {
     return ports.split('\n')[0];
   }, 'Chromium DevTools', process.env.PANDA_ACCOUNT_TEST_STATUS_CONTROL ? 240 : 100);
   const pages = await (await fetch(`http://127.0.0.1:${cdp}/json/list`)).json();
-  socket = new WebSocket(pages[0].webSocketDebuggerUrl);
+  const page = pages.find(target => target.type === "page" && target.url === "about:blank");
+  assert(page, "Expected an isolated blank Chromium page");
+  socket = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     socket.addEventListener('open', resolve, { once: true });
     socket.addEventListener('error', reject, { once: true });
@@ -125,7 +127,7 @@ try {
     await sharedOasis(journeyMode === 'oasis-first');
   } else if (journeyMode === 'organizations') {
     await identityAdmin('/admin/organizations');
-    for (const name of ['alpha', 'bravo']) {
+    for (const name of ['alpha', 'bravo', 'charlie']) {
       await clickLabel('新建组织');
       await fill('input[maxlength="200"]', 'Fixture ' + name);
       assert(await evaluate(`(() => {
@@ -134,7 +136,7 @@ try {
         field.dispatchEvent(new Event('change', { bubbles: true }));
         return field.value === 'oasis-sales-workbench';
       })()`));
-      await fill('input[type=email]', name === 'bravo' ? 'security-admin@example.test' : 'alpha@example.test');
+      await fill('input[type=email]', name === 'alpha' ? 'alpha@example.test' : 'security-admin@example.test');
       await clickLabel('查找账号');
       await clickLabel('核对开通信息');
       await clickLabel('确认开通');
