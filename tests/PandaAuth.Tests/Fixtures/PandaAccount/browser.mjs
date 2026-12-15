@@ -434,6 +434,7 @@ async function registerAndSubscribe() {
   const publicSubject = await evaluate('fetch("/me/api/session").then(r => r.json()).then(s => s.subject)');
   assert(publicSubject, "Authenticated subject is missing");
   await navigate('/me/profile');
+  await clickLabel('Edit profile');
   await fill('#profile-name', 'PandaAccount Browser Fixture');
   await evaluate('document.querySelector("#profile-name").closest("form").requestSubmit()');
   await waitFor(() => evaluate('fetch("/me/api/profile").then(r => r.ok && r.json()).then(p => p.displayName === "PandaAccount Browser Fixture")'),
@@ -481,10 +482,18 @@ async function registerAndSubscribe() {
   }
   await navigate('/me/subscriptions');
   await rendered('Fixture · bamboo');
+  await rendered('Bamboo · Free');
+  await rendered('Pandy · Free');
   await clickLabel('Confirm free subscription');
+  await clickLabel('Confirm subscription');
+  await rendered('Subscription confirmed.');
   await rendered('Zero-value order');
   await clickLabel('Cancel subscription');
-  await rendered('No active entitlements.');
+  await clickLabel('Confirm cancellation');
+  await rendered('Subscription canceled.');
+  await rendered('No optional subscriptions.');
+  await rendered('Bamboo · Free');
+  await rendered('Pandy · Free');
   assert.equal(await evaluate('fetch("/me/api/billing/entitlements").then(r => r.json()).then(data => data.length)'), 0);
 
   await logoutPublic();
@@ -498,26 +507,26 @@ async function registerAndSubscribe() {
     assert.equal(await evaluate('fetch("/me/api/billing/entitlements").then(r => r.json()).then(items => items.length)'), 0);
     await logoutPublic();
   }
-  await navigate('/admin');
-  await visible('a[href="/admin/challenge"]');
-  await evaluate(`document.querySelector('a[href="/admin/challenge"]').click()`);
+  await command('Page.navigate', { url: origin + '/admin' });
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)}`), 'admin challenge on the Auth issuer');
   const operatorPassword = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
   assert(operatorPassword, "Platform operator fixture is unavailable");
   await login(operatorLogin, operatorPassword);
   await rendered('订单与权益');
   assert(network.some(request => request.includes(`${origin}/admin/callback/pandaauth`)), 'Admin login must return to /admin');
-  await navigate('/admin/?subject=' + encodeURIComponent(publicSubject));
+  await navigate('/admin/orders?subject=' + encodeURIComponent(publicSubject));
   await rendered(publicSubject);
   await rendered('已取消');
 
+  await navigate('/admin/');
   const draft = 'form:has(input[name=operation][value="app.draft"])';
   await fill(draft + ' input[name=appId]', 'browser-admin-app');
   await fill(draft + ' input[name=name]', 'Admin joint fixture');
   await submit(draft);
   const publish = 'form:has(input[name=operation][value="app.publish"]):has(input[name=appId][value="browser-admin-app"])';
+  await visible(publish + ' button');
   await submit(publish);
-  await waitFor(() => evaluate(`Array.from(document.querySelectorAll("#apps tr")).some(
+  await waitFor(() => evaluate(`Array.from(document.querySelectorAll("table tr")).some(
     row => row.innerText.includes("browser-admin-app") && row.innerText.includes("已上架"))`), 'published application');
   console.log('Real public registration and zero-value subscription plus platform operator order review and publication verified.');
 }
