@@ -27,6 +27,19 @@ SQL
         --migrate-internet-workspaces --runtime-role bamboo_goal_runtime
     exec python3 -IB scripts/verify_server.py test --filter 'FullyQualifiedName~BambooInternetJointTests|FullyQualifiedName~BambooSharesVerifiedSubject'
 fi
+# Build with PandaAccountBrowserJoint=true and provide the standalone Web root and
+# the Auth Server hosted-security directory from the verified candidate images.
+if [[ $# == 1 && $1 == security-browser ]]; then
+    [[ "$PANDA_ACCOUNT_TEST_NODE" == /* && -x "$PANDA_ACCOUNT_TEST_NODE" ]]
+    [[ "$PANDA_ACCOUNT_TEST_CHROMIUM" == /* && -x "$PANDA_ACCOUNT_TEST_CHROMIUM" ]]
+    [[ -f "$PANDA_ACCOUNT_WEB_ROOT/src/PandaAuth.Me/wwwroot/me/index.html" ]]
+    [[ -f "$PANDA_AUTH_HOSTED_SECURITY_BUNDLE/hosted-security.html" ]]
+    joint=(tests/PandaAuth.Tests/PandaAuth.Tests.csproj --no-build -m:1 -p:PandaAccountBrowserJoint=true)
+    test_name=PandaAccountBrowserJointTests.AccountSecurityUsesSameOriginLoginAndServerBundle
+    discovered=$("$DOTNET_ROOT/dotnet" test "${joint[@]}" --list-tests)
+    grep -Fq "$test_name" <<< "$discovered"
+    exec "$DOTNET_ROOT/dotnet" test "${joint[@]}" --filter "FullyQualifiedName~$test_name"
+fi
 # For identity-browser build with -p:PandaAccountBrowserJoint=true first,
 # build the sibling standalone Me and Admin frontends and supply absolute Node and Chromium paths.
 if [[ $# == 1 && ( $1 == identity-browser || $1 == oasis-browser ) ]]; then

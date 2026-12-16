@@ -32,7 +32,7 @@ public sealed class HostedSecurityHandoff(IDataProtectionProvider protection, IO
                     ReturnLocation(principal, subject, values[0]) is not { } location)
                     continue;
                 context.User = principal;
-                context.Items[BrowserBinding] = new BrowserSession(scheme, subject, location);
+                context.Items[BrowserBinding] = new BrowserSession(scheme, subject, location, SessionId(principal)!, session.Ticket!);
                 await next(context);
                 return;
             }
@@ -42,7 +42,18 @@ public sealed class HostedSecurityHandoff(IDataProtectionProvider protection, IO
 
     internal static BrowserSession Current(HttpContext context) => (BrowserSession)context.Items[BrowserBinding]!;
 
-    internal sealed record BrowserSession(string Scheme, string Subject, string Location);
+    internal sealed record BrowserSession(string Scheme, string Subject, string Location, string Sid, AuthenticationTicket Ticket);
+
+    internal static AuthenticationTicket BoundTicket(HttpContext context)
+    {
+        var session = Current(context);
+        if (session is null || session.Scheme != session.Ticket.AuthenticationScheme ||
+            session.Subject != context.User.FindFirstValue(ClaimTypes.NameIdentifier) ||
+            session.Sid != SessionId(context.User) || session.Sid != SessionId(session.Ticket.Principal) ||
+            session.Subject != session.Ticket.Principal.FindFirstValue(ClaimTypes.NameIdentifier))
+            throw new InvalidOperationException("Hosted security session mismatch.");
+        return session.Ticket;
+    }
 
     internal HostedSecurityTicket? Issue(ClaimsPrincipal principal, string? state)
     {

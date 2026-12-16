@@ -6,6 +6,7 @@ using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
 using PandaAuth.Shared;
 using PandaAuth.Server.Features.SessionState;
+using PandaAuth.Server.Features.Profile;
 
 namespace PandaAuth.Server.Infrastructure.Security;
 
@@ -196,18 +197,22 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             throw new ArgumentOutOfRangeException(nameof(method));
         }
 
-        var ticket = await context.AuthenticateAsync(Scheme);
-        if (!ticket.Succeeded || ticket.Principal is null)
+        // A hosted action can belong to either login cookie. Never refresh the other browser session.
+        var hosted = context.Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityMfa);
+        var ticket = hosted ? HostedSecurityHandoff.BoundTicket(context)
+            : (await context.AuthenticateAsync(Scheme)).Ticket;
+        if (ticket is null)
         {
             throw new InvalidOperationException("当前登录会话无效。");
         }
 
+        var scheme = hosted ? ticket.AuthenticationScheme : Scheme;
         var identity = new ClaimsIdentity(ticket.Principal.Claims.Where(claim =>
-            claim.Type is not ClaimTypes.Name and not MfaClaimTypes.Method and not MfaClaimTypes.VerifiedAt), Scheme);
+            claim.Type is not ClaimTypes.Name and not MfaClaimTypes.Method and not MfaClaimTypes.VerifiedAt), scheme);
         identity.AddClaim(new Claim(MfaClaimTypes.Method, method));
         identity.AddClaim(new Claim(MfaClaimTypes.VerifiedAt,
             clock.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)));
-        await context.SignInAsync(Scheme, new ClaimsPrincipal(identity), ticket.Properties);
+        await context.SignInAsync(scheme, new ClaimsPrincipal(identity), ticket.Properties);
     }
 
     private static Task RecordSessionAsync(HttpContext context, ClaimsPrincipal principal,

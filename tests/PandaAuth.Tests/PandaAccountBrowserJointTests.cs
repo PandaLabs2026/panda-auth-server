@@ -64,6 +64,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task PlatformAccountOpensPublicAccountCenterWithTheSameSubject(bool emailOnly) => RunJointAsync(unified: true, emailOnly);
 
     [PostgresFact]
+    public Task AccountSecurityUsesSameOriginLoginAndServerBundle() =>
+        RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true);
+
+    [PostgresFact]
     public Task AccountSecurityReturnsToTheOriginalBrowserSession() =>
         RunJointAsync(unified: true, emailOnly: false, hostedSecurity: true);
 
@@ -100,12 +104,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var oasisLogin = oasisFirst.HasValue;
         var independent = identityAdmin && emailOnly && !migration;
         var candidate = Guid.NewGuid().ToString("N");
-        var sharedLogin = independent || oasisLogin || devices;
+        var accountSecurity = hostedSecurity && emailOnly;
+        var sharedLogin = independent || oasisLogin || devices || accountSecurity;
         var sameOrigin = migration || sharedLogin;
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
         var isolatedOnly = hostedSecurity || identityAdmin || oasisLogin || devices;
         var billing = new Uri(isolatedOnly ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
-        var hostedAssets = hostedSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
+        var hostedAssets = hostedSecurity && !accountSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
         if (hostedAssets is not null) Assert.True(File.Exists(Path.Combine(hostedAssets, "index.html")));
         Assert.True(billing.IsLoopback);
         if (independent || (!identityAdmin && !organizations)) Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
@@ -151,6 +156,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             [PublicRegistrationController.EnabledConfiguration] = "true",
             ["Auth:PublicRegistration:ClientAllowlist"] = Client,
             ["Profile:Enabled"] = "true", ["Profile:AllowedClients:0"] = Client,
+            ["Profile:HostedSecurityBundle"] = accountSecurity ? Required("PANDA_AUTH_HOSTED_SECURITY_BUNDLE") : "",
             ["Profile:HostedSecurityClientId"] = hostedSecurity ? Client : "",
             ["Profile:HostedSecurityReturnUri"] = hostedSecurity ? AccountOrigin + "me/security" : "",
             ["IdentityWorkspace:ActionChannelSecret"] = identityAdmin ? ActionSecret : "",
@@ -207,7 +213,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseSetting("AccountCenter:UseStandaloneRoutes", "true");
             builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
             if (hostedSecurity)
+            {
                 builder.UseSetting("AccountCenter:HostedSecurityEnabled", "true");
+                builder.UseSetting("AccountCenter:HostedSecuritySameOrigin", accountSecurity.ToString());
+            }
             else if (!identityAdmin && !organizations && !oasisLogin && !devices)
             {
                 builder.UseSetting("AccountCenter:CatalogueUrl", billing.AbsoluteUri);
@@ -372,6 +381,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             var transport = host switch
             {
                 "auth.pandacloud.cc" => authTransport,
+                "account.pandacloud.cc" when accountSecurity &&
+                    context.Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityPage) => authTransport,
                 "account.pandacloud.cc" when sameOrigin && (context.Request.Path.StartsWithSegments("/account")
                     || context.Request.Path.StartsWithSegments("/connect")) => authTransport,
 #if ORGANIZATION_JOINT
