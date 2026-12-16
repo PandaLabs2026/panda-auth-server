@@ -172,10 +172,13 @@ try {
     await identityAdmin();
   } else if (platformSubject) {
     const hostedSecurity = journeyMode === 'hosted-security';
+    const localSecurity = hostedSecurity && emailOnly;
+    const loginOrigin = localSecurity ? origin : issuer;
+    const loginPath = localSecurity ? '/login' : '/account/login';
     const destination = hostedSecurity ? '/me/security' : '/me/my-apps';
     await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=' + encodeURIComponent(destination) });
-    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
-      location.pathname === "/account/login" && new URLSearchParams(location.search).has("continuation")`), 'unified public sign-in');
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} &&
+      location.pathname === ${JSON.stringify(loginPath)} && new URLSearchParams(location.search).has("continuation")`), 'unified public sign-in');
     const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
     assert(password, 'Platform fixture credentials are missing');
     await login(operatorLogin, password);
@@ -184,10 +187,35 @@ try {
       'PandaAccount session with the original platform subject');
     if (hostedSecurity) {
       await clickLabel('Open security settings');
-      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} &&
         location.pathname === "/public/me/hosted-security" && location.hash === ""`), 'issuer-hosted security page');
       assert.equal(await evaluate('fetch("/account/security/mfa/user/session").then(r => r.status)'), 401);
       await rendered('Change password');
+      if (localSecurity) {
+        await clickLabel('Set up TOTP');
+        await visible('#totp-code');
+        // Keep this disposable fixture's enrollment material inside its isolated browser.
+        assert.equal(await evaluate(`(async () => {
+          if (location.origin !== 'https://account.pandacloud.cc' ||
+              location.pathname !== '/public/me/hosted-security') return false;
+          const input = document.querySelector('#totp-code');
+          const secret = document.querySelector('code.break-all')?.textContent;
+          if (!/^[A-Z2-7]+$/.test(secret ?? '')) return false;
+          const bits = Array.from(secret, c =>
+            'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')).join('');
+          const bytes = Uint8Array.from(bits.match(/.{8}/g), b => parseInt(b, 2));
+          const key = await crypto.subtle.importKey('raw', bytes, {name:'HMAC', hash:'SHA-1'}, false, ['sign']);
+          const counter = new DataView(new ArrayBuffer(8));
+          counter.setBigUint64(0, BigInt(Math.floor(Date.now() / 30000)));
+          const mac = new DataView(await crypto.subtle.sign('HMAC', key, counter.buffer));
+          const code = (mac.getUint32(mac.getUint8(19) & 15) & 0x7fffffff) % 1000000;
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, String(code).padStart(6, '0'));
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          return true;
+        })()`), true);
+        await clickLabel('Confirm TOTP');
+        await rendered('Enabled: 1 TOTP');
+      }
       await clickLabel('Return to account center');
       await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === "/me/security" &&
         fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
@@ -199,7 +227,12 @@ try {
       const catalogue = await evaluate('fetch("/me/api/my-apps").then(r => r.ok && r.json())');
       assert(catalogue?.apps?.some(app => app.id === 'bamboo'), 'Authenticated account catalogue did not include Bamboo');
     }
-    const { cookies } = await command('Network.getCookies', { urls: [issuer + '/connect/authorize'] });
+    const { cookies } = await command('Network.getCookies', { urls: [loginOrigin + '/connect/authorize'] });
+    if (localSecurity) {
+      assert(cookies.every(cookie => cookie.domain === 'account.pandacloud.cc'));
+      const other = await command('Network.getCookies', { urls: [issuer + '/connect/authorize'] });
+      assert(!other.cookies.some(cookie => cookie.name.startsWith('PandaAuth.')));
+    }
     assert(cookies.some(cookie => cookie.name === 'PandaAuth.PublicLogin.v1'));
     assert(!cookies.some(cookie => cookie.name === 'PandaAuth.Login.v2'));
   } else {
@@ -550,7 +583,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && ['devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
+  const accountLogin = emailOnly && ['hosted-security', 'devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);

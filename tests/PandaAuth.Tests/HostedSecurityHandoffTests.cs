@@ -8,6 +8,7 @@ using OpenIddict.Abstractions;
 using PandaAuth.Server.Features.Profile;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Shared;
+using PandaAuth.Server.Infrastructure.Security.Mfa;
 using Xunit;
 
 namespace PandaAuth.Tests;
@@ -41,21 +42,30 @@ public sealed class HostedSecurityHandoffTests
 
         async Task Verify(string? browserTicket, ClaimsPrincipal? publicSession, bool accepted)
         {
-            await using var provider = new ServiceCollection().AddSingleton<IAuthenticationService>(
-                new BrowserSessions(BrowserSubject("different-subject", sid), publicSession)).BuildServiceProvider();
+            var cookies = new BrowserSessions(BrowserSubject("different-subject", sid), publicSession);
+            await using var provider = new ServiceCollection().AddSingleton<IAuthenticationService>(cookies).BuildServiceProvider();
             var context = new DefaultHttpContext { RequestServices = provider };
+            context.Request.Path = PandaAuthProfileApi.HostedSecurityMfa + "/totp/confirm";
+            var login = new LoginSessionService(null!, TimeProvider.System);
             if (browserTicket is not null) context.Request.Headers[PandaAuthProfileApi.HostedSecurityTicketHeader] = browserTicket;
             var reached = false;
-            await service.BindBrowserAsync(context, request =>
+            await service.BindBrowserAsync(context, async request =>
             {
                 reached = true;
                 Assert.Equal(subject, request.User.FindFirstValue(ClaimTypes.NameIdentifier));
                 var binding = HostedSecurityHandoff.Current(request);
                 Assert.Equal(LoginSessionService.PublicScheme, binding.Scheme);
                 Assert.Equal(destination + "#state=" + state, binding.Location);
-                return Task.CompletedTask;
+                await login.MarkMfaAsync(request, MfaClaimTypes.Totp);
+                Assert.Equal(LoginSessionService.PublicScheme, cookies.UpdatedScheme);
+                Assert.Equal(subject, cookies.Updated?.FindFirstValue(ClaimTypes.NameIdentifier));
+                Assert.Equal(sid, cookies.Updated?.FindFirstValue(PandaAuthClaims.SsoSessionId));
+                Assert.Equal(MfaClaimTypes.Totp, cookies.Updated?.FindFirstValue(MfaClaimTypes.Method));
+                request.User = BrowserSubject(subject, Guid.NewGuid().ToString("N"));
+                await Assert.ThrowsAsync<InvalidOperationException>(() => login.MarkMfaAsync(request, MfaClaimTypes.Totp));
             });
             Assert.Equal(accepted, reached);
+            Assert.Equal(accepted ? 1 : 0, cookies.SignIns);
             if (!accepted) Assert.Equal(StatusCodes.Status401Unauthorized, context.Response.StatusCode);
         }
 
@@ -84,7 +94,16 @@ public sealed class HostedSecurityHandoffTests
 
         public Task ChallengeAsync(HttpContext context, string? scheme, AuthenticationProperties? properties) => throw new NotSupportedException();
         public Task ForbidAsync(HttpContext context, string? scheme, AuthenticationProperties? properties) => throw new NotSupportedException();
-        public Task SignInAsync(HttpContext context, string? scheme, ClaimsPrincipal principal, AuthenticationProperties? properties) => throw new NotSupportedException();
+        public string? UpdatedScheme { get; private set; }
+        public ClaimsPrincipal? Updated { get; private set; }
+        public int SignIns { get; private set; }
+        public Task SignInAsync(HttpContext context, string? scheme, ClaimsPrincipal principal, AuthenticationProperties? properties)
+        {
+            SignIns++;
+            UpdatedScheme = scheme;
+            Updated = principal;
+            return Task.CompletedTask;
+        }
         public Task SignOutAsync(HttpContext context, string? scheme, AuthenticationProperties? properties) => throw new NotSupportedException();
     }
 }
