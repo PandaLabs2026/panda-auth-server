@@ -352,8 +352,18 @@ async function identityAdmin(users = '/admin/identity/users') {
       fetch('/me/api/session').then(r => r.ok && r.json()).then(x => x.subject && x.subject !== ${JSON.stringify(platformSubject)})`),
       'ordinary personal session');
     await command('Page.navigate', { url: admin + encodeURIComponent('?page=7') });
-    await rendered('当前账号没有管理权限');
+    const denied = () => waitFor(() => evaluate(`location.pathname === '/admin/login' &&
+      new URLSearchParams(location.search).get('status') === 'denied' &&
+      document.querySelector('a[href*="switchAccount=1"]') !== null`), 'manual account switch after denial');
+    await denied();
     assert.equal(await evaluate("new URLSearchParams(location.search).get('returnUrl')"), users);
+    const retry = `Array.from(document.links).find(link => link.href === ${JSON.stringify(admin)})`;
+    assert.equal(await evaluate(`Boolean(${retry})`), true);
+    // Wait for a new document so the first denial cannot satisfy the retry check.
+    const previous = await evaluate('performance.timeOrigin');
+    await evaluate(`(${retry}).click()`);
+    await waitFor(() => evaluate(`performance.timeOrigin !== ${previous}`), 'retry navigation');
+    await denied();
     assert.equal(await evaluate("fetch('/me/api/session').then(r => r.status)"), 200);
     await evaluate(`document.querySelector('a[href*="switchAccount=1"]').click()`);
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/login'`),
