@@ -11,6 +11,9 @@
 # 基础镜像 digest 钉值，原 tag：mcr.microsoft.com/dotnet/sdk:10.0（2026-10-06 解析）
 FROM mcr.microsoft.com/dotnet/sdk:10.0.405@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS build
 WORKDIR /src
+# Limit SDK processes only. BuildKit serializes the heavy SDK and pnpm steps
+# through an empty locked cache mount shared by these build stages.
+ENV DOTNET_PROCESSOR_COUNT=1 DOTNET_GCConserveMemory=7 DOTNET_GCHeapHardLimit=20000000
 
 # restore 缓存层只覆盖实际发布的 Server → Share 项目引用图。
 # 样例、测试及就绪夹具不属于运行制品，不为它们还原构建依赖。
@@ -22,13 +25,15 @@ COPY panda-auth-server/src/PandaAuth.Server/PandaAuth.Server.csproj panda-auth-s
 COPY panda-auth-server/src/PandaAuth.AvatarWorker/PandaAuth.AvatarWorker.csproj panda-auth-server/src/PandaAuth.AvatarWorker/
 COPY panda-auth-share/Directory.Build.props panda-auth-share/
 COPY panda-auth-share/src/PandaAuth.Shared/PandaAuth.Shared.csproj panda-auth-share/src/PandaAuth.Shared/
-RUN dotnet restore panda-auth-server/src/PandaAuth.Server/PandaAuth.Server.csproj
+RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sharing=locked \
+    dotnet restore panda-auth-server/src/PandaAuth.Server/PandaAuth.Server.csproj --disable-parallel -m:1 --disable-build-servers
 
 # 全量源码层：bin/obj 已被 Dockerfile.dockerignore 挡在上下文外，restore 生成的
 # obj/project.assets.json 不会被宿主产物覆盖，publish --no-restore 直接复用。
 COPY panda-auth-share/ panda-auth-share/
 COPY panda-auth-server/ panda-auth-server/
-RUN dotnet publish panda-auth-server/src/PandaAuth.Server -c Release -o /app --no-restore --nologo
+RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sharing=locked \
+    dotnet publish panda-auth-server/src/PandaAuth.Server -c Release -o /app --no-restore --nologo -m:1 --disable-build-servers -p:UseSharedCompilation=false
 
 # ================= 运行阶段 =================
 # 运行时安全补丁10.0.14；与Me共用已核验的不可变基础镜像。
@@ -85,15 +90,18 @@ LABEL cc.pandalabs.auth.runtime-budget="fleet-256m-v1"
 FROM node@sha256:5cbc7caba8c2c0f0bca675d1b61b9f2857e1cf1853c6164ee9dd409501a936e7 AS hosted-security-build
 WORKDIR /src/panda-auth-me/frontend
 COPY panda-auth-me/frontend/package.json panda-auth-me/frontend/pnpm-lock.yaml ./
-RUN --mount=type=cache,id=panda-auth-me-pnpm12-store,target=/pnpm/store,sharing=locked \
+RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sharing=locked \
+    --mount=type=cache,id=panda-auth-me-pnpm12-store,target=/pnpm/store,sharing=locked \
     --mount=type=cache,id=panda-auth-me-pnpm12-metadata,target=/pnpm/metadata,sharing=locked \
     PNPM_CONFIG_STORE_DIR=/pnpm/store PNPM_CONFIG_CACHE_DIR=/pnpm/metadata \
     npm exec --yes --package=pnpm@12.21.0 -- pnpm install --frozen-lockfile --network-concurrency=8 --child-concurrency=1
 COPY panda-auth-me/frontend/ .
-RUN ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build --mode hosted-security
+RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sharing=locked \
+    ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build --mode hosted-security
 
 FROM build AS identity-workspace-build
-RUN dotnet publish panda-auth-server/src/PandaAuth.IdentityWorkspace -c Release -o /identity-workspace --nologo
+RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sharing=locked \
+    dotnet publish panda-auth-server/src/PandaAuth.IdentityWorkspace -c Release -o /identity-workspace --nologo -m:1 --disable-build-servers -p:UseSharedCompilation=false
 
 FROM runtime AS platform-hosted-security
 COPY --from=hosted-security-build /src/panda-auth-me/frontend/dist/hosted-security /app/hosted-security
