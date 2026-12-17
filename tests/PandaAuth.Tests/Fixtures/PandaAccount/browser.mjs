@@ -166,7 +166,7 @@ try {
       await clickLabel('开通记录');
       await rendered(platformSubject);
     }
-  } else if (journeyMode === 'made-grant' || journeyMode === 'cloud-grant' || journeyMode === 'grant-migration' || journeyMode === 'identity-admin' || journeyMode === 'personal-first') {
+  } else if (journeyMode === 'made-grant' || journeyMode === 'cloud-grant' || journeyMode === 'grant-migration' || journeyMode === 'single-admin' || journeyMode === 'identity-admin' || journeyMode === 'personal-first') {
     // The identity assertions use text and controls, not the appearance of web fonts.
     await command('Network.setBlockedURLs', { urls: ['*.woff2'] });
     await identityAdmin();
@@ -330,10 +330,11 @@ async function sharedOasis(oasisFirst) {
 }
 
 async function identityAdmin(users = '/admin/identity/users') {
-  const migration = journeyMode === 'grant-migration';
+  const single = journeyMode === 'single-admin';
+  const migration = single || journeyMode === 'grant-migration';
   const cloud = journeyMode === 'cloud-grant';
   const made = journeyMode === 'made-grant';
-  const grantLabel = made ? '授予PandaMade 管理台' : cloud ? '授予云控制台' : '授予业务运营';
+  const grantLabel = single ? '核对并迁移本人权限' : made ? '授予PandaMade 管理台' : cloud ? '授予云控制台' : '授予业务运营';
   const loginOrigin = emailOnly ? origin : issuer;
   const personalFirst = journeyMode === 'personal-first';
   const switchAccount = emailOnly && journeyMode === 'identity-admin';
@@ -427,7 +428,10 @@ async function identityAdmin(users = '/admin/identity/users') {
   }
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} && location.pathname === '/account/security/admin-action' &&
     !document.querySelector('#action-confirm')?.hidden && document.querySelector('#action-confirm') !== null`), 'issuer action confirmation');
-  if (emailOnly) await rendered(grantLabel + '准入权限');
+  if (single) {
+    await rendered('将本人已有的业务运营和身份管理权限迁移到统一账号');
+    assert.match(await evaluate('document.getElementById("action-name").textContent'), /审批摘要 [a-f0-9]{12}/);
+  } else if (emailOnly) await rendered(grantLabel + '准入权限');
   await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
   await fill('#action-password', password);
   await submit('#action-totp');
@@ -593,7 +597,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && ['hosted-security', 'devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
+  const accountLogin = emailOnly && ['hosted-security', 'devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);

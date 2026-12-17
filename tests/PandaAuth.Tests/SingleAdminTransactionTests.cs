@@ -82,24 +82,8 @@ public sealed class SingleAdminTransactionTests
             .SetAudiences(PandaAuthAdminApi.Audience).SetScopes(PandaAuthAdminApi.Scope)
             .SetPresenters(PandaAuthAdminApi.ClientId);
 
-        const string issuer = ApplicationGrantAuditCommand.Issuer;
-        var mapping = JsonSerializer.Serialize(new { issuer, operators = new Dictionary<string, string> { [owner.Id] = "read" } });
-        var output = new StringWriter();
-        Assert.Equal(2, await ApplicationGrantAuditCommand.RunAsync(db.Database.GetConnectionString(),
-            new StringReader(mapping), output));
-        var baseline = Encoding.UTF8.GetBytes(output.ToString());
-        static string Digest(byte[] raw) => Convert.ToHexStringLower(SHA256.HashData(raw));
-        var requestId = Guid.NewGuid().ToString("N");
-        var live = new SingleAdminMigrationRequest.Deployment("aliyun-fleet", issuer, new string('a', 64), new string('b', 64));
-        var request = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            schema = 1, purpose = "account-single-admin-migration-request", requestId, issuedAt = now, expiresAt = now + 600,
-            environment = live.Environment, issuer, artifactSha256 = live.ArtifactSha256, configSha256 = live.ConfigSha256,
-            baselineSha256 = Digest(baseline), ownerSha256 = Digest(Encoding.UTF8.GetBytes(owner.Id)),
-            excludedSha256 = Digest(Encoding.UTF8.GetBytes(seed.Id)), grant = new[] { "account-admin", "identity-admin" },
-            exclude = new[] { "identity-admin" }, expectedVersion = 0
-        });
-        var batch = new SingleAdminBatch(owner.Id, seed.Id, Digest(request), live, request, baseline, mapping);
+        var batch = await CreateBatchAsync(db, owner.Id, seed.Id, now);
+        var requestId = JsonSerializer.Deserialize<JsonElement>(batch.Request).GetProperty("requestId").GetString();
         var release = new Release(db, batch, withdraw);
         var proofs = new MfaOperationGrantService(new MfaChallengeStore(db, clock),
             new TotpFactorService(db, protector, clock), db, users, hash, clock);
@@ -123,5 +107,27 @@ public sealed class SingleAdminTransactionTests
         var audit = await db.SecurityEvents.AsNoTracking().Where(e => e.CorrelationId == requestId).ToListAsync();
         Assert.Equal(withdraw ? 0 : 3, audit.Count);
         Assert.All(audit, e => Assert.Equal(owner.Id, e.ActorUserId));
+    }
+
+    internal static async Task<SingleAdminBatch> CreateBatchAsync(PandaAuthDbContext db, string owner, string excluded, long now)
+    {
+        const string issuer = ApplicationGrantAuditCommand.Issuer;
+        var mapping = JsonSerializer.Serialize(new { issuer, operators = new Dictionary<string, string> { [owner] = "read" } });
+        var output = new StringWriter();
+        Assert.Equal(2, await ApplicationGrantAuditCommand.RunAsync(db.Database.GetConnectionString(),
+            new StringReader(mapping), output));
+        var baseline = Encoding.UTF8.GetBytes(output.ToString());
+        static string Digest(byte[] raw) => Convert.ToHexStringLower(SHA256.HashData(raw));
+        var requestId = Guid.NewGuid().ToString("N");
+        var live = new SingleAdminMigrationRequest.Deployment("aliyun-fleet", issuer, new string('a', 64), new string('b', 64));
+        var request = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = 1, purpose = "account-single-admin-migration-request", requestId, issuedAt = now, expiresAt = now + 600,
+            environment = live.Environment, issuer, artifactSha256 = live.ArtifactSha256, configSha256 = live.ConfigSha256,
+            baselineSha256 = Digest(baseline), ownerSha256 = Digest(Encoding.UTF8.GetBytes(owner)),
+            excludedSha256 = Digest(Encoding.UTF8.GetBytes(excluded)), grant = new[] { "account-admin", "identity-admin" },
+            exclude = new[] { "identity-admin" }, expectedVersion = 0
+        });
+        return new SingleAdminBatch(owner, excluded, Digest(request), live, request, baseline, mapping);
     }
 }
