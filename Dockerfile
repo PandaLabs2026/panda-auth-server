@@ -44,7 +44,8 @@ LABEL cc.pandalabs.auth.operational-protocol="1" \
       cc.pandalabs.auth.activation-migrator="admin-resource-only-v1" \
       cc.pandalabs.auth.tenant-application-admin-migrator="tenant-application-admin-only-v1" \
       cc.pandalabs.auth.activation-preservation="all-protected-rows-v1"
-RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources \
+RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sharing=locked \
+    sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources \
     && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=45 --error-on=any update \
     && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=45 install -y --no-install-recommends --only-upgrade \
         apt=2.8.4ubuntu0.1 libapt-pkg6.0t64=2.8.4ubuntu0.1 \
@@ -98,7 +99,7 @@ RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sh
     npm exec --yes --package=pnpm@12.21.0 -- pnpm install --frozen-lockfile --network-concurrency=8 --child-concurrency=1
 COPY panda-auth-me/frontend/ .
 RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sharing=locked \
-    ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build --mode hosted-security
+    ./node_modules/.bin/tsc --noEmit && RAYON_NUM_THREADS=1 GOMAXPROCS=1 ./node_modules/.bin/vite build --mode hosted-security
 
 FROM build AS identity-workspace-build
 RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sharing=locked \
