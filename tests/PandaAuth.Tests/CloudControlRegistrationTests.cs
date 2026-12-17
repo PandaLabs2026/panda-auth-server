@@ -100,6 +100,7 @@ public sealed class CloudControlRegistrationTests
             Assert.Empty(folder.GetFiles());
             Assert.Equal(baseline[FirstPartyClients.CloudConsoleWeb].ConcurrencyToken,
                 (await SnapshotAsync(db))[FirstPartyClients.CloudConsoleWeb].ConcurrencyToken);
+            // Separate command providers mutate the database. Bypass the fixture manager's negative cache.
             foreach (var drift in new[] { false, true })
             {
                 var id = Guid.NewGuid().ToString("N");
@@ -118,13 +119,16 @@ public sealed class CloudControlRegistrationTests
                         WHERE "ClientId" = {FirstPartyClients.CloudConsoleWeb}
                         """);
                     Assert.Equal(2, await Run(CloudControlRegistrationCommand.Recover));
-                    Assert.NotNull(await scopes.FindByNameAsync(CloudControlScopes.HealthCheck));
+                    Assert.True(await db.Set<OpenIddictEntityFrameworkCoreScope>().AsNoTracking()
+                        .AnyAsync(row => row.Name == CloudControlScopes.HealthCheck));
                     break;
                 }
                 Assert.Equal(0, await Run(CloudControlRegistrationCommand.Recover));
                 Assert.Equal(2, await Run(CloudControlRegistrationCommand.Recover));
-                Assert.Null(await scopes.FindByNameAsync(CloudControlScopes.HealthCheck));
-                Assert.NotNull(await scopes.FindByNameAsync(CloudControlScopes.ResourcesRead));
+                Assert.False(await db.Set<OpenIddictEntityFrameworkCoreScope>().AsNoTracking()
+                        .AnyAsync(row => row.Name == CloudControlScopes.HealthCheck));
+                Assert.True(await db.Set<OpenIddictEntityFrameworkCoreScope>().AsNoTracking()
+                        .AnyAsync(row => row.Name == CloudControlScopes.ResourcesRead));
                 foreach (var (key, row) in await SnapshotAsync(db))
                 {
                     Assert.Equal(baseline[key].Permissions, row.Permissions);
