@@ -98,15 +98,16 @@ public sealed class SingleAdminTransactionTests
         Assert.Null(stale.Issued);
         var (proof, _) = await migration.ConfirmAsync(action, TestGrants.TotpCode(secret), password, default);
         Assert.NotNull(proof);
-        Assert.Equal(!withdraw, await migration.ApplyAsync(actor, proof.GrantId, default));
+        Assert.Equal(!withdraw, await migration.ApplyAsync(actor, proof.GrantId, action.Id, default));
         Assert.True(release.ObservedWrites);
-        Assert.False(await migration.ApplyAsync(actor, proof.GrantId, default));
+        Assert.False(await migration.ApplyAsync(actor, proof.GrantId, action.Id, default));
         var grants = await db.ApplicationGrants.AsNoTracking().ToListAsync();
         Assert.Equal(withdraw ? 0 : 2, grants.Count);
         Assert.All(grants, row => Assert.True(row.UserId == owner.Id && row.Enabled && row.Version == 1));
         var audit = await db.SecurityEvents.AsNoTracking().Where(e => e.CorrelationId == requestId).ToListAsync();
         Assert.Equal(withdraw ? 0 : 3, audit.Count);
         Assert.All(audit, e => Assert.Equal(owner.Id, e.ActorUserId));
+        Assert.All(audit, e => Assert.Equal(action.Id, JsonSerializer.Deserialize<JsonElement>(e.Metadata!).GetProperty("hostedActionId").GetGuid()));
     }
 
     internal static async Task<SingleAdminBatch> CreateBatchAsync(PandaAuthDbContext db, string owner, string excluded, long now)

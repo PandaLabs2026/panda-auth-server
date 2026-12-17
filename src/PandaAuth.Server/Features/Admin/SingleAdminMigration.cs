@@ -79,10 +79,10 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
         return await proofs.IssueMigrationAsync(action.Actor, digest, code, password, ct);
     }
 
-    internal async Task<bool> ApplyAsync(ClaimsPrincipal actor, Guid proof, CancellationToken ct)
+    internal async Task<bool> ApplyAsync(ClaimsPrincipal actor, Guid proof, Guid hostedActionId, CancellationToken ct)
     {
         if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null ||
-            db.ChangeTracker.HasChanges() || proof == Guid.Empty ||
+            db.ChangeTracker.HasChanges() || proof == Guid.Empty || hostedActionId == Guid.Empty ||
             await release.ReadApprovedAsync(ct) is not { } batch || !Eligible(actor, batch.Owner)) return false;
 
         // Consume before the grant transaction so rollback cannot restore the operation proof.
@@ -112,9 +112,9 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
             grant.Change(true, current.Owner, now);
             db.ApplicationGrants.Add(grant);
             Audit("application.granted", "application", application,
-                new { grant.Version, grant.Enabled, scope.RequestSha256 });
+                new { grant.Version, grant.Enabled, hostedActionId, scope.RequestSha256 });
         }
-        Audit(Completed, "migration", scope.RequestId, new { scope.RequestSha256, applications = Applications });
+        Audit(Completed, "migration", scope.RequestId, new { hostedActionId, scope.RequestSha256, applications = Applications });
         await db.SaveChangesAsync(ct);
         if (await release.ReadApprovedAsync(ct) is not { } final ||
             final.ApprovedSha256 != scope.RequestSha256 || final.Live != current.Live ||

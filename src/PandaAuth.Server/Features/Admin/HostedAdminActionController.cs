@@ -126,7 +126,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         if (action.Operation == MfaOperations.AdminMigrateOwnGrants)
         {
             var migration = HttpContext.RequestServices.GetRequiredService<SingleAdminMigration>();
-            if (!await migration.ApplyAsync(User, grant, ct)) return StatusCode(409);
+            if (!await migration.ApplyAsync(User, grant, action.Id, ct)) return StatusCode(409);
             return Ok(new { actionId = action.Id, action.Operation, action.TargetId, migrated = true });
         }
         return action.Operation == MfaOperations.AdminRotateSecret
