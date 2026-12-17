@@ -12,6 +12,36 @@ namespace PandaAuth.Tests;
 public sealed class ApplicationGrantAuditTests
 {
     [Fact]
+    public void SingleAdminScopeRequiresExactlyTwoOwnerGrantsAndAnUntouchedExcludedSubject()
+    {
+        var ops = new Dictionary<string, string[]> { ["owner"] = ["edit"] };
+        var owner = new ApplicationGrantAuditCommand.Subject("owner", true, true, true, null, false, null, false);
+        var seed = owner with { Id = "seed" };
+        var initial = ApplicationGrantAuditCommand.Compare([owner, seed], ops);
+        var baseline = new { issuer = ApplicationGrantAuditCommand.Issuer, accounts = 4, review = 3, differences = initial };
+        JsonElement Request(string phase, string excluded = "seed") =>
+            JsonSerializer.SerializeToElement(new { baseline, owner = "owner", excluded, phase });
+        var after = Request("after");
+        var applied = owner with { BusinessEnabled = true, BusinessVersion = 1, IdentityEnabled = true, IdentityVersion = 1 };
+        var final = ApplicationGrantAuditCommand.Compare([applied, seed], ops);
+        Assert.True(ApplicationGrantAuditCommand.SingleAdminMatches(Request("before"), 4, initial));
+        Assert.True(ApplicationGrantAuditCommand.SingleAdminMatches(after, 4, final));
+        Assert.False(ApplicationGrantAuditCommand.Reconciled(after.GetProperty("baseline"), 4, final));
+        Assert.False(ApplicationGrantAuditCommand.SingleAdminMatches(after, 4, initial));
+        Assert.False(ApplicationGrantAuditCommand.SingleAdminMatches(Request("before"), 4, final));
+        Assert.False(ApplicationGrantAuditCommand.SingleAdminMatches(Request("after", "owner"), 4, final));
+        Assert.False(ApplicationGrantAuditCommand.SingleAdminMatches(after, 5, final));
+        Assert.False(ApplicationGrantAuditCommand.SingleAdminMatches(after, 4, [.. final, final[0]]));
+        Assert.False(ApplicationGrantAuditCommand.SingleAdminMatches(after, 4,
+            ApplicationGrantAuditCommand.Compare([applied, seed with { IdentityEnabled = true, IdentityVersion = 1 }], ops)));
+        Assert.False(ApplicationGrantAuditCommand.SingleAdminMatches(after, 4,
+            ApplicationGrantAuditCommand.Compare([applied with { BusinessVersion = 3 }, seed], ops)));
+        ops["owner"] = ["publish"];
+        Assert.False(ApplicationGrantAuditCommand.SingleAdminMatches(after, 4,
+            ApplicationGrantAuditCommand.Compare([applied, seed], ops)));
+    }
+
+    [Fact]
     public void OnlyEffectiveUnrevokedPermissionsBecomeCandidates()
     {
         var ops = new Dictionary<string, string[]> { ["both"] = ["edit"], ["missing"] = ["read"], ["public"] = ["publish"] };

@@ -9,6 +9,7 @@ namespace PandaAuth.Server.Configuration;
 internal static class ApplicationGrantAuditCommand
 {
     internal const string Name = "--audit-application-grants";
+    internal const string InspectSingle = "--inspect-single-admin-grants";
     internal const string Verify = "--verify-application-grants";
     internal const string Issuer = "https://auth.pandacloud.cc/";
     internal sealed record Subject(string Id, bool Eligible, bool Platform, bool Admin,
@@ -69,6 +70,45 @@ internal static class ApplicationGrantAuditCommand
     }
 
     // A clean current snapshot alone cannot detect simultaneous loss of both access sources.
+    // Diagnostic only. Never emit an enforcement-ready verification report from caller-supplied scope.
+    internal static bool SingleAdminMatches(JsonElement request, int accounts, List<Difference> current)
+    {
+        var baseline = request.GetProperty("baseline");
+        var owner = request.GetProperty("owner").GetString();
+        var excluded = request.GetProperty("excluded").GetString();
+        var applied = request.GetProperty("phase").GetString() switch
+        {
+            "before" => false,
+            "after" => true,
+            _ => throw new InvalidDataException()
+        };
+        if (string.IsNullOrWhiteSpace(owner) || string.IsNullOrWhiteSpace(excluded) || owner == excluded ||
+            accounts < 2 || baseline.EnumerateObject().Count() != 4 ||
+            baseline.GetProperty("issuer").GetString() != Issuer ||
+            baseline.GetProperty("accounts").GetInt32() != accounts || baseline.GetProperty("review").GetInt32() != 3 ||
+            current.Count != 3) return false;
+
+        var expected = new HashSet<(string, string)>
+        {
+            (owner, ApplicationGrant.AccountAdmin), (owner, ApplicationGrant.IdentityAdmin),
+            (excluded, ApplicationGrant.IdentityAdmin)
+        };
+        var before = baseline.GetProperty("differences").Deserialize<List<Difference>>(
+            new JsonSerializerOptions { RespectRequiredConstructorParameters = true, UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow });
+        if (before is not { Count: 3 }) return false;
+        foreach (var row in before)
+        {
+            if (row is not { Decision: "candidate", LegacyAccess: true, GrantEnabled: false, Version: 0,
+                    Permissions.Length: > 0 } || !expected.Remove((row.Subject, row.Application))) return false;
+            var live = current.Find(d => d.Subject == row.Subject && d.Application == row.Application);
+            var granted = applied && row.Subject == owner;
+            if (live is null || !live.LegacyAccess || !row.Permissions.SequenceEqual(live.Permissions) ||
+                live.GrantEnabled != granted || live.Version != (granted ? 1 : 0) ||
+                live.Decision != (granted ? "matched" : "candidate")) return false;
+        }
+        return true;
+    }
+
     internal static bool Reconciled(JsonElement baseline, int accounts, List<Difference> current)
     {
         if (baseline.GetProperty("issuer").GetString() != Issuer || accounts <= 0 ||
@@ -223,16 +263,18 @@ internal static class ApplicationGrantAuditCommand
     }
 
     internal static async Task<int> RunAsync(string? connectionString, TextReader input, TextWriter output,
-        bool verify = false)
+        bool verify = false, bool inspectSingle = false)
     {
         if (string.IsNullOrWhiteSpace(connectionString)) return 1;
         try
         {
             using var document = JsonDocument.Parse(await input.ReadToEndAsync(), new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = document.RootElement;
-            if (verify && root.EnumerateObject().Count() != 2) throw new InvalidDataException();
-            var snapshot = verify ? root.GetProperty("current") : root;
+            if (inspectSingle && verify) throw new InvalidDataException();
+            if ((verify || inspectSingle) && root.EnumerateObject().Count() != (inspectSingle ? 5 : 2)) throw new InvalidDataException();
+            var snapshot = verify || inspectSingle ? root.GetProperty("current") : root;
             var product = snapshot.TryGetProperty("application", out var application);
+            if (inspectSingle && product) throw new InvalidDataException();
             if (verify && root.GetProperty("baseline").TryGetProperty("application", out _) != product)
                 throw new InvalidDataException();
             var operators = product ? null : Operators(snapshot.GetRawText());
@@ -267,6 +309,12 @@ internal static class ApplicationGrantAuditCommand
                     reader.IsDBNull(4) ? null : reader.GetInt64(4), reader.GetBoolean(5),
                     reader.IsDBNull(6) ? null : reader.GetInt64(6), reader.GetBoolean(7)));
             var differences = Compare(users, operators!);
+            if (inspectSingle)
+            {
+                var scopeMatches = SingleAdminMatches(root, users.Count, differences);
+                await output.WriteLineAsync(JsonSerializer.Serialize(new { scopeMatches, accounts = users.Count }));
+                return scopeMatches ? 0 : 2;
+            }
             var review = differences.Count(row => row.Decision is not ("matched" or "revoked"));
             if (verify)
             {
