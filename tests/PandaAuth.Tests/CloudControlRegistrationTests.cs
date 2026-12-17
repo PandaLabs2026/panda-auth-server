@@ -66,6 +66,77 @@ public sealed class CloudControlRegistrationTests
     }
 
     [PostgresFact]
+    public async Task Audited_batch_recovers_only_its_delta_and_refuses_replay_or_drift()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var services = scope.ServiceProvider;
+        await PrepareAsync(services);
+        var db = services.GetRequiredService<PandaAuthDbContext>();
+        var scopes = services.GetRequiredService<IOpenIddictScopeManager>();
+        await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name=CloudControlScopes.ResourcesRead,
+            Resources={CloudControlScopes.Audience} });
+        var apps = services.GetRequiredService<IOpenIddictApplicationManager>();
+        var client = (await apps.FindByClientIdAsync(FirstPartyClients.CloudConsoleWeb))!;
+        var descriptor = new OpenIddictApplicationDescriptor();
+        await apps.PopulateAsync(descriptor,client);
+        descriptor.Permissions.Add(Permissions.Prefixes.Scope + CloudControlScopes.ResourcesRead);
+        await apps.PopulateAsync(client,descriptor);
+        await apps.UpdateAsync(client);
+        var baseline = await SnapshotAsync(db);
+        var config = Config(db.Database.GetConnectionString()!, consoleOnly:true);
+        var folder = Directory.CreateTempSubdirectory();
+        config["PANDA_AUTH_CONSOLE_JOURNAL"] = folder.FullName;
+        config["PANDA_AUTH_CLIENT_AUDIT_CONNECTION"] = db.Database.GetConnectionString();
+        using var output = new StringWriter();
+        Task<int> Run(string arg) => CloudControlRegistrationCommand.RunAsync([arg], config, Environment(), output);
+        try
+        {
+            Assert.Equal(0, await Run(CloudControlRegistrationCommand.Audit));
+            using var audit = System.Text.Json.JsonDocument.Parse(output.ToString());
+            Assert.Equal(4, audit.RootElement.EnumerateObject().Count());
+            Assert.Equal(1, audit.RootElement.GetProperty("scopes").GetInt32());
+            Assert.Equal(1, audit.RootElement.GetProperty("permissions").GetInt32());
+            Assert.Empty(folder.GetFiles());
+            Assert.Equal(baseline[FirstPartyClients.CloudConsoleWeb].ConcurrencyToken,
+                (await SnapshotAsync(db))[FirstPartyClients.CloudConsoleWeb].ConcurrencyToken);
+            foreach (var drift in new[] { false, true })
+            {
+                var id = Guid.NewGuid().ToString("N");
+                config["PANDA_AUTH_CONSOLE_ATTEMPT"] = id;
+                Assert.Equal(0, await Run(CloudControlRegistrationCommand.Apply));
+                Assert.Equal(2, await Run(CloudControlRegistrationCommand.Apply));
+                var bytes = await File.ReadAllBytesAsync(Path.Combine(folder.FullName, id + ".json"));
+                config["PANDA_AUTH_CONSOLE_RECEIPT_SHA256"] = new string('0', 64);
+                Assert.Equal(2, await Run(CloudControlRegistrationCommand.Recover));
+                config["PANDA_AUTH_CONSOLE_RECEIPT_SHA256"] =
+                    Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+                if (drift)
+                {
+                    await db.Database.ExecuteSqlInterpolatedAsync($"""
+                        UPDATE public."OpenIddictApplications" SET "DisplayName" = 'changed'
+                        WHERE "ClientId" = {FirstPartyClients.CloudConsoleWeb}
+                        """);
+                    Assert.Equal(2, await Run(CloudControlRegistrationCommand.Recover));
+                    Assert.NotNull(await scopes.FindByNameAsync(CloudControlScopes.HealthCheck));
+                    break;
+                }
+                Assert.Equal(0, await Run(CloudControlRegistrationCommand.Recover));
+                Assert.Equal(2, await Run(CloudControlRegistrationCommand.Recover));
+                Assert.Null(await scopes.FindByNameAsync(CloudControlScopes.HealthCheck));
+                Assert.NotNull(await scopes.FindByNameAsync(CloudControlScopes.ResourcesRead));
+                foreach (var (key, row) in await SnapshotAsync(db))
+                {
+                    Assert.Equal(baseline[key].Permissions, row.Permissions);
+                    Assert.True(baseline[key].ClientSecret == row.ClientSecret);
+                }
+            }
+            Assert.DoesNotContain("fixture-secret", output.ToString());
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [PostgresFact]
     public async Task Console_profile_writes_only_its_two_scopes_and_is_idempotent()
     {
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
