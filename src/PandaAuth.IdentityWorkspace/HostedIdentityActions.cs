@@ -13,6 +13,7 @@ namespace PandaAuth.IdentityWorkspace;
 internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountShell shell,
     IMemoryCache pending, IHttpClientFactory clients)
 {
+    private const string MigrateOwn = "admin.users.migrate-approved-grants";
     private const string SetGrant = "admin.users.set-application-grant";
     private const string UpdateRoles = "admin.users.update-roles";
     private const string RotateSecret = "admin.clients.rotate-secret";
@@ -22,7 +23,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     {
         var binding = await ActiveAsync(context, identity);
         return binding.Binding is null ? Results.StatusCode(binding.Status)
-            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly, settings.GrantActionsOnly });
+            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly, settings.GrantActionsOnly, settings.SingleAdminMigration });
     }
 
     public async Task<IResult> ReadRolesAsync(string targetId, HttpContext context, AuthenticateResult identity)
@@ -59,6 +60,14 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         if (!await ValidPostAsync(context, csrf)) return Results.StatusCode(403);
         var current = await ActiveAsync(context, identity);
         if (current.Binding is not { } binding) return Results.StatusCode(current.Status);
+        if (settings.SingleAdminMigration)
+        {
+            var command = await ReadAsync<JsonElement>(context.Request, context.RequestAborted);
+            if (!settings.GrantMigrationOnly || command.ValueKind != JsonValueKind.Object ||
+                command.EnumerateObject().Count() != 1 || !command.TryGetProperty("migrateOwn", out var own) ||
+                own.ValueKind != JsonValueKind.True) return Results.BadRequest();
+            return await BeginAsync(context, identity, binding, MigrateOwn, binding.Subject, null);
+        }
         var input = await ReadAsync<GrantRequest>(context.Request, context.RequestAborted);
         if (input?.TargetId is not { } target || !ValidTarget(target) || target == binding.Subject ||
             input.Change is not { ExpectedVersion: >= 0,
@@ -113,7 +122,9 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
             || prepared is null || prepared.State != state)
             return Results.Conflict();
 
-        if (settings.GrantsOnly != (prepared.Operation == SetGrant)) return Results.StatusCode(403);
+        if (settings.GrantsOnly != (prepared.Operation is SetGrant or MigrateOwn) ||
+            settings.SingleAdminMigration != (prepared.Operation == MigrateOwn) ||
+            prepared.Operation == MigrateOwn && prepared.TargetId != binding.Subject) return Results.StatusCode(403);
         using var response = await SendAsync(context, HttpMethod.Post, PreparePath + "/redeem", identity,
             new { prepared.Ticket, input.Confirmation, ShellSession = binding.Session });
         if (response.StatusCode != HttpStatusCode.OK) return BackendStatus(response);
@@ -125,6 +136,9 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         var confirmed = await ActiveAsync(context, identity);
         if (confirmed.Binding is null) return Results.StatusCode(confirmed.Status);
         if (confirmed.Binding != binding) return Results.StatusCode(403);
+        if (prepared.Operation == MigrateOwn)
+            return redeemed.Migrated && redeemed.GrantId == Guid.Empty && redeemed.Change is null
+                ? Results.Ok(new { auditReference = redeemed.ActionId, grantChanged = true }) : Results.StatusCode(503);
         if (prepared.Operation == SetGrant)
         {
             if (redeemed.GrantId == Guid.Empty || prepared.Change is null || redeemed.Change != prepared.Change)
@@ -219,5 +233,5 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     private sealed record Pending(string State, string Ticket, string Operation, string TargetId, string[]? Roles, AdminApplicationChange? Change);
     private sealed record Prepared(string Ticket);
     private sealed record ConfirmationReturn(string State, Guid Confirmation);
-    private sealed record Redeemed(Guid GrantId, Guid ActionId, string Operation, string TargetId, string[]? Roles, string? Rotation, AdminApplicationChange? Change);
+    private sealed record Redeemed(Guid GrantId, Guid ActionId, string Operation, string TargetId, string[]? Roles, string? Rotation, AdminApplicationChange? Change, bool Migrated = false);
 }

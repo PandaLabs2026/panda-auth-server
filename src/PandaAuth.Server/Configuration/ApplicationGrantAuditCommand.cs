@@ -9,6 +9,7 @@ namespace PandaAuth.Server.Configuration;
 internal static class ApplicationGrantAuditCommand
 {
     internal const string Name = "--audit-application-grants";
+    internal const string InspectSingle = "--inspect-single-admin-grants";
     internal const string Verify = "--verify-application-grants";
     internal const string Issuer = "https://auth.pandacloud.cc/";
     internal sealed record Subject(string Id, bool Eligible, bool Platform, bool Admin,
@@ -69,6 +70,51 @@ internal static class ApplicationGrantAuditCommand
     }
 
     // A clean current snapshot alone cannot detect simultaneous loss of both access sources.
+    // Diagnostic only. Never emit an enforcement-ready verification report from caller-supplied scope.
+    internal static bool SingleAdminMatches(JsonElement request, int accounts, List<Difference> current)
+    {
+        var baseline = request.GetProperty("baseline");
+        var owner = request.GetProperty("owner").GetString();
+        var excluded = request.GetProperty("excluded").GetString();
+        var applied = request.GetProperty("phase").GetString() switch
+        {
+            "before" => false,
+            "after" => true,
+            _ => throw new InvalidDataException()
+        };
+        return SingleAdminMatches(baseline, owner, excluded, applied, accounts, current);
+    }
+
+    internal static bool SingleAdminMatches(JsonElement baseline, string? owner, string? excluded,
+        bool applied, int accounts, List<Difference> current)
+    {
+        if (string.IsNullOrWhiteSpace(owner) || string.IsNullOrWhiteSpace(excluded) || owner == excluded ||
+            accounts < 2 || baseline.EnumerateObject().Count() != 4 ||
+            baseline.GetProperty("issuer").GetString() != Issuer ||
+            baseline.GetProperty("accounts").GetInt32() != accounts || baseline.GetProperty("review").GetInt32() != 3 ||
+            current.Count != 3) return false;
+
+        var expected = new HashSet<(string, string)>
+        {
+            (owner, ApplicationGrant.AccountAdmin), (owner, ApplicationGrant.IdentityAdmin),
+            (excluded, ApplicationGrant.IdentityAdmin)
+        };
+        var before = baseline.GetProperty("differences").Deserialize<List<Difference>>(
+            new JsonSerializerOptions { RespectRequiredConstructorParameters = true, UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow });
+        if (before is not { Count: 3 }) return false;
+        foreach (var row in before)
+        {
+            if (row is not { Decision: "candidate", LegacyAccess: true, GrantEnabled: false, Version: 0,
+                    Permissions.Length: > 0 } || !expected.Remove((row.Subject, row.Application))) return false;
+            var live = current.Find(d => d.Subject == row.Subject && d.Application == row.Application);
+            var granted = applied && row.Subject == owner;
+            if (live is null || !live.LegacyAccess || !row.Permissions.SequenceEqual(live.Permissions) ||
+                live.GrantEnabled != granted || live.Version != (granted ? 1 : 0) ||
+                live.Decision != (granted ? "matched" : "candidate")) return false;
+        }
+        return true;
+    }
+
     internal static bool Reconciled(JsonElement baseline, int accounts, List<Difference> current)
     {
         if (baseline.GetProperty("issuer").GetString() != Issuer || accounts <= 0 ||
@@ -222,17 +268,46 @@ internal static class ApplicationGrantAuditCommand
         return accounts > 0 && review == 0 && (baseline is null || reconciled) ? 0 : 2;
     }
 
+    internal static async Task<List<Subject>> ReadSubjectsAsync(NpgsqlConnection connection,
+        NpgsqlTransaction tx, CancellationToken ct)
+    {
+        await using var query = new NpgsqlCommand("""
+            SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending", u."Audience" = $2,
+                EXISTS (SELECT 1 FROM panda_user_roles ur JOIN panda_roles r ON r."Id" = ur."RoleId"
+                        WHERE ur."UserId" = u."Id" AND r."NormalizedName" = $3),
+                b."Version", COALESCE(b."Enabled", false), i."Version", COALESCE(i."Enabled", false),
+                u."Email", u."NormalizedEmail"
+            FROM panda_users u
+            LEFT JOIN panda_application_grants b ON b."UserId" = u."Id" AND b."ApplicationKey" = $4
+            LEFT JOIN panda_application_grants i ON i."UserId" = u."Id" AND i."ApplicationKey" = $5
+            """, connection, tx);
+        query.Parameters.AddWithValue((int)UserStatus.Active);
+        query.Parameters.AddWithValue((int)AccountAudience.Platform);
+        query.Parameters.AddWithValue(PandaAuthRoles.Admin.ToUpperInvariant());
+        query.Parameters.AddWithValue(ApplicationGrant.AccountAdmin);
+        query.Parameters.AddWithValue(ApplicationGrant.IdentityAdmin);
+        await using var reader = await query.ExecuteReaderAsync(ct);
+        var users = new List<Subject>();
+        while (await reader.ReadAsync(ct))
+            users.Add(new(reader.GetString(0), Eligible(reader), reader.GetBoolean(2), reader.GetBoolean(3),
+                reader.IsDBNull(4) ? null : reader.GetInt64(4), reader.GetBoolean(5),
+                reader.IsDBNull(6) ? null : reader.GetInt64(6), reader.GetBoolean(7)));
+        return users;
+    }
+
     internal static async Task<int> RunAsync(string? connectionString, TextReader input, TextWriter output,
-        bool verify = false)
+        bool verify = false, bool inspectSingle = false)
     {
         if (string.IsNullOrWhiteSpace(connectionString)) return 1;
         try
         {
             using var document = JsonDocument.Parse(await input.ReadToEndAsync(), new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = document.RootElement;
-            if (verify && root.EnumerateObject().Count() != 2) throw new InvalidDataException();
-            var snapshot = verify ? root.GetProperty("current") : root;
+            if (inspectSingle && verify) throw new InvalidDataException();
+            if ((verify || inspectSingle) && root.EnumerateObject().Count() != (inspectSingle ? 5 : 2)) throw new InvalidDataException();
+            var snapshot = verify || inspectSingle ? root.GetProperty("current") : root;
             var product = snapshot.TryGetProperty("application", out var application);
+            if (inspectSingle && product) throw new InvalidDataException();
             if (verify && root.GetProperty("baseline").TryGetProperty("application", out _) != product)
                 throw new InvalidDataException();
             var operators = product ? null : Operators(snapshot.GetRawText());
@@ -245,28 +320,14 @@ internal static class ApplicationGrantAuditCommand
                 return await PandaMadeAsync(connection, tx, snapshot, verify ? root.GetProperty("baseline") : null, output);
             if (product)
                 return await ConsoleAsync(connection, tx, snapshot, verify ? root.GetProperty("baseline") : null, output);
-            await using var query = new NpgsqlCommand("""
-                SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending", u."Audience" = $2,
-                    EXISTS (SELECT 1 FROM panda_user_roles ur JOIN panda_roles r ON r."Id" = ur."RoleId"
-                            WHERE ur."UserId" = u."Id" AND r."NormalizedName" = $3),
-                    b."Version", COALESCE(b."Enabled", false), i."Version", COALESCE(i."Enabled", false),
-                    u."Email", u."NormalizedEmail"
-                FROM panda_users u
-                LEFT JOIN panda_application_grants b ON b."UserId" = u."Id" AND b."ApplicationKey" = $4
-                LEFT JOIN panda_application_grants i ON i."UserId" = u."Id" AND i."ApplicationKey" = $5
-                """, connection, tx);
-            query.Parameters.AddWithValue((int)UserStatus.Active);
-            query.Parameters.AddWithValue((int)AccountAudience.Platform);
-            query.Parameters.AddWithValue(PandaAuthRoles.Admin.ToUpperInvariant());
-            query.Parameters.AddWithValue(ApplicationGrant.AccountAdmin);
-            query.Parameters.AddWithValue(ApplicationGrant.IdentityAdmin);
-            await using var reader = await query.ExecuteReaderAsync();
-            var users = new List<Subject>();
-            while (await reader.ReadAsync())
-                users.Add(new(reader.GetString(0), Eligible(reader), reader.GetBoolean(2), reader.GetBoolean(3),
-                    reader.IsDBNull(4) ? null : reader.GetInt64(4), reader.GetBoolean(5),
-                    reader.IsDBNull(6) ? null : reader.GetInt64(6), reader.GetBoolean(7)));
+            var users = await ReadSubjectsAsync(connection, tx, CancellationToken.None);
             var differences = Compare(users, operators!);
+            if (inspectSingle)
+            {
+                var scopeMatches = SingleAdminMatches(root, users.Count, differences);
+                await output.WriteLineAsync(JsonSerializer.Serialize(new { scopeMatches, accounts = users.Count }));
+                return scopeMatches ? 0 : 2;
+            }
             var review = differences.Count(row => row.Decision is not ("matched" or "revoked"));
             if (verify)
             {

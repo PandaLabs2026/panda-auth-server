@@ -14,6 +14,7 @@ public static class MfaOperations
     // ---- 管理域（Admin API）----
     public const string AdminUpdateTenantApplicationAdmin = "admin.tenant.update-application-admin";
     public const string AdminUpdateTenantTotp = "admin.tenant.update-totp";
+    internal const string AdminMigrateOwnGrants = "admin.users.migrate-approved-grants";
     public const string AdminSetApplicationGrant = "admin.users.set-application-grant";
     public const string AdminSetPlatformAccess = "admin.users.set-platform-access";
     public const string AdminUpdateRoles = "admin.users.update-roles";
@@ -45,7 +46,7 @@ public static class MfaOperations
     /// <summary>特敏感操作：权限提升与自身 MFA/恢复方式变更，签发时须再核验操作者当前密码。</summary>
     private static readonly HashSet<string> PasswordRequiredOperations =
     [
-        AdminRecoverEmail, AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminSetPlatformAccess, AdminSetApplicationGrant, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
+        AdminRecoverEmail, AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminSetPlatformAccess, AdminSetApplicationGrant, AdminMigrateOwnGrants, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
     ];
 
@@ -119,6 +120,20 @@ public sealed class MfaOperationGrantService(
         ArgumentException.ThrowIfNullOrWhiteSpace(targetId);
         if (!MfaOperations.IsValid(operation)) return (null, MfaGrantIssueError.UnknownOperation);
 
+        return await IssueCoreAsync(operatorId, operation, targetId, parameters, totpCode, currentPassword,
+            cancellationToken, applicationVersion);
+    }
+
+    internal Task<(MfaGrantIssued? Issued, MfaGrantIssueError Error)> IssueMigrationAsync(
+        string owner, string requestSha256, string totpCode, string currentPassword, CancellationToken ct) =>
+        IssueCoreAsync(owner, MfaOperations.AdminMigrateOwnGrants, owner,
+            new Dictionary<string, string?> { ["requestSha256"] = requestSha256 },
+            totpCode, currentPassword, ct, null);
+
+    private async Task<(MfaGrantIssued? Issued, MfaGrantIssueError Error)> IssueCoreAsync(
+        string operatorId, string operation, string targetId, IReadOnlyDictionary<string, string?>? parameters,
+        string totpCode, string? currentPassword, CancellationToken cancellationToken, string? applicationVersion)
+    {
         var user = await users.FindByIdAsync(operatorId);
         if (user is null) return (null, MfaGrantIssueError.TotpNotBound);
 

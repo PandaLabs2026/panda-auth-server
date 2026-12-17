@@ -151,12 +151,12 @@ static async Task RunServerAsync(string[] args)
         return;
     }
 
-    if (args.Any(arg => arg is ApplicationGrantAuditCommand.Name or ApplicationGrantAuditCommand.Verify))
+    if (args.Any(arg => arg is ApplicationGrantAuditCommand.Name or ApplicationGrantAuditCommand.Verify or ApplicationGrantAuditCommand.InspectSingle))
     {
         Environment.ExitCode = args.Length == 1 && Environment.GetEnvironmentVariable("Auth__Issuer") == ApplicationGrantAuditCommand.Issuer
             ? await ApplicationGrantAuditCommand.RunAsync(
                 Environment.GetEnvironmentVariable("PANDA_AUTH_GRANT_AUDIT_CONNECTION"), Console.In, Console.Out,
-                args[0] == ApplicationGrantAuditCommand.Verify)
+                args[0] == ApplicationGrantAuditCommand.Verify, args[0] == ApplicationGrantAuditCommand.InspectSingle)
             : 1;
         return;
     }
@@ -259,6 +259,8 @@ static async Task RunServerAsync(string[] args)
     builder.Services.AddSingleton(authOptions.TenantRouting);
     builder.Services.AddScoped<AccountAdmission>();
     builder.Services.AddScoped<ApplicationGrantStore>();
+    builder.Services.AddScoped<ISingleAdminRelease, SingleAdminRelease>();
+    builder.Services.AddScoped<SingleAdminMigration>();
     builder.Services.AddScoped<ApplicationGrantValidation>();
     var nativeLogin = isMigrateCommand ? null : NativeLoginRoute.ReadSettings(builder.Configuration, builder.Environment, authOptions.TenantRouting);
     if (!isMigrateCommand &&

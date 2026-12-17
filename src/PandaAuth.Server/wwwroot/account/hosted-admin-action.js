@@ -14,6 +14,7 @@
 
   const headers = { "X-Panda-Admin-Action": ticket };
   const names = {
+    "admin.users.migrate-approved-grants": "将本人已有的业务运营和身份管理权限迁移到统一账号",
     "admin.users.set-application-grant": "变更应用授权",
     "admin.users.update-roles": "变更用户角色",
     "admin.clients.rotate-secret": "轮换客户端密钥",
@@ -27,6 +28,11 @@
       const detail = await response.json();
       if (!Object.hasOwn(names, detail.operation) || typeof detail.csrf !== "string") throw new Error();
       let name = names[detail.operation];
+      if (detail.operation === "admin.users.migrate-approved-grants") {
+        if (typeof detail.migrationDigest !== "string" || !/^[a-f0-9]{64}$/.test(detail.migrationDigest)
+            || detail.passwordRequired !== true) throw new Error();
+        name += "（审批摘要 " + detail.migrationDigest.slice(0, 12) + "…）";
+      }
       if (detail.operation === "admin.users.set-application-grant") {
         const apps = { "account-admin": "业务运营", "identity-admin": "身份管理", "cloud-console": "云控制台", "pandamade-admin": "PandaMade 管理台" };
         const change = detail.change;

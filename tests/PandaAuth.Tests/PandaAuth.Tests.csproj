@@ -20,6 +20,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../../../panda-auth-share/src/PandaAuth.Shared/PandaAuth.Shared.csproj" />
     <ProjectReference Include="..\..\src\PandaAuth.Server\PandaAuth.Server.csproj" />
   </ItemGroup>
 
