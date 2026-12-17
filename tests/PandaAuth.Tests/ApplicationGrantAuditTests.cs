@@ -11,6 +11,51 @@ namespace PandaAuth.Tests;
 
 public sealed class ApplicationGrantAuditTests
 {
+    [PostgresFact]
+    public async Task SingleAdminScopeInspectsLiveGrantsWithoutProducingAnEnforcementReport()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var role = new PandaRole { Name = "admin", NormalizedName = "ADMIN" };
+        db.Roles.Add(role);
+        PandaUser Admin(string name)
+        {
+            var user = new PandaUser { Audience = AccountAudience.Platform, UserName = name,
+                NormalizedUserName = name.ToUpperInvariant(), Email = name + "@example.test",
+                NormalizedEmail = name.ToUpperInvariant() + "@EXAMPLE.TEST", EmailConfirmed = true };
+            db.Users.Add(user);
+            db.UserRoles.Add(new PandaUserRole { UserId = user.Id, RoleId = role.Id });
+            return user;
+        }
+        var owner = Admin("owner");
+        var seed = Admin("seed");
+        await db.SaveChangesAsync();
+        var current = new { issuer = ApplicationGrantAuditCommand.Issuer,
+            operators = new Dictionary<string, string> { [owner.Id] = "edit" } };
+        async Task<JsonElement> Inspect(object input, int expected, bool inspectSingle = true)
+        {
+            var output = new StringWriter();
+            Assert.Equal(expected, await ApplicationGrantAuditCommand.RunAsync(db.Database.GetConnectionString(),
+                new StringReader(JsonSerializer.Serialize(input)), output, inspectSingle: inspectSingle));
+            return JsonSerializer.Deserialize<JsonElement>(output.ToString());
+        }
+        var baseline = await Inspect(current, 2, false);
+        object Request(string phase) => new { baseline, current, owner = owner.Id, excluded = seed.Id, phase };
+        Assert.True((await Inspect(Request("before"), 0)).GetProperty("scopeMatches").GetBoolean());
+        var store = new ApplicationGrantStore(db, TimeProvider.System);
+        async Task Grant(string id, string app) =>
+            Assert.NotNull(await store.ChangeAsync(id, app, true, 0, "operator", default));
+        await Grant(owner.Id, ApplicationGrant.AccountAdmin);
+        await Inspect(Request("after"), 2);
+        await Grant(owner.Id, ApplicationGrant.IdentityAdmin);
+        var result = await Inspect(Request("after"), 0);
+        Assert.False(result.TryGetProperty("reconciled", out _));
+        Assert.False(result.TryGetProperty("differences", out _));
+        await Grant(seed.Id, ApplicationGrant.IdentityAdmin);
+        await Inspect(Request("after"), 2);
+    }
+
     [Fact]
     public void SingleAdminScopeRequiresExactlyTwoOwnerGrantsAndAnUntouchedExcludedSubject()
     {
