@@ -575,7 +575,8 @@ public sealed class AdminUsersController(
         CancellationToken ct)
     {
         var actorId = User.FindFirstValue(Claims.Subject) ?? "";
-        if (!MayManageGrants(actorId) || actorId == id) return StatusCode(StatusCodes.Status403Forbidden);
+        if (configuration?.GetValue<bool>("IdentityWorkspace:SingleAdminMigration") == true ||
+            !MayManageGrants(actorId) || actorId == id) return StatusCode(StatusCodes.Status403Forbidden);
         if (request?.ApplicationKey is not (ApplicationGrant.AccountAdmin or ApplicationGrant.IdentityAdmin or ApplicationGrant.CloudConsole or ApplicationGrant.PandaMadeAdmin) ||
             request.Enabled is not { } enabled || request.ExpectedVersion is not { } version || version < 0)
             return BadRequest();

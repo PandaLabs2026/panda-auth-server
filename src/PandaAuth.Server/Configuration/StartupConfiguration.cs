@@ -100,6 +100,8 @@ public static class StartupConfiguration
 
         var migration = config.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly");
         var actions = config.GetValue<bool>("IdentityWorkspace:GrantActionsOnly");
+        if (config.GetValue<bool>("IdentityWorkspace:SingleAdminMigration") && !migration)
+            throw new InvalidOperationException();
         if (migration && (actions || !unified || !AccountEmailLogin.Required(config, "panda-account-admin-web") ||
             enforce.GetValue<bool>(ApplicationGrant.AccountAdmin) || enforce.GetValue<bool>(ApplicationGrant.IdentityAdmin)))
             throw new InvalidOperationException();

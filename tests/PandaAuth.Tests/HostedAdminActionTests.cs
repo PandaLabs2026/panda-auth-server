@@ -158,6 +158,31 @@ public sealed class HostedAdminActionTests
     }
 
     [Fact]
+    public void SingleAdminTicketIsExclusiveAndBoundToTheCurrentOperator()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+        config["IdentityWorkspace:ActionChannelSecret"] = Secret;
+        config["IdentityWorkspace:GrantMigrationOnly"] = "true";
+        var tickets = new HostedAdminActionTickets(new EphemeralDataProtectionProvider(), config);
+        var session = Guid.NewGuid().ToString("N");
+        var bearer = new ClaimsPrincipal(new ClaimsIdentity(
+            [new("sub", "owner"), new(PandaAuthClaims.SsoSessionId, session)], "fixture"));
+        var request = new HostedAdminActionRequest(MfaOperations.AdminMigrateOwnGrants, "owner", null,
+            new string('A', 64), new string('b', 43));
+        Assert.Null(tickets.Freeze(bearer, request));
+        config["IdentityWorkspace:SingleAdminMigration"] = "true";
+        Assert.Null(tickets.Freeze(bearer, request with { TargetId = "other" }));
+        Assert.Null(tickets.Freeze(bearer, request with { Roles = ["admin"] }));
+        Assert.Null(tickets.Freeze(bearer, request with { Operation = MfaOperations.AdminRotateSecret }));
+        var action = Assert.IsType<HostedAdminAction>(tickets.Freeze(bearer, request));
+        var digest = new string('a', 64);
+        var ticket = tickets.Seal(action with { Id = Guid.NewGuid(), MigrationDigest = digest });
+        Assert.Equal(digest, tickets.ReadForWorkspace(bearer, ticket)?.MigrationDigest);
+        config["IdentityWorkspace:SingleAdminMigration"] = "false";
+        Assert.Null(tickets.ReadForWorkspace(bearer, ticket));
+    }
+
+    [Fact]
     public async Task RedeemOnlyOnceAndOnlyFromTheOriginalShell()
     {
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>

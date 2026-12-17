@@ -104,7 +104,15 @@ public sealed class SingleAdminTransactionTests
         var proofs = new MfaOperationGrantService(new MfaChallengeStore(db, clock),
             new TotpFactorService(db, protector, clock), db, users, hash, clock);
         var migration = new SingleAdminMigration(db, config, release, proofs, clock);
-        var proof = await migration.ConfirmAsync(actor, batch.ApprovedSha256, TestGrants.TotpCode(secret), password, default);
+        var digest = await migration.ReviewAsync(actor, default);
+        Assert.Equal(batch.ApprovedSha256, digest);
+        var action = new HostedAdminAction(Guid.NewGuid(), MfaOperations.AdminMigrateOwnGrants, owner.Id,
+            null, owner.Id, Guid.NewGuid().ToString("N"), new string('A', 64), new string('b', 43),
+            MigrationDigest: digest);
+        var stale = await migration.ConfirmAsync(action with { MigrationDigest = new string('0', 64) },
+            TestGrants.TotpCode(secret), password, default);
+        Assert.Null(stale.Issued);
+        var (proof, _) = await migration.ConfirmAsync(action, TestGrants.TotpCode(secret), password, default);
         Assert.NotNull(proof);
         Assert.Equal(!withdraw, await migration.ApplyAsync(actor, proof.GrantId, default));
         Assert.True(release.ObservedWrites);

@@ -14,7 +14,7 @@ public sealed record HostedAdminActionRequest(string Operation, string TargetId,
 
 internal sealed record HostedAdminAction(Guid Id, string Operation, string TargetId,
     string[]? Roles, string Actor, string LoginSession, string ShellSession, string ReturnState, string? GrantVersion = null,
-    AdminApplicationChange? Change = null)
+    AdminApplicationChange? Change = null, string? MigrationDigest = null)
 {
     public Dictionary<string, string?>? GrantParameters => Change is not null
         ? new()
@@ -41,6 +41,9 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
     {
         var migration = configuration.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly");
         var actions = configuration.GetValue<bool>("IdentityWorkspace:GrantActionsOnly");
+        if (configuration.GetValue<bool>("IdentityWorkspace:SingleAdminMigration"))
+            return migration && !actions && !WorkspaceEnabled && operation == MfaOperations.AdminMigrateOwnGrants;
+        if (operation == MfaOperations.AdminMigrateOwnGrants) return false;
         if (operation != MfaOperations.AdminSetApplicationGrant) return !migration && !actions;
         return migration != actions && actions == WorkspaceEnabled;
     }
@@ -73,7 +76,11 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
         if (!AllowedOperation(request.Operation)) return null;
         if (request.Operation != MfaOperations.AdminSetApplicationGrant && request.Change is not null) return null;
         string[]? roles = null;
-        if (request.Operation == MfaOperations.AdminUpdateRoles)
+        if (request.Operation == MfaOperations.AdminMigrateOwnGrants)
+        {
+            if (subject != request.TargetId || request.Roles is not null) return null;
+        }
+        else if (request.Operation == MfaOperations.AdminUpdateRoles)
         {
             if (request.Roles is not { Length: <= 32 } || request.Roles.Any(role =>
                 role is not { Length: > 0 and <= 120 } || role.Trim() != role

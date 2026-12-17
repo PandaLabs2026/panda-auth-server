@@ -45,6 +45,12 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         Response.Headers.CacheControl = "no-store";
         if (!tickets.AdmitWorkspace(HttpContext)) return NotFound();
         if (request is null || tickets.Freeze(User, request) is not { } action) return BadRequest();
+        if (action.Operation == MfaOperations.AdminMigrateOwnGrants)
+        {
+            var migration = HttpContext.RequestServices.GetRequiredService<SingleAdminMigration>();
+            if (await migration.ReviewAsync(User, ct) is not { } digest) return StatusCode(403);
+            action = action with { MigrationDigest = digest };
+        }
         var id = await challenges.CreateAsync(Prepared, action.Actor, [], TimeSpan.FromMinutes(5), ct);
         return Ok(new { ticket = tickets.Seal(action with { Id = id }) });
     }
@@ -61,6 +67,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             action.TargetId,
             action.Roles,
             action.Change,
+            action.MigrationDigest,
             passwordRequired = MfaOperations.RequiresPassword(action.Operation),
             csrf = antiforgery.GetAndStoreTokens(HttpContext).RequestToken,
         });
@@ -82,8 +89,11 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
 
         var prepared = await challenges.ConsumeAsync(action.Id, Prepared, action.Actor, ct);
         if (prepared is null) return StatusCode(409);
-        var (issued, error) = await grants.IssueAsync(action.Actor, action.Operation, action.TargetId,
-            action.GrantParameters, input.TotpCode, input.CurrentPassword, ct, action.GrantVersion);
+        var (issued, error) = action.Operation == MfaOperations.AdminMigrateOwnGrants
+            ? await HttpContext.RequestServices.GetRequiredService<SingleAdminMigration>()
+                .ConfirmAsync(action, input.TotpCode, input.CurrentPassword ?? "", ct)
+            : await grants.IssueAsync(action.Actor, action.Operation, action.TargetId,
+                action.GrantParameters, input.TotpCode, input.CurrentPassword, ct, action.GrantVersion);
         if (issued is null) return MfaOperationGrantGate.IssueError(error);
 
         var expiry = prepared.ExpiresAt < issued.ExpiresAt ? prepared.ExpiresAt : issued.ExpiresAt;
@@ -113,6 +123,12 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         var confirmed = await challenges.ConsumeAsync(request.Confirmation, Confirmed(action.Id), action.Actor, ct);
         if (confirmed is null || !Guid.TryParseExact(Encoding.ASCII.GetString(confirmed.Value), "N", out var grant))
             return StatusCode(409);
+        if (action.Operation == MfaOperations.AdminMigrateOwnGrants)
+        {
+            var migration = HttpContext.RequestServices.GetRequiredService<SingleAdminMigration>();
+            if (!await migration.ApplyAsync(User, grant, ct)) return StatusCode(409);
+            return Ok(new { actionId = action.Id, action.Operation, action.TargetId, migrated = true });
+        }
         return action.Operation == MfaOperations.AdminRotateSecret
             ? Ok(new { rotation = tickets.SealRotationGrant(action, grant), actionId = action.Id, action.Operation, action.TargetId })
             : Ok(new { grantId = grant, actionId = action.Id, action.Operation, action.TargetId, action.Roles, action.Change });

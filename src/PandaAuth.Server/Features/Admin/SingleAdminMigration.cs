@@ -31,6 +31,7 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
     private bool Eligible(ClaimsPrincipal actor, string owner) =>
         AdminApiAuthorization.HasResource(actor) && AdminApiAuthorization.HasValidMfa(actor) &&
         actor.FindFirstValue("sub") == owner &&
+        config.GetValue<bool>("IdentityWorkspace:SingleAdminMigration") &&
         config.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly") &&
         !config.GetValue<bool>("IdentityWorkspace:GrantActionsOnly") &&
         AdminUsersController.MayManageGrants(config, owner) &&
@@ -55,19 +56,27 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
             ApplicationGrantAuditCommand.Compare(subjects, operators), clock.GetUtcNow());
     }
 
-    internal async Task<MfaGrantIssued?> ConfirmAsync(ClaimsPrincipal actor, string reviewedSha256,
-        string totpCode, string currentPassword, CancellationToken ct)
+    internal async Task<string?> ReviewAsync(ClaimsPrincipal actor, CancellationToken ct)
     {
         if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null ||
-            await release.ReadApprovedAsync(ct) is not { } batch || batch.ApprovedSha256 != reviewedSha256 ||
+            await release.ReadApprovedAsync(ct) is not { } batch ||
             !Eligible(actor, batch.Owner) || !await CurrentActorAsync(actor, batch.Owner, ct)) return null;
-        await using (var tx = await db.Database.BeginTransactionAsync(ct))
-        {
-            if (await CheckAsync(batch, (NpgsqlTransaction)tx.GetDbTransaction(), ct) is null) return null;
-            await tx.CommitAsync(ct);
-        }
-        var result = await proofs.IssueMigrationAsync(batch.Owner, reviewedSha256, totpCode, currentPassword, ct);
-        return result.Issued;
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var scope = await CheckAsync(batch, (NpgsqlTransaction)tx.GetDbTransaction(), ct);
+        await tx.CommitAsync(ct);
+        return scope?.RequestSha256;
+    }
+
+    // Only after the issuer has verified the protected ticket, login session, CSRF and rate limits.
+    internal async Task<(MfaGrantIssued? Issued, MfaGrantIssueError Error)> ConfirmAsync(
+        HostedAdminAction action, string code, string password, CancellationToken ct)
+    {
+        if (action.Operation != MfaOperations.AdminMigrateOwnGrants || action.Actor != action.TargetId ||
+            action.MigrationDigest is not { Length: 64 } digest ||
+            await release.ReadApprovedAsync(ct) is not { } batch ||
+            batch.Owner != action.Actor || batch.ApprovedSha256 != digest)
+            return (null, MfaGrantIssueError.UnknownOperation);
+        return await proofs.IssueMigrationAsync(action.Actor, digest, code, password, ct);
     }
 
     internal async Task<bool> ApplyAsync(ClaimsPrincipal actor, Guid proof, CancellationToken ct)
