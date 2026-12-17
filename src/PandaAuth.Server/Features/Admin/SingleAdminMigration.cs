@@ -8,6 +8,7 @@ using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
+using PandaAuth.Shared;
 
 namespace PandaAuth.Server.Features.Admin;
 
