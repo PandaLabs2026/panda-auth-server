@@ -1,0 +1,121 @@
+using System.Security.Claims;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
+using Npgsql;
+using PandaAuth.Server.Configuration;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Server.Infrastructure.Security.Mfa;
+
+namespace PandaAuth.Server.Features.Admin;
+
+// Only a trusted release adapter may provide the approved request and the independently
+// measured deployment. No default adapter, HTTP model binding or fallback to request data.
+internal interface ISingleAdminRelease
+{
+    Task<SingleAdminBatch?> ReadApprovedAsync(CancellationToken ct);
+}
+
+internal sealed record SingleAdminBatch(string Owner, string Excluded, string ApprovedSha256,
+    SingleAdminMigrationRequest.Deployment Live, byte[] Request, byte[] Baseline, string CurrentOperatorsJson);
+
+internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration config,
+    ISingleAdminRelease release, MfaOperationGrantService proofs, TimeProvider clock)
+{
+    private const string Completed = "application.migration.completed";
+    private static readonly string[] Applications = [ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin];
+
+    private bool Eligible(ClaimsPrincipal actor, string owner) =>
+        AdminApiAuthorization.HasResource(actor) && AdminApiAuthorization.HasValidMfa(actor) &&
+        actor.FindFirstValue("sub") == owner &&
+        config.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly") &&
+        !config.GetValue<bool>("IdentityWorkspace:GrantActionsOnly") &&
+        AdminUsersController.MayManageGrants(config, owner) &&
+        Applications.All(app => AdminUsersController.CanChangeGrant(config, actor, owner, app, true, 0));
+
+    private async Task<bool> CurrentActorAsync(ClaimsPrincipal actor, string owner, CancellationToken ct)
+    {
+        var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == owner, ct);
+        return user is { Status: UserStatus.Active, Audience: AccountAudience.Platform, EmailConfirmed: true,
+                EmailActivationPending: false } && AccountSecurityVersion.Matches(actor, user) &&
+            AccountAdmission.MatchesPlatformVersion(user, actor);
+    }
+
+    private async Task<SingleAdminMigrationRequest.Scope?> CheckAsync(SingleAdminBatch batch,
+        NpgsqlTransaction transaction, CancellationToken ct)
+    {
+        var operators = ApplicationGrantAuditCommand.Operators(batch.CurrentOperatorsJson);
+        var subjects = await ApplicationGrantAuditCommand.ReadSubjectsAsync(
+            (NpgsqlConnection)db.Database.GetDbConnection(), transaction, ct);
+        return SingleAdminMigrationRequest.Match(batch.Request, batch.ApprovedSha256, batch.Live,
+            batch.Baseline, batch.Owner, batch.Excluded, subjects.Count,
+            ApplicationGrantAuditCommand.Compare(subjects, operators), clock.GetUtcNow());
+    }
+
+    internal async Task<MfaGrantIssued?> ConfirmAsync(ClaimsPrincipal actor, string reviewedSha256,
+        string totpCode, string currentPassword, CancellationToken ct)
+    {
+        if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null ||
+            await release.ReadApprovedAsync(ct) is not { } batch || batch.ApprovedSha256 != reviewedSha256 ||
+            !Eligible(actor, batch.Owner) || !await CurrentActorAsync(actor, batch.Owner, ct)) return null;
+        await using (var tx = await db.Database.BeginTransactionAsync(ct))
+        {
+            if (await CheckAsync(batch, (NpgsqlTransaction)tx.GetDbTransaction(), ct) is null) return null;
+            await tx.CommitAsync(ct);
+        }
+        var result = await proofs.IssueMigrationAsync(batch.Owner, reviewedSha256, totpCode, currentPassword, ct);
+        return result.Issued;
+    }
+
+    internal async Task<bool> ApplyAsync(ClaimsPrincipal actor, Guid proof, CancellationToken ct)
+    {
+        if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null ||
+            db.ChangeTracker.HasChanges() || proof == Guid.Empty ||
+            await release.ReadApprovedAsync(ct) is not { } batch || !Eligible(actor, batch.Owner)) return false;
+
+        // Consume before the grant transaction so rollback cannot restore the operation proof.
+        var parameters = new Dictionary<string, string?> { ["requestSha256"] = batch.ApprovedSha256 };
+        if (!await proofs.ConsumeAsync(batch.Owner, proof, MfaOperations.AdminMigrateOwnGrants,
+                batch.Owner, parameters, ct, actor)) return false;
+
+        await using var tx = await AccountSecurityTransaction.BeginAsync(db, ct);
+        await db.Database.ExecuteSqlRawAsync(
+            "SELECT pg_advisory_xact_lock(hashtext('account-single-admin-migration'))", ct);
+        foreach (var id in new[] { batch.Owner, batch.Excluded }.Order(StringComparer.Ordinal))
+            await AccountSecurityTransaction.LockUserAsync(db, id, ct);
+        if (!await CurrentActorAsync(actor, batch.Owner, ct) ||
+            await release.ReadApprovedAsync(ct) is not { } current ||
+            current.ApprovedSha256 != batch.ApprovedSha256 || current.Owner != batch.Owner ||
+            current.Excluded != batch.Excluded || !Eligible(actor, current.Owner)) return false;
+
+        var transaction = (NpgsqlTransaction)db.Database.CurrentTransaction!.GetDbTransaction();
+        var scope = await CheckAsync(current, transaction, ct);
+        if (scope is null || await db.SecurityEvents.AsNoTracking().AnyAsync(e =>
+                e.EventType == Completed && e.CorrelationId == scope.RequestId, ct)) return false;
+        var now = clock.GetUtcNow();
+        if (now.ToUnixTimeSeconds() >= scope.ExpiresAt) return false;
+        foreach (var application in Applications)
+        {
+            var grant = new ApplicationGrant { UserId = current.Owner, ApplicationKey = application };
+            grant.Change(true, current.Owner, now);
+            db.ApplicationGrants.Add(grant);
+            Audit("application.granted", "application", application,
+                new { grant.Version, grant.Enabled, scope.RequestSha256 });
+        }
+        Audit(Completed, "migration", scope.RequestId, new { scope.RequestSha256, applications = Applications });
+        await db.SaveChangesAsync(ct);
+        if (clock.GetUtcNow().ToUnixTimeSeconds() >= scope.ExpiresAt) return false;
+        await tx.CommitAsync(ct);
+        return true;
+
+        void Audit(string eventType, string kind, string target, object metadata) =>
+            db.SecurityEvents.Add(new SecurityEvent
+            {
+                EventType = eventType, UserId = current.Owner, ActorUserId = current.Owner,
+                TargetType = kind, TargetId = target, CreatedAt = now, CorrelationId = scope.RequestId,
+                Metadata = JsonSerializer.Serialize(metadata)
+            });
+    }
+}

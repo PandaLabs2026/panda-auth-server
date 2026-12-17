@@ -268,6 +268,33 @@ internal static class ApplicationGrantAuditCommand
         return accounts > 0 && review == 0 && (baseline is null || reconciled) ? 0 : 2;
     }
 
+    internal static async Task<List<Subject>> ReadSubjectsAsync(NpgsqlConnection connection,
+        NpgsqlTransaction tx, CancellationToken ct)
+    {
+        await using var query = new NpgsqlCommand("""
+            SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending", u."Audience" = $2,
+                EXISTS (SELECT 1 FROM panda_user_roles ur JOIN panda_roles r ON r."Id" = ur."RoleId"
+                        WHERE ur."UserId" = u."Id" AND r."NormalizedName" = $3),
+                b."Version", COALESCE(b."Enabled", false), i."Version", COALESCE(i."Enabled", false),
+                u."Email", u."NormalizedEmail"
+            FROM panda_users u
+            LEFT JOIN panda_application_grants b ON b."UserId" = u."Id" AND b."ApplicationKey" = $4
+            LEFT JOIN panda_application_grants i ON i."UserId" = u."Id" AND i."ApplicationKey" = $5
+            """, connection, tx);
+        query.Parameters.AddWithValue((int)UserStatus.Active);
+        query.Parameters.AddWithValue((int)AccountAudience.Platform);
+        query.Parameters.AddWithValue(PandaAuthRoles.Admin.ToUpperInvariant());
+        query.Parameters.AddWithValue(ApplicationGrant.AccountAdmin);
+        query.Parameters.AddWithValue(ApplicationGrant.IdentityAdmin);
+        await using var reader = await query.ExecuteReaderAsync(ct);
+        var users = new List<Subject>();
+        while (await reader.ReadAsync(ct))
+            users.Add(new(reader.GetString(0), Eligible(reader), reader.GetBoolean(2), reader.GetBoolean(3),
+                reader.IsDBNull(4) ? null : reader.GetInt64(4), reader.GetBoolean(5),
+                reader.IsDBNull(6) ? null : reader.GetInt64(6), reader.GetBoolean(7)));
+        return users;
+    }
+
     internal static async Task<int> RunAsync(string? connectionString, TextReader input, TextWriter output,
         bool verify = false, bool inspectSingle = false)
     {
@@ -293,27 +320,7 @@ internal static class ApplicationGrantAuditCommand
                 return await PandaMadeAsync(connection, tx, snapshot, verify ? root.GetProperty("baseline") : null, output);
             if (product)
                 return await ConsoleAsync(connection, tx, snapshot, verify ? root.GetProperty("baseline") : null, output);
-            await using var query = new NpgsqlCommand("""
-                SELECT u."Id", u."Status" = $1 AND u."EmailConfirmed" AND NOT u."EmailActivationPending", u."Audience" = $2,
-                    EXISTS (SELECT 1 FROM panda_user_roles ur JOIN panda_roles r ON r."Id" = ur."RoleId"
-                            WHERE ur."UserId" = u."Id" AND r."NormalizedName" = $3),
-                    b."Version", COALESCE(b."Enabled", false), i."Version", COALESCE(i."Enabled", false),
-                    u."Email", u."NormalizedEmail"
-                FROM panda_users u
-                LEFT JOIN panda_application_grants b ON b."UserId" = u."Id" AND b."ApplicationKey" = $4
-                LEFT JOIN panda_application_grants i ON i."UserId" = u."Id" AND i."ApplicationKey" = $5
-                """, connection, tx);
-            query.Parameters.AddWithValue((int)UserStatus.Active);
-            query.Parameters.AddWithValue((int)AccountAudience.Platform);
-            query.Parameters.AddWithValue(PandaAuthRoles.Admin.ToUpperInvariant());
-            query.Parameters.AddWithValue(ApplicationGrant.AccountAdmin);
-            query.Parameters.AddWithValue(ApplicationGrant.IdentityAdmin);
-            await using var reader = await query.ExecuteReaderAsync();
-            var users = new List<Subject>();
-            while (await reader.ReadAsync())
-                users.Add(new(reader.GetString(0), Eligible(reader), reader.GetBoolean(2), reader.GetBoolean(3),
-                    reader.IsDBNull(4) ? null : reader.GetInt64(4), reader.GetBoolean(5),
-                    reader.IsDBNull(6) ? null : reader.GetInt64(6), reader.GetBoolean(7)));
+            var users = await ReadSubjectsAsync(connection, tx, CancellationToken.None);
             var differences = Compare(users, operators!);
             if (inspectSingle)
             {
