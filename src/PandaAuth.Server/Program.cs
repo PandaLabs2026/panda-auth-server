@@ -259,6 +259,8 @@ static async Task RunServerAsync(string[] args)
     builder.Services.AddSingleton(authOptions.TenantRouting);
     builder.Services.AddScoped<AccountAdmission>();
     builder.Services.AddScoped<ApplicationGrantStore>();
+    builder.Services.AddScoped<ISingleAdminRelease, SingleAdminRelease>();
+    builder.Services.AddScoped<SingleAdminMigration>();
     builder.Services.AddScoped<ApplicationGrantValidation>();
     var nativeLogin = isMigrateCommand ? null : NativeLoginRoute.ReadSettings(builder.Configuration, builder.Environment, authOptions.TenantRouting);
     if (!isMigrateCommand &&

@@ -12,7 +12,7 @@ using PandaAuth.Server.Infrastructure.Security.Mfa;
 namespace PandaAuth.Server.Features.Admin;
 
 // Only a trusted release adapter may provide the approved request and the independently
-// measured deployment. No default adapter, HTTP model binding or fallback to request data.
+// measured deployment. No HTTP model binding or fallback to request data.
 internal interface ISingleAdminRelease
 {
     Task<SingleAdminBatch?> ReadApprovedAsync(CancellationToken ct);
@@ -106,7 +106,13 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
         }
         Audit(Completed, "migration", scope.RequestId, new { scope.RequestSha256, applications = Applications });
         await db.SaveChangesAsync(ct);
-        if (clock.GetUtcNow().ToUnixTimeSeconds() >= scope.ExpiresAt) return false;
+        if (await release.ReadApprovedAsync(ct) is not { } final ||
+            final.ApprovedSha256 != scope.RequestSha256 || final.Live != current.Live ||
+            final.Owner != current.Owner || final.Excluded != current.Excluded ||
+            final.CurrentOperatorsJson != current.CurrentOperatorsJson ||
+            !final.Baseline.AsSpan().SequenceEqual(current.Baseline) ||
+            !Eligible(actor, current.Owner) || clock.GetUtcNow().ToUnixTimeSeconds() >= scope.ExpiresAt)
+            return false;
         await tx.CommitAsync(ct);
         return true;
 
