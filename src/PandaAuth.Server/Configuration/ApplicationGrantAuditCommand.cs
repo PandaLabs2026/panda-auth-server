@@ -82,6 +82,12 @@ internal static class ApplicationGrantAuditCommand
             "after" => true,
             _ => throw new InvalidDataException()
         };
+        return SingleAdminMatches(baseline, owner, excluded, applied, accounts, current);
+    }
+
+    internal static bool SingleAdminMatches(JsonElement baseline, string? owner, string? excluded,
+        bool applied, int accounts, List<Difference> current)
+    {
         if (string.IsNullOrWhiteSpace(owner) || string.IsNullOrWhiteSpace(excluded) || owner == excluded ||
             accounts < 2 || baseline.EnumerateObject().Count() != 4 ||
             baseline.GetProperty("issuer").GetString() != Issuer ||
