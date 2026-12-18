@@ -27,6 +27,23 @@ public class AccountLandingTests
     private const string CorrectPassword = "Strong!Pass123";
     private static readonly byte[] TotpKey = Convert.FromBase64String("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("https://evil.example/callback")]
+    [InlineData("/public/me/")]
+    [InlineData("/me/")]
+    public async Task IssuerLanding_UsesFixedAccountOrigin(string? returnUrl)
+    {
+        using var provider = TestUserStoreHost.Create();
+        var controller = Controller(provider);
+        controller.Request.Host = new HostString("auth.pandacloud.cc");
+        controller.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, "landing-user")], LoginSessionService.Scheme));
+
+        var result = Assert.IsType<RedirectResult>(await controller.Login(returnUrl));
+        Assert.Equal("https://account.pandacloud.cc/me/", result.Url);
+    }
+
     [Fact]
     public async Task DirectLogin_WithoutReturnUrl_LandsOnMe()
     {

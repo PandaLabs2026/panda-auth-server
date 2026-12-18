@@ -70,7 +70,7 @@ public sealed class LoginMfaChallengeController(
             return await ChallengeViewAsync(user.Id, returnUrl, "验证码错误、已过期或已被使用。");
         }
         await CompleteChallengeAsync(user, challenge, MfaClaimTypes.Totp, cancellationToken);
-        return LocalRedirect(SafeReturnUrl(returnUrl));
+        return BrowserLogin.Complete(this, returnUrl);
     }
 
     /// <summary>恢复码挑战：单次消费，成功即签入（amr=recovery_code）；Passkey 退役后的存量账号自救通道。</summary>
@@ -100,7 +100,7 @@ public sealed class LoginMfaChallengeController(
             return await ChallengeViewAsync(user.Id, returnUrl, "恢复码无效或已使用。");
         }
         await CompleteChallengeAsync(user, challenge, MfaClaimTypes.RecoveryCode, cancellationToken);
-        return LocalRedirect(SafeReturnUrl(returnUrl));
+        return BrowserLogin.Complete(this, returnUrl);
     }
 
     /// <summary>从 pending 挑战 cookie 解析用户：cookie 无效/过期、用户不存在、非活跃或安全戳已变都视为挑战失效。</summary>

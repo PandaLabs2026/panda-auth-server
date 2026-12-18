@@ -59,14 +59,8 @@ public sealed class AccountController(
 
     private IActionResult LoginPage(string? returnUrl, bool authenticated, AccountAudience audience, string? continuation = null)
     {
-        // 已认证用户访问登录页：继续本地 returnUrl（SSO 授权续走）或落到账户中心 /me/。
-        // auth 源根路径被 Caddy 指回 /account/login——无此重定向会让「登录成功」的用户
-        // 落到 / 后又被弹回登录表单，形成死循环。
         if (authenticated)
-        {
-            return LocalRedirect(Url.IsLocalUrl(returnUrl) ? returnUrl!
-                : audience == AccountAudience.Public ? "/public/me/" : "/me/");
-        }
+            return BrowserLogin.Complete(this, returnUrl);
 
         // 自助重置/改密（CredentialController）完成后跳转回来时带一次性提示。
         if (TempData["Notice"] is string notice)
@@ -250,12 +244,10 @@ public sealed class AccountController(
 
         await signInManager.SignInAsync(HttpContext, verifiedUser, isPersistent: false, audience, useEmail);
         if (decision is not null) await decision.CommitAsync(cancellationToken);
-        return LocalRedirect(SafeReturnUrl(model.ReturnUrl));
+        return BrowserLogin.Complete(this, model.ReturnUrl);
 
-        // returnUrl 无效/缺失时，MFA 挑战完成后的落点须与直登成功一致（/me/）：
-        // 挑战页与断言端各自兜底，旧值 / 是公网形态下的死胡同（根路径被网关指回登录页）。
         string SafeReturnUrl(string? returnUrl)
-            => Url.IsLocalUrl(returnUrl) ? returnUrl! : audience == AccountAudience.Public ? "/public/me/" : "/me/";
+            => Url.IsLocalUrl(returnUrl) ? returnUrl! : "/me/";
 
         IActionResult ViewWithError(string message, int? statusCode = null)
         {
