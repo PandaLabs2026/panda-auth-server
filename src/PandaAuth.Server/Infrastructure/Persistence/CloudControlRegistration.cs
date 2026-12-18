@@ -35,13 +35,20 @@ internal static class CloudControlRegistration
             throw new InvalidOperationException("CLOUD_CONTROL_ISSUER_INVALID");
     }
 
-    internal static async Task ApplyOnlyAsync(IServiceProvider services,AuthOptions options)
+    internal static async Task<(int Scopes, int Permissions)> ApplyOnlyAsync(IServiceProvider services,
+        AuthOptions options, bool audit = false, ConsoleBatch? batch = null)
     {
         Validate(options);
         if(!options.CloudControl.Enabled)throw new InvalidOperationException("CLOUD_CONTROL_REGISTRATION_CLOSED");
         var db=services.GetRequiredService<PandaAuthDbContext>();
         if(!db.Database.IsRelational())throw new InvalidOperationException("CLOUD_CONTROL_RELATIONAL_REQUIRED");
         await using var transaction=await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+        if (audit)
+            await db.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY");
+        if (batch != null)
+            await db.Database.ExecuteSqlRawAsync("""
+                LOCK TABLE public."OpenIddictApplications", public."OpenIddictScopes" IN SHARE ROW EXCLUSIVE MODE NOWAIT
+                """);
         var apps=services.GetRequiredService<IOpenIddictApplicationManager>();
         var scopes=services.GetRequiredService<IOpenIddictScopeManager>();
         var api=await apps.FindByClientIdAsync(FirstPartyClients.FleetApi)
@@ -101,6 +108,22 @@ internal static class CloudControlRegistration
             else if(!(await scopes.GetResourcesAsync(scope)).ToHashSet(StringComparer.Ordinal).SetEquals([CloudControlScopes.Audience]))
                 throw new InvalidOperationException("CLOUD_CONTROL_SCOPE_RESOURCE_DRIFT");
         }
+        ConsoleBatch.State? before = null;
+        if (audit || batch != null)
+        {
+            if (!consoleOnly) throw new InvalidOperationException();
+            var current = permissions[FirstPartyClients.CloudConsoleWeb];
+            var absent = scopeNames.Where(name => !current.Contains(Permissions.Prefixes.Scope + name)).ToArray();
+            if (audit) return (scopeNames.Count - missing.Count, scopeNames.Count - absent.Length);
+            before = await ConsoleBatch.Capture(db, missing.ToArray(), absent, exact: batch!.Recovery != null);
+            if (batch!.Recovery is { } receipt)
+            {
+                await batch.RestoreAsync(db, before, apps, clients[FirstPartyClients.CloudConsoleWeb], scopes, scopeNames);
+                await transaction.CommitAsync();
+                return (scopeNames.Count - receipt.Before.MissingScopes.Length,
+                    scopeNames.Count - receipt.Before.MissingPermissions.Length);
+            }
+        }
         foreach(var name in missing)
             await scopes.CreateAsync(new OpenIddictScopeDescriptor {Name=name,Resources={CloudControlScopes.Audience}});
         foreach(var (id,additions) in profiles)
@@ -112,6 +135,9 @@ internal static class CloudControlRegistration
             // Populate back into the existing entity; never hash a stored credential as plaintext.
             await apps.PopulateAsync(clients[id],descriptor);await apps.UpdateAsync(clients[id]);
         }
+        if (batch != null)
+            batch.Seal(before!, await ConsoleBatch.Capture(db, [], [], exact: true));
         await transaction.CommitAsync();
+        return (scopeNames.Count, scopeNames.Count);
     }
 }
