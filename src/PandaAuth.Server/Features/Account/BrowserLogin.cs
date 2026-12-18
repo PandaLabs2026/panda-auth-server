@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Mvc;
 using PandaAuth.Server.Infrastructure.Security;
 
 namespace PandaAuth.Server.Features.Account;
@@ -7,6 +8,20 @@ public static class BrowserLogin
 {
     public static bool IsAccount(HttpRequest request) =>
         request.IsHttps && request.Host.Equals(new HostString("account.pandacloud.cc"));
+
+    // Keep challenge state local. Only the final landing may leave the issuer,
+    // and its destination is fixed independently of request data.
+    internal static IActionResult Complete(Controller controller, string? returnUrl)
+    {
+        var local = controller.Url.IsLocalUrl(returnUrl) ? returnUrl! : "/me/";
+        if (local is "/me" or "/me/" or "/public/me" or "/public/me/")
+        {
+            if (controller.Request.Host.Host.Equals("auth.pandacloud.cc", StringComparison.OrdinalIgnoreCase))
+                return controller.Redirect("https://account.pandacloud.cc/me/");
+            return controller.LocalRedirect("/me/");
+        }
+        return controller.LocalRedirect(local);
+    }
 
     // A direct link carries no verified client. Never infer it from flow or returnUrl.
     internal static bool RequiresAccountEmail(HttpRequest request, IConfiguration? config) =>

@@ -96,7 +96,7 @@ public sealed class TenantTotpEnrollmentController(
         await transaction.CommitAsync(cancellationToken);
         await sessions.SignInWithMfaAsync(HttpContext, pending.User, MfaClaimTypes.Totp, pending.Audience, pending.EmailLogin);
         challenges.Clear(HttpContext);
-        return LocalRedirect(pending.ReturnUrl);
+        return BrowserLogin.Complete(this, pending.ReturnUrl);
     }
 
     private async Task<(PandaUser User, string ReturnUrl, AccountAudience Audience, bool EmailLogin)?> ResolveAsync(CancellationToken cancellationToken, bool lockForWrite = false)
