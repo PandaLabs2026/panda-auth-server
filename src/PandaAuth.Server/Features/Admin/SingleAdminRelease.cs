@@ -8,7 +8,7 @@ namespace PandaAuth.Server.Features.Admin;
 // Publisher-owned read-only directories. No path or approval is accepted from an HTTP request.
 // The publisher must refresh the live measurement under the release locks, independently
 // of the request. An old container, an absent approval or a stopped publisher fails closed.
-internal sealed class SingleAdminRelease(IConfiguration config, TimeProvider clock) : ISingleAdminRelease
+internal sealed class SingleAdminRelease(IConfiguration config, TimeProvider clock, ILogger<SingleAdminRelease> logger) : ISingleAdminRelease
 {
     private const string ApprovalRoot = "/run/panda-auth/single-admin-approval";
     private const string RuntimeRoot = "/run/panda-auth/single-admin-runtime";
@@ -42,50 +42,66 @@ internal sealed class SingleAdminRelease(IConfiguration config, TimeProvider clo
         return bytes;
     }
 
+    internal enum Failure { None, Configuration, Mount, File, Approval, Reference, Measurement, Stale, Expired, Operators, Format }
+
+    private SingleAdminBatch? Reject(Failure reason)
+    {
+        logger.LogWarning("Single admin release rejected at {Stage}", reason);
+        return null;
+    }
+
     public async Task<SingleAdminBatch?> ReadApprovedAsync(CancellationToken ct)
     {
         if (!OperatingSystem.IsLinux() || config["Auth:Issuer"] != ApplicationGrantAuditCommand.Issuer ||
-            !config.GetValue<bool>("IdentityWorkspace:SingleAdminMigration")) return null;
+            !config.GetValue<bool>("IdentityWorkspace:SingleAdminMigration")) return Reject(Failure.Configuration);
         try
         {
-            if (!ReadOnlyMount(ApprovalRoot) || !ReadOnlyMount(RuntimeRoot)) return null;
+            if (!ReadOnlyMount(ApprovalRoot) || !ReadOnlyMount(RuntimeRoot)) return Reject(Failure.Mount);
             var request = await ReadAsync(RuntimeRoot, "request.json", 4096, ct);
             var baseline = await ReadAsync(RuntimeRoot, "baseline.json", 65536, ct);
             var measurement = await ReadAsync(RuntimeRoot, "measurement.json", 65536, ct);
             var approval = await ReadAsync(ApprovalRoot, "approval.json", 1024, ct);
-            return Bind(approval, measurement, request, baseline, clock.GetUtcNow());
+            var batch = Bind(approval, measurement, request, baseline, clock.GetUtcNow(), out var failure);
+            return batch ?? Reject(failure);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
-            return null;
+            return Reject(Failure.File);
         }
     }
 
     internal static SingleAdminBatch? Bind(byte[] approval, byte[] measurement, byte[] request,
-        byte[] baseline, DateTimeOffset now)
+        byte[] baseline, DateTimeOffset now, out Failure failure)
     {
         try
         {
+            failure = Failure.Approval;
             var pin = JsonSerializer.Deserialize<Approval>(approval, Options);
             if (pin is not { Status: "approved" } ||
                 pin.RequestDigest != Convert.ToHexStringLower(SHA256.HashData(request))) return null;
+            failure = Failure.Reference;
             using var document = JsonDocument.Parse(request, new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = document.RootElement;
             if (root.GetProperty("purpose").GetString() != "account-single-admin-migration-request" ||
                 root.GetProperty("requestId").GetString() is not { Length: 32 } id ||
                 id.Any(c => !char.IsAsciiHexDigitLower(c)) ||
                 pin.AuthorizationRef != "auth-aliyun-single-admin:" + id) return null;
+            failure = Failure.Measurement;
             var live = JsonSerializer.Deserialize<Measurement>(measurement, Options);
             var time = now.ToUnixTimeSeconds();
-            if (live is not { MachineId: "aliyun-sh-01", Instance: "fleet" } ||
-                live.ObservedAt > time || live.ObservedAt < time - 60 ||
-                live.ObservedAt < root.GetProperty("issuedAt").GetInt64() ||
-                time >= root.GetProperty("expiresAt").GetInt64() ||
-                string.IsNullOrWhiteSpace(live.Owner) || string.IsNullOrWhiteSpace(live.Excluded) ||
+            if (live is not { MachineId: "aliyun-sh-01", Instance: "fleet" }) return null;
+            failure = Failure.Stale;
+            if (live.ObservedAt > time || live.ObservedAt < time - 60 ||
+                live.ObservedAt < root.GetProperty("issuedAt").GetInt64()) return null;
+            failure = Failure.Expired;
+            if (time >= root.GetProperty("expiresAt").GetInt64()) return null;
+            failure = Failure.Operators;
+            if (string.IsNullOrWhiteSpace(live.Owner) || string.IsNullOrWhiteSpace(live.Excluded) ||
                 live.Owner == live.Excluded || live.Operators.ValueKind != JsonValueKind.Object) return null;
             var operators = live.Operators.GetRawText();
             var map = ApplicationGrantAuditCommand.Operators(operators);
             if (map.Count != 1 || !map.ContainsKey(live.Owner)) return null;
+            failure = Failure.None;
             return new(live.Owner, live.Excluded, pin.RequestDigest,
                 new("aliyun-fleet", ApplicationGrantAuditCommand.Issuer, live.ArtifactSha256, live.ConfigSha256),
                 request, baseline, operators);
@@ -93,6 +109,7 @@ internal sealed class SingleAdminRelease(IConfiguration config, TimeProvider clo
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException
             or InvalidDataException or FormatException or ArgumentException)
         {
+            failure = Failure.Format;
             return null;
         }
     }

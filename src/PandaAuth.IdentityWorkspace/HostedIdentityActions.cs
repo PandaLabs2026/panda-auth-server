@@ -11,7 +11,7 @@ using Microsoft.Extensions.Caching.Memory;
 namespace PandaAuth.IdentityWorkspace;
 
 internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountShell shell,
-    IMemoryCache pending, IHttpClientFactory clients)
+    IMemoryCache pending, IHttpClientFactory clients, ILogger<HostedIdentityActions> logger)
 {
     private const string MigrateOwn = "admin.users.migrate-approved-grants";
     private const string SetGrant = "admin.users.set-application-grant";
@@ -57,9 +57,17 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
 
     public async Task<IResult> PrepareGrantAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
     {
-        if (!await ValidPostAsync(context, csrf)) return Results.StatusCode(403);
+        if (!await ValidPostAsync(context, csrf))
+        {
+            if (settings.SingleAdminMigration) logger.LogWarning("Single admin preparation rejected at request validation");
+            return Results.StatusCode(403);
+        }
         var current = await ActiveAsync(context, identity);
-        if (current.Binding is not { } binding) return Results.StatusCode(current.Status);
+        if (current.Binding is not { } binding)
+        {
+            if (settings.SingleAdminMigration) logger.LogWarning("Single admin preparation rejected at shell binding");
+            return Results.StatusCode(current.Status);
+        }
         if (settings.SingleAdminMigration)
         {
             var command = await ReadAsync<JsonElement>(context.Request, context.RequestAborted);
@@ -98,7 +106,12 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         var state = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
         using var response = await SendAsync(context, HttpMethod.Post, PreparePath, identity,
             new { Operation = operation, TargetId = target, Roles = roles, Change = change, ShellSession = binding.Session, ReturnState = state });
-        if (response.StatusCode != HttpStatusCode.OK) return BackendStatus(response);
+        if (response.StatusCode != HttpStatusCode.OK)
+        {
+            if (operation == MigrateOwn)
+                logger.LogWarning("Single admin preparation rejected by issuer with status {Status}", (int)response.StatusCode);
+            return BackendStatus(response);
+        }
         var prepared = await ReadAsync<Prepared>(response.Content, context.RequestAborted);
         if (prepared?.Ticket is not { Length: > 0 and <= 16384 } ticket || !ticket.All(IsUrlCharacter))
             return Results.StatusCode(503);
