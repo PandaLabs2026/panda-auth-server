@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="PandaAuth.Tests" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" />
     <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <ProjectReference Include="../../../panda-auth-share/src/PandaAuth.Shared/PandaAuth.Shared.csproj" />

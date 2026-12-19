@@ -162,6 +162,7 @@ app.MapGet(root + "/challenge", async (HttpContext context, AccountShell shell) 
 {
     var lookup = await shell.ReadAsync(context);
     if (lookup.Binding is not { } binding) return Results.StatusCode(lookup.Status);
+    await AccountShell.DiscardMismatchedTicketAsync(context, cookieScheme, binding);
     var section = context.Request.Query["section"];
     var landing = section.Count == 1 && section[0] is "users" or "roles" or "clients" or "audit"
         ? section[0] : "users";
