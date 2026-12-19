@@ -23,7 +23,7 @@ internal sealed record SingleAdminBatch(string Owner, string Excluded, string Ap
     SingleAdminMigrationRequest.Deployment Live, byte[] Request, byte[] Baseline, string CurrentOperatorsJson);
 
 internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration config,
-    ISingleAdminRelease release, MfaOperationGrantService proofs, TimeProvider clock)
+    ISingleAdminRelease release, MfaOperationGrantService proofs, TimeProvider clock, ILogger<SingleAdminMigration>? logger = null)
 {
     private const string Completed = "application.migration.completed";
     private static readonly string[] Applications = [ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin];
@@ -58,12 +58,22 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
 
     internal async Task<string?> ReviewAsync(ClaimsPrincipal actor, CancellationToken ct)
     {
-        if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null ||
-            await release.ReadApprovedAsync(ct) is not { } batch ||
-            !Eligible(actor, batch.Owner) || !await CurrentActorAsync(actor, batch.Owner, ct)) return null;
+        if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null) return null;
+        if (await release.ReadApprovedAsync(ct) is not { } batch) return null;
+        if (!Eligible(actor, batch.Owner))
+        {
+            logger?.LogWarning("Single admin review rejected at eligibility check");
+            return null;
+        }
+        if (!await CurrentActorAsync(actor, batch.Owner, ct))
+        {
+            logger?.LogWarning("Single admin review rejected at current actor check");
+            return null;
+        }
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         var scope = await CheckAsync(batch, (NpgsqlTransaction)tx.GetDbTransaction(), ct);
         await tx.CommitAsync(ct);
+        if (scope is null) logger?.LogWarning("Single admin review rejected at scope check");
         return scope?.RequestSha256;
     }
 
