@@ -19,7 +19,7 @@ namespace PandaAuth.Tests;
 
 public sealed class SingleAdminTransactionTests
 {
-    private sealed class Release(PandaAuthDbContext db, SingleAdminBatch batch, bool withdraw) : ISingleAdminRelease
+    private sealed class Release(PandaAuthDbContext db, SingleAdminBatch? batch, bool withdraw) : ISingleAdminRelease
     {
         public bool ObservedWrites { get; private set; }
         public async Task<SingleAdminBatch?> ReadApprovedAsync(CancellationToken ct)
@@ -29,17 +29,34 @@ public sealed class SingleAdminTransactionTests
         }
     }
 
+    public enum FinalApproval
+    {
+        Matches,
+        Missing,
+        DifferentRequest,
+        ProofExpired,
+        WithdrawnBeforeCommit
+    }
+
+    private sealed class TestClock(DateTimeOffset current) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => current;
+        public void Advance(TimeSpan elapsed) => current += elapsed;
+    }
+
     [PostgresTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ApprovalWithdrawalBeforeCommitRollsBackBothGrantsAndAudit(bool withdraw)
+    [InlineData(FinalApproval.Matches)]
+    [InlineData(FinalApproval.Missing)]
+    [InlineData(FinalApproval.DifferentRequest)]
+    [InlineData(FinalApproval.ProofExpired)]
+    [InlineData(FinalApproval.WithdrawnBeforeCommit)]
+    public async Task PersistedProofRequiresFreshMatchingApprovalInAnIndependentWriteScope(FinalApproval finalApproval)
     {
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
         await using var scope = fixture.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
-        var clock = TimeProvider.System;
+        var clock = new TestClock(DateTimeOffset.UtcNow);
         var hash = new Argon2idPasswordHasher();
-        var users = new UserService(db, hash, clock);
         const string password = "Strong!Pass123";
         var role = new PandaRole { Name = PandaAuthRoles.Admin, NormalizedName = "ADMIN" };
         db.Roles.Add(role);
@@ -84,30 +101,56 @@ public sealed class SingleAdminTransactionTests
 
         var batch = await CreateBatchAsync(db, owner.Id, seed.Id, now);
         var requestId = JsonSerializer.Deserialize<JsonElement>(batch.Request).GetProperty("requestId").GetString();
-        var release = new Release(db, batch, withdraw);
-        var proofs = new MfaOperationGrantService(new MfaChallengeStore(db, clock),
-            new TotpFactorService(db, protector, clock), db, users, hash, clock);
-        var migration = new SingleAdminMigration(db, config, release, proofs, clock);
-        var digest = await migration.ReviewAsync(actor, default);
-        Assert.Equal(batch.ApprovedSha256, digest);
-        var action = new HostedAdminAction(Guid.NewGuid(), MfaOperations.AdminMigrateOwnGrants, owner.Id,
-            null, owner.Id, Guid.NewGuid().ToString("N"), new string('A', 64), new string('b', 43),
-            MigrationDigest: digest);
-        var stale = await migration.ConfirmAsync(action with { MigrationDigest = new string('0', 64) },
-            TestGrants.TotpCode(secret), password, default);
-        Assert.Null(stale.Issued);
-        var (proof, _) = await migration.ConfirmAsync(action, TestGrants.TotpCode(secret), password, default);
-        Assert.NotNull(proof);
-        Assert.Equal(!withdraw, await migration.ApplyAsync(actor, proof.GrantId, action.Id, default));
-        Assert.True(release.ObservedWrites);
-        Assert.False(await migration.ApplyAsync(actor, proof.GrantId, action.Id, default));
-        var grants = await db.ApplicationGrants.AsNoTracking().ToListAsync();
-        Assert.Equal(withdraw ? 0 : 2, grants.Count);
+        MfaOperationGrantService Proofs(PandaAuthDbContext context) => new(new MfaChallengeStore(context, clock),
+            new TotpFactorService(context, protector, clock), context, new UserService(context, hash, clock), hash, clock);
+        Guid operationId;
+        Guid proofId;
+        await using (var confirmationScope = fixture.Services.CreateAsyncScope())
+        {
+            var confirmationDb = confirmationScope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+            var migration = new SingleAdminMigration(confirmationDb, config,
+                new Release(confirmationDb, batch, false), Proofs(confirmationDb), clock);
+            var digest = await migration.ReviewAsync(actor, default);
+            Assert.Equal(batch.ApprovedSha256, digest);
+            operationId = Guid.NewGuid();
+            var action = new HostedAdminAction(operationId, MfaOperations.AdminMigrateOwnGrants, owner.Id,
+                null, owner.Id, Guid.NewGuid().ToString("N"), new string('A', 64), new string('b', 43),
+                MigrationDigest: digest);
+            var stale = await migration.ConfirmAsync(action with { MigrationDigest = new string('0', 64) },
+                TestGrants.TotpCode(secret), password, default);
+            Assert.Null(stale.Issued);
+            var (proof, _) = await migration.ConfirmAsync(action, TestGrants.TotpCode(secret), password, default);
+            Assert.NotNull(proof);
+            proofId = proof.GrantId;
+        }
+
+        var laterApproval = finalApproval switch
+        {
+            FinalApproval.Missing => null,
+            FinalApproval.DifferentRequest => await CreateBatchAsync(db, owner.Id, seed.Id, now),
+            _ => batch
+        };
+        if (finalApproval == FinalApproval.ProofExpired)
+            clock.Advance(MfaOperationGrantService.GrantLifetime.Add(TimeSpan.FromSeconds(1)));
+
+        await using var writerScope = fixture.Services.CreateAsyncScope();
+        var writerDb = writerScope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var release = new Release(writerDb, laterApproval, finalApproval == FinalApproval.WithdrawnBeforeCommit);
+        var writer = new SingleAdminMigration(writerDb, config, release, Proofs(writerDb), clock);
+        var granted = finalApproval == FinalApproval.Matches;
+        Assert.Equal(granted, await writer.ApplyAsync(actor, proofId, operationId, default));
+        Assert.Equal(granted || finalApproval == FinalApproval.WithdrawnBeforeCommit, release.ObservedWrites);
+        Assert.False(await writer.ApplyAsync(actor, proofId, operationId, default));
+
+        await using var auditScope = fixture.Services.CreateAsyncScope();
+        var auditDb = auditScope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var grants = await auditDb.ApplicationGrants.AsNoTracking().ToListAsync();
+        Assert.Equal(granted ? 2 : 0, grants.Count);
         Assert.All(grants, row => Assert.True(row.UserId == owner.Id && row.Enabled && row.Version == 1));
-        var audit = await db.SecurityEvents.AsNoTracking().Where(e => e.CorrelationId == requestId).ToListAsync();
-        Assert.Equal(withdraw ? 0 : 3, audit.Count);
+        var audit = await auditDb.SecurityEvents.AsNoTracking().Where(e => e.CorrelationId == requestId).ToListAsync();
+        Assert.Equal(granted ? 3 : 0, audit.Count);
         Assert.All(audit, e => Assert.Equal(owner.Id, e.ActorUserId));
-        Assert.All(audit, e => Assert.Equal(action.Id, JsonSerializer.Deserialize<JsonElement>(e.Metadata!).GetProperty("hostedActionId").GetGuid()));
+        Assert.All(audit, e => Assert.Equal(operationId, JsonSerializer.Deserialize<JsonElement>(e.Metadata!).GetProperty("hostedActionId").GetGuid()));
     }
 
     internal static async Task<SingleAdminBatch> CreateBatchAsync(PandaAuthDbContext db, string owner, string excluded, long now)
