@@ -29,11 +29,12 @@ public sealed class SingleAdminTransactionTests
         }
     }
 
-    public enum FinalApproval
+    public enum WriteAttempt
     {
         Matches,
         Missing,
         DifferentRequest,
+        DifferentAction,
         ProofExpired,
         WithdrawnBeforeCommit
     }
@@ -45,12 +46,13 @@ public sealed class SingleAdminTransactionTests
     }
 
     [PostgresTheory]
-    [InlineData(FinalApproval.Matches)]
-    [InlineData(FinalApproval.Missing)]
-    [InlineData(FinalApproval.DifferentRequest)]
-    [InlineData(FinalApproval.ProofExpired)]
-    [InlineData(FinalApproval.WithdrawnBeforeCommit)]
-    public async Task PersistedProofRequiresFreshMatchingApprovalInAnIndependentWriteScope(FinalApproval finalApproval)
+    [InlineData(WriteAttempt.Matches)]
+    [InlineData(WriteAttempt.Missing)]
+    [InlineData(WriteAttempt.DifferentRequest)]
+    [InlineData(WriteAttempt.DifferentAction)]
+    [InlineData(WriteAttempt.ProofExpired)]
+    [InlineData(WriteAttempt.WithdrawnBeforeCommit)]
+    public async Task PersistedProofRequiresFreshMatchingApprovalInAnIndependentWriteScope(WriteAttempt writeAttempt)
     {
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
         await using var scope = fixture.Services.CreateAsyncScope();
@@ -124,22 +126,23 @@ public sealed class SingleAdminTransactionTests
             proofId = proof.GrantId;
         }
 
-        var laterApproval = finalApproval switch
+        var laterApproval = writeAttempt switch
         {
-            FinalApproval.Missing => null,
-            FinalApproval.DifferentRequest => await CreateBatchAsync(db, owner.Id, seed.Id, now),
+            WriteAttempt.Missing => null,
+            WriteAttempt.DifferentRequest => await CreateBatchAsync(db, owner.Id, seed.Id, now),
             _ => batch
         };
-        if (finalApproval == FinalApproval.ProofExpired)
+        if (writeAttempt == WriteAttempt.ProofExpired)
             clock.Advance(MfaOperationGrantService.GrantLifetime.Add(TimeSpan.FromSeconds(1)));
 
         await using var writerScope = fixture.Services.CreateAsyncScope();
         var writerDb = writerScope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
-        var release = new Release(writerDb, laterApproval, finalApproval == FinalApproval.WithdrawnBeforeCommit);
+        var release = new Release(writerDb, laterApproval, writeAttempt == WriteAttempt.WithdrawnBeforeCommit);
         var writer = new SingleAdminMigration(writerDb, config, release, Proofs(writerDb), clock);
-        var granted = finalApproval == FinalApproval.Matches;
-        Assert.Equal(granted, await writer.ApplyAsync(actor, proofId, operationId, default));
-        Assert.Equal(granted || finalApproval == FinalApproval.WithdrawnBeforeCommit, release.ObservedWrites);
+        var granted = writeAttempt == WriteAttempt.Matches;
+        var submittedActionId = writeAttempt == WriteAttempt.DifferentAction ? Guid.NewGuid() : operationId;
+        Assert.Equal(granted, await writer.ApplyAsync(actor, proofId, submittedActionId, default));
+        Assert.Equal(granted || writeAttempt == WriteAttempt.WithdrawnBeforeCommit, release.ObservedWrites);
         Assert.False(await writer.ApplyAsync(actor, proofId, operationId, default));
 
         await using var auditScope = fixture.Services.CreateAsyncScope();
