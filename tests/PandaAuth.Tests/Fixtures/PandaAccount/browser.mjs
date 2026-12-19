@@ -121,7 +121,7 @@ try {
   });
   await command('Network.enable');
   await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
-  if (journeyMode === 'devices' || journeyMode === 'devices-second') {
+  if (['devices', 'devices-sign-out', 'devices-second'].includes(journeyMode)) {
     await deviceSessions();
   } else if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
     await sharedOasis(journeyMode === 'oasis-first');
@@ -259,6 +259,11 @@ async function deviceSessions() {
   await rendered('Current session');
   const session = () => evaluate('fetch("/me/api/session").then(r => r.status)');
   assert.equal(await session(), 200);
+  if (journeyMode === 'devices-sign-out') {
+    await logoutPublic();
+    assert.equal(await session(), 401);
+    return;
+  }
   if (journeyMode === 'devices-second') {
     await clickLabel('Sign out this session');
     await clickLabel('Confirm sign-out');
@@ -266,12 +271,20 @@ async function deviceSessions() {
     assert.equal(await session(), 200);
     return;
   }
-  // A second Chromium profile signs in independently. No session cookies are copied.
-  const second = spawn(process.execPath, [...process.argv.slice(1, -1), 'devices-second'], { stdio: 'inherit' });
-  await new Promise((resolve, reject) => {
-    second.once('error', reject);
-    second.once('exit', code => code === 0 ? resolve() : reject(new Error('Second browser failed')));
+  // Each child signs in with a fresh Chromium profile. No session cookies are copied.
+  const runOtherBrowser = mode => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [...process.argv.slice(1, -1), mode], { stdio: 'inherit' });
+    child.once('error', reject);
+    child.once('exit', code => code === 0 ? resolve() : reject(new Error(`Other browser failed during ${mode}`)));
   });
+  await runOtherBrowser('devices-sign-out');
+  assert.equal(await session(), 200, 'Ordinary logout must preserve another device');
+  assert.equal(await evaluate(`(async () => {
+    const { subject } = await fetch('/me/api/session').then(r => r.json());
+    return fetch('/me/api/devices', { headers: { 'X-Expected-Subject': subject } }).then(r => r.status);
+  })()`), 200);
+
+  await runOtherBrowser('devices-second');
   assert.equal(await session(), 401);
   assert.equal(await evaluate('fetch("/me/api/devices").then(r => r.status)'), 401);
 }
@@ -597,7 +610,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && ['hosted-security', 'devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
+  const accountLogin = emailOnly && ['hosted-security', 'devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis', 'devices-sign-out'].includes(journeyMode);
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);
