@@ -22,6 +22,7 @@
   <ItemGroup>
     <ProjectReference Include="../../../panda-auth-share/src/PandaAuth.Shared/PandaAuth.Shared.csproj" />
     <ProjectReference Include="..\..\src\PandaAuth.Server\PandaAuth.Server.csproj" />
+    <ProjectReference Include="../../src/PandaAuth.IdentityWorkspace/PandaAuth.IdentityWorkspace.csproj" Aliases="IdentityWorkspace" />
   </ItemGroup>
 
   <ItemGroup><ProjectReference Include="../CloudConfig.JointFixture/CloudConfig.JointFixture.csproj" /></ItemGroup>
@@ -51,7 +52,6 @@
     <ProjectReference Include="../../../panda-account-web/src/PandaAuth.Me/PandaAuth.Me.csproj" Aliases="AccountWeb" />
     <ProjectReference Include="../../../panda-account-admin/PandaAccount.Admin.csproj" Aliases="AccountAdmin" Condition="'$(PandaAccountAdminProject)' == ''" />
     <ProjectReference Include="$(PandaAccountAdminProject)" Aliases="AccountAdmin" Condition="'$(PandaAccountAdminProject)' != ''" />
-    <ProjectReference Include="../../src/PandaAuth.IdentityWorkspace/PandaAuth.IdentityWorkspace.csproj" Aliases="IdentityWorkspace" />
     <None Include="../../src/PandaAuth.Server/wwwroot/account/hosted-admin-action.js" Link="Fixtures/PandaAccount/hosted-admin-action.js" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures/PandaAccount/browser.mjs" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
