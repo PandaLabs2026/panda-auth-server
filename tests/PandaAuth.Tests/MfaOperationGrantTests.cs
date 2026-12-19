@@ -35,11 +35,11 @@ public class MfaOperationGrantTests
         var generic = await grants.IssueAsync(user.Id, operation, user.Id, null, code, "Strong!Pass123", default);
         Assert.Equal(MfaGrantIssueError.UnknownOperation, generic.Error);
         Assert.Null(generic.Issued);
-        var (issued, error) = await grants.IssueMigrationAsync(user.Id, digest, code, "Strong!Pass123", default);
+        var actionId = Guid.NewGuid();
+        var (issued, error) = await grants.IssueMigrationAsync(user.Id, digest, actionId, code, "Strong!Pass123", default);
         Assert.Equal(MfaGrantIssueError.None, error);
         Assert.NotNull(issued);
-        Task<bool> Consume(string hash) => grants.ConsumeAsync(user.Id, issued.GrantId, operation, user.Id,
-            new Dictionary<string, string?> { ["requestSha256"] = hash }, default);
+        Task<bool> Consume(string hash) => grants.ConsumeMigrationAsync(user.Id, issued.GrantId, hash, actionId, actor: null, default);
         Assert.Equal(matching, await Consume(matching ? digest : new string('b', 64)));
         Assert.False(await Consume(digest));
     }

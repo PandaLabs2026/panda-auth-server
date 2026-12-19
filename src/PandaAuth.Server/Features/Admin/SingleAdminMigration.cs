@@ -81,12 +81,12 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
     internal async Task<(MfaGrantIssued? Issued, MfaGrantIssueError Error)> ConfirmAsync(
         HostedAdminAction action, string code, string password, CancellationToken ct)
     {
-        if (action.Operation != MfaOperations.AdminMigrateOwnGrants || action.Actor != action.TargetId ||
+        if (action.Operation != MfaOperations.AdminMigrateOwnGrants || action.Actor != action.TargetId || action.Id == Guid.Empty ||
             action.MigrationDigest is not { Length: 64 } digest ||
             await release.ReadApprovedAsync(ct) is not { } batch ||
             batch.Owner != action.Actor || batch.ApprovedSha256 != digest)
             return (null, MfaGrantIssueError.UnknownOperation);
-        return await proofs.IssueMigrationAsync(action.Actor, digest, code, password, ct);
+        return await proofs.IssueMigrationAsync(action.Actor, digest, action.Id, code, password, ct);
     }
 
     internal async Task<bool> ApplyAsync(ClaimsPrincipal actor, Guid proof, Guid hostedActionId, CancellationToken ct)
@@ -96,9 +96,8 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
             await release.ReadApprovedAsync(ct) is not { } batch || !Eligible(actor, batch.Owner)) return false;
 
         // Consume before the grant transaction so rollback cannot restore the operation proof.
-        var parameters = new Dictionary<string, string?> { ["requestSha256"] = batch.ApprovedSha256 };
-        if (!await proofs.ConsumeAsync(batch.Owner, proof, MfaOperations.AdminMigrateOwnGrants,
-                batch.Owner, parameters, ct, actor)) return false;
+        if (!await proofs.ConsumeMigrationAsync(batch.Owner, proof, batch.ApprovedSha256, hostedActionId, actor, ct))
+            return false;
 
         await using var tx = await AccountSecurityTransaction.BeginAsync(db, ct);
         await db.Database.ExecuteSqlRawAsync(

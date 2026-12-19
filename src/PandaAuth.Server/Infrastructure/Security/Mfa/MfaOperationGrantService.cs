@@ -125,10 +125,17 @@ public sealed class MfaOperationGrantService(
     }
 
     internal Task<(MfaGrantIssued? Issued, MfaGrantIssueError Error)> IssueMigrationAsync(
-        string owner, string requestSha256, string totpCode, string currentPassword, CancellationToken ct) =>
-        IssueCoreAsync(owner, MfaOperations.AdminMigrateOwnGrants, owner,
-            new Dictionary<string, string?> { ["requestSha256"] = requestSha256 },
+        string owner, string requestSha256, Guid hostedActionId, string totpCode, string currentPassword, CancellationToken ct) =>
+        IssueCoreAsync(owner, MfaOperations.AdminMigrateOwnGrants, owner, MigrationParameters(requestSha256, hostedActionId),
             totpCode, currentPassword, ct, null);
+
+    internal Task<bool> ConsumeMigrationAsync(string owner, Guid grantId, string requestSha256, Guid hostedActionId,
+        ClaimsPrincipal? actor, CancellationToken ct) =>
+        ConsumeAsync(owner, grantId, MfaOperations.AdminMigrateOwnGrants, owner,
+            MigrationParameters(requestSha256, hostedActionId), ct, actor);
+
+    private static Dictionary<string, string?> MigrationParameters(string requestSha256, Guid hostedActionId) =>
+        new() { ["requestSha256"] = requestSha256, ["hostedActionId"] = hostedActionId.ToString("N") };
 
     private async Task<(MfaGrantIssued? Issued, MfaGrantIssueError Error)> IssueCoreAsync(
         string operatorId, string operation, string targetId, IReadOnlyDictionary<string, string?>? parameters,
