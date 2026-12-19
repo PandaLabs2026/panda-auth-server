@@ -22,7 +22,7 @@ internal static class ClientInventoryCommand
             await readOnly.ExecuteNonQueryAsync();
             await using var query = new NpgsqlCommand("""
                 SELECT a."ClientId", a."RedirectUris", a."PostLogoutRedirectUris",
-                       count(*) FILTER (WHERE t."Type" = $1),
+                       count(*) FILTER (WHERE t."Type" IN ($1, $4)),
                        count(*) FILTER (WHERE t."Type" = $2)
                 FROM public."OpenIddictApplications" a
                 LEFT JOIN public."OpenIddictTokens" t ON t."ApplicationId" = a."Id"
@@ -33,6 +33,7 @@ internal static class ClientInventoryCommand
             query.Parameters.AddWithValue(TokenTypeHints.RefreshToken);
             query.Parameters.AddWithValue(TokenTypeIdentifiers.Private.AuthorizationCode);
             query.Parameters.AddWithValue(Statuses.Valid);
+            query.Parameters.AddWithValue(TokenTypeIdentifiers.RefreshToken);
             await using var reader = await query.ExecuteReaderAsync();
             var clients = new List<object>();
             while (await reader.ReadAsync())

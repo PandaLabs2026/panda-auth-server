@@ -163,6 +163,9 @@ public sealed class StartupConfigurationProcessTests
         Token("valid", 1);
         Token("valid", -1);
         Token("revoked", 1);
+        Token("valid", 1, OpenIddictConstants.TokenTypeIdentifiers.RefreshToken);
+        Token("valid", -1, OpenIddictConstants.TokenTypeIdentifiers.RefreshToken);
+        Token("revoked", 1, OpenIddictConstants.TokenTypeIdentifiers.RefreshToken);
         Token("valid", 1, OpenIddictConstants.TokenTypeIdentifiers.Private.AuthorizationCode);
         await db.SaveChangesAsync();
 
@@ -181,7 +184,7 @@ public sealed class StartupConfigurationProcessTests
         Assert.Equal(0, clients[0].GetProperty("login").GetArrayLength());
         var web = clients[1];
         Assert.Equal("synthetic-web", web.GetProperty("clientId").GetString());
-        Assert.Equal(1, web.GetProperty("refreshTokens").GetInt64());
+        Assert.Equal(2, web.GetProperty("refreshTokens").GetInt64());
         Assert.Equal(1, web.GetProperty("authorizationCodes").GetInt64());
         var exact = System.Text.Encoding.UTF8.GetBytes("https://auth.pandacloud.cc/public/me/callback?private-marker");
         Assert.Equal(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(exact)),
