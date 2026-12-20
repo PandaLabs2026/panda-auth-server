@@ -309,7 +309,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 });
             });
         });
-        using var adminTransport = hostedSecurity || oasisLogin ? null : new HttpMessageInvoker(admin.Server.CreateHandler());
+        using var adminTransport = hostedSecurity || oasisLogin || devices ? null : new HttpMessageInvoker(admin.Server.CreateHandler());
         using var workspaceKeys = new FixtureDirectory();
         var rejectedSession = new RejectedSession();
         await using var workspace = identityAdmin ? new WebApplicationFactory<IdentityWorkspace::Program>().WithWebHostBuilder(builder =>

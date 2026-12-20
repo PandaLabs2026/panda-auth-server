@@ -9,6 +9,7 @@ const [gatewayPort, pin, platformSubject, loginMode, journeyMode] = process.argv
 const emailOnly = loginMode === 'email';
 const registerSecurity = ['public-security', 'public-security-zh', 'public-credentials'].includes(journeyMode);
 const hostedSecurity = registerSecurity || journeyMode === 'hosted-security';
+const deviceJourney = ['devices', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
 const chinese = journeyMode === 'public-security-zh';
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
@@ -137,7 +138,7 @@ try {
   await command('Page.addScriptToEvaluateOnNewDocument', {
     source: `localStorage.setItem(${JSON.stringify(localeKey)}, "${chinese ? 'zh-CN' : 'en'}")`,
   });
-  if (['devices', 'devices-sign-out', 'devices-second'].includes(journeyMode)) {
+  if (deviceJourney) {
     await deviceSessions();
   } else if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
     await sharedOasis(journeyMode === 'oasis-first');
@@ -314,27 +315,34 @@ async function deviceSessions() {
     assert.equal(await session(), 401);
     return;
   }
-  if (journeyMode === 'devices-second') {
-    await clickLabel('Sign out this session');
-    await clickLabel('Confirm sign-out');
-    await waitFor(() => evaluate('!document.body.innerText.includes("Sign out this session") && document.body.innerText.includes("Current session")'), 'only current session remains');
-    assert.equal(await session(), 200);
-    return;
-  }
   // Each child signs in with a fresh Chromium profile. No session cookies are copied.
   const runOtherBrowser = mode => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [...process.argv.slice(1, -1), mode], { stdio: 'inherit' });
     child.once('error', reject);
     child.once('exit', code => code === 0 ? resolve() : reject(new Error(`Other browser failed during ${mode}`)));
   });
-  await runOtherBrowser('devices-sign-out');
-  assert.equal(await session(), 200, 'Ordinary logout must preserve another device');
-  assert.equal(await evaluate(`(async () => {
-    const { subject } = await fetch('/me/api/session').then(r => r.json());
-    return fetch('/me/api/devices', { headers: { 'X-Expected-Subject': subject } }).then(r => r.status);
-  })()`), 200);
+  if (journeyMode === 'devices-all' || journeyMode === 'devices-second') {
+    const bulk = journeyMode === 'devices-all';
+    await waitFor(() => evaluate(`[...document.querySelectorAll('button')].filter(
+      button => button.textContent.trim() === 'Sign out this session').length === ${bulk ? 2 : 1}`), 'other devices listed');
+    await clickLabel(bulk ? 'Sign out other devices' : 'Sign out this session');
+    await clickLabel('Confirm sign-out');
+    await waitFor(() => evaluate('!document.body.innerText.includes("Sign out this session") && document.body.innerText.includes("Current session")'), 'only current session remains');
+    assert.equal(await session(), 200);
+    if (bulk) return;
+    await runOtherBrowser('devices-middle');
+  } else if (journeyMode === 'devices-middle') {
+    await runOtherBrowser('devices-all');
+  } else {
+    await runOtherBrowser('devices-sign-out');
+    assert.equal(await session(), 200, 'Ordinary logout must preserve another device');
+    assert.equal(await evaluate(`(async () => {
+      const { subject } = await fetch('/me/api/session').then(r => r.json());
+      return fetch('/me/api/devices', { headers: { 'X-Expected-Subject': subject } }).then(r => r.status);
+    })()`), 200);
 
-  await runOtherBrowser('devices-second');
+    await runOtherBrowser('devices-second');
+  }
   assert.equal(await session(), 401);
   assert.equal(await evaluate('fetch("/me/api/devices").then(r => r.status)'), 401);
 }
@@ -633,7 +641,6 @@ async function credentials(subject) {
   await relogin(changed, next);
 }
 
-
 async function registerAccount(authority) {
   await navigate('/me/login');
   await submit('form[action="/me/register"]');
@@ -762,7 +769,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = registerSecurity || emailOnly && ['hosted-security', 'devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis', 'devices-sign-out'].includes(journeyMode);
+  const accountLogin = registerSecurity || deviceJourney || emailOnly && ['hosted-security', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis'].includes(journeyMode);
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);
