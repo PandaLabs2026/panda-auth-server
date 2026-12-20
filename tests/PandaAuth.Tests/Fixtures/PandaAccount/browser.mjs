@@ -13,7 +13,8 @@ const deviceJourney = ['devices', 'devices-sign-out', 'devices-second', 'devices
 const chinese = journeyMode === 'public-security-zh';
 const inlineRoles = ['roles-inline', 'roles-expired', 'roles-defer'].includes(journeyMode);
 const publicRoles = inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
-const identityJourney = publicRoles || ['identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
+const dualAdmission = ['dual-identity', 'dual-business'].includes(journeyMode);
+const identityJourney = dualAdmission || publicRoles || ['identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
 const registrationPassword = 'Fixture!BrowserAccount1234';
@@ -503,6 +504,29 @@ async function identityAdmin(users = '/admin/identity/users') {
     link.click(); return true;
   })()`), 'identity authorization');
   await rendered('browser-role-target@example.test');
+  if (dualAdmission) {
+    const shell = () => evaluate(`fetch('/admin/api/session').then(r => r.json()).then(
+      s => [s.businessWorkspace, s.identityWorkspace, s.sessionStamp])`);
+    const status = path => evaluate(`fetch(${JSON.stringify(path)}).then(r => r.status)`);
+    const initial = await shell();
+    assert.deepEqual(initial.slice(0, 2), [true, true]);
+    assert.ok(initial[2]);
+    assert.equal(await status('/admin/api/identity/users'), 200);
+    await command('Page.navigate', { url: personal });
+    await personalReady();
+    const businessLost = journeyMode === 'dual-business';
+    for (const action of ['withdraw', 'regrant']) {
+      assert.equal(await evaluate(`fetch('/__fixture/${action}', { method: 'POST' }).then(r => r.status)`), 204);
+      const current = await shell();
+      assert.deepEqual(current.slice(0, 2), [!businessLost, businessLost]);
+      assert.ok(current[2] === initial[2], 'shell instance must stay unchanged');
+      for (const section of ['session', 'users'])
+        assert.equal(await status('/admin/api/identity/' + section), businessLost ? 200 : 403, action + ' ' + section);
+      if (businessLost) assert.equal(await status('/admin/api/dashboard'), 403);
+      await personalReady();
+    }
+    return;
+  }
   if (publicRoles) {
     assert.equal(await evaluate("document.body.innerText.includes('订单与权益')"), false);
     assert.equal(await evaluate("fetch('/admin/api/identity/actions/application-grant', {method:'POST'}).then(r => r.status)"), 404);

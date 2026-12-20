@@ -42,6 +42,8 @@ internal sealed class AccountShell(IHttpClientFactory clients, WorkspaceSettings
         {
             using var client = clients.CreateClient("account-shell");
             using var response = await client.SendAsync(request, context.RequestAborted);
+            if (response.StatusCode == HttpStatusCode.Forbidden)
+                return new(StatusCodes.Status403Forbidden);
             if (response.StatusCode == HttpStatusCode.Unauthorized)
                 return new(StatusCodes.Status401Unauthorized);
             if (!response.IsSuccessStatusCode)
