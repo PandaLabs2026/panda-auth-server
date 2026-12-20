@@ -24,6 +24,10 @@
   async function open() {
     try {
       const response = await fetch(path + "/details", { headers, cache: "no-store", redirect: "error" });
+      if (response.status === 401) {
+        status.textContent = "无法核验发起操作时的登录会话或权限，本页未提交操作。请返回身份管理核对状态。";
+        return;
+      }
       if (!response.ok) throw new Error();
       const detail = await response.json();
       if (!Object.hasOwn(names, detail.operation) || typeof detail.csrf !== "string") throw new Error();

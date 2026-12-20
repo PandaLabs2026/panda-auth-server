@@ -7,7 +7,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const [gatewayPort, pin, platformSubject, loginMode, journeyMode] = process.argv.slice(2);
 const emailOnly = loginMode === 'email';
-const identityJourney = ['identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
+const publicRoles = journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
+const identityJourney = publicRoles || ['identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
 const registrationPassword = 'Fixture!BrowserAccount1234';
@@ -350,7 +351,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   const made = journeyMode === 'made-grant';
   const identityGrant = journeyMode === 'identity-grant';
   const grantLabel = identityGrant ? '授予身份管理' : single ? '核对并迁移本人权限' : made ? '授予PandaMade 管理台' : cloud ? '授予云控制台' : '授予业务运营';
-  const loginOrigin = emailOnly ? origin : issuer;
+  const loginOrigin = emailOnly && journeyMode !== 'roles-issuer' ? origin : issuer;
   const personalFirst = journeyMode === 'personal-first';
   const switchAccount = emailOnly && journeyMode === 'identity-admin';
   const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
@@ -360,7 +361,7 @@ async function identityAdmin(users = '/admin/identity/users') {
     fetch('/me/api/session').then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
     'personal session for the same subject');
   await command('Page.navigate', { url: personalFirst || switchAccount ? personal : admin });
-  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} && location.pathname === ${JSON.stringify(emailOnly ? '/login' : '/account/login')}`), 'issuer login');
+  await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} && location.pathname === ${JSON.stringify(loginOrigin === origin ? '/login' : '/account/login')}`), 'issuer login');
   const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(value => value.password)');
   if (switchAccount) {
     await login('browser-role-target@example.test', password);
@@ -407,6 +408,43 @@ async function identityAdmin(users = '/admin/identity/users') {
     link.click(); return true;
   })()`), 'identity authorization');
   await rendered('browser-role-target@example.test');
+  if (publicRoles) {
+    assert.equal(await evaluate("document.body.innerText.includes('订单与权益')"), false);
+    assert.equal(await evaluate("fetch('/admin/api/identity/actions/application-grant', {method:'POST'}).then(r => r.status)"), 404);
+    for (const adding of [true, false]) {
+      const target = `[...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'))`;
+      await waitFor(() => evaluate(`(() => {
+        const button = [...(${target}?.querySelectorAll('button') ?? [])].find(x => x.textContent === '变更角色');
+        if (!button) return false;
+        button.click(); return true;
+      })()`), 'open public account roles');
+      await visible('input[type=checkbox]');
+      const reader = `[...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'reader')?.querySelector('input')`;
+      assert.equal(await evaluate(`${reader}?.checked`), !adding);
+      await evaluate(`${reader}.click()`);
+      await clickLabel('前往安全确认');
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
+        location.pathname === '/account/security/admin-action' && !location.hash`), 'independent role confirmation');
+      if (journeyMode === 'roles-account') {
+        await rendered('无法核验发起操作时的登录会话或权限，本页未提交操作');
+        assert.equal(await evaluate("document.querySelector('#action-confirm').hidden"), true);
+        return;
+      }
+      await rendered('变更用户角色');
+      assert.equal(await evaluate("document.querySelector('#action-roles').textContent"), adding ? 'reader' : '移除全部角色');
+      assert.equal(await evaluate("document.querySelector('#action-password').required"), true);
+      await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
+      await fill('#action-password', password);
+      await submit('#action-totp');
+      await rendered('角色变更已提交。');
+      assert.equal(await evaluate('location.hash'), '');
+      await command('Page.navigate', { url: origin + users });
+      await rendered('browser-role-target@example.test');
+      assert.equal(await evaluate(`${target}.innerText.includes('reader')`), adding);
+      assert.equal(await evaluate(`${target}.innerText.includes('无授权')`), true);
+    }
+    return;
+  }
   if (emailOnly) {
     await rendered(grantLabel);
     if (single) {
@@ -674,7 +712,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && (identityJourney || ['hosted-security', 'devices', 'devices-second', 'oasis-first', 'account-oasis', 'devices-sign-out'].includes(journeyMode));
+  const accountLogin = emailOnly && journeyMode !== 'roles-issuer' && (identityJourney || ['hosted-security', 'devices', 'devices-second', 'oasis-first', 'account-oasis', 'devices-sign-out'].includes(journeyMode));
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);
