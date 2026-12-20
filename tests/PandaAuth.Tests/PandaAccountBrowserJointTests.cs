@@ -88,6 +88,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task ExpiredRoleEvidenceRequiresFreshLoginAndNewPreview() =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "roles-expired");
 
+    [PostgresTheory]
+    [InlineData("dual-identity")]
+    [InlineData("dual-business")]
+    public Task DualAdmissionNeverRestoresARegrantedWorkspaceInTheOldSession(string journey) =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: journey);
+
     [PostgresFact]
     public Task HostedRolePreviewDefersPreparationUntilExplicitContinuation() =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "roles-defer");
@@ -146,6 +152,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
 
     private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null)
     {
+        var withdrawn = publicJourney switch
+        {
+            "dual-identity" => ApplicationGrant.IdentityAdmin,
+            "dual-business" => ApplicationGrant.AccountAdmin,
+            _ => null
+        };
         var inline = publicJourney is "roles-inline" or "roles-expired" or "roles-defer";
         var reader = new PandaRole { Name = "reader" };
         var drafts = publicJourney == "drafts";
@@ -234,6 +246,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 Assert.True((await users.UpdateAsync(actor)).Succeeded);
                 var store = setup.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
                 Assert.NotNull(await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, true, 0, "bootstrap", default));
+                if (withdrawn is not null)
+                    Assert.NotNull(await store.ChangeAsync(actor.Id, ApplicationGrant.AccountAdmin, true, 0, "bootstrap", default));
             }
             var roles = setup.ServiceProvider.GetRequiredService<RoleService>();
             Assert.True((await roles.CreateAsync(reader)).Succeeded);
@@ -418,6 +432,17 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             if (personalFirst && host == "account.pandacloud.cc" && context.Request.Path == "/me/callback/login/pandaauth")
                 callbackSizes.Enqueue((context.Request.Headers.Cookie.ToString().Length,
                     context.Request.Path.Value!.Length + context.Request.QueryString.Value!.Length));
+            if (withdrawn is not null && host == "account.pandacloud.cc" && context.Request.Method == "POST" &&
+                (context.Request.Path == "/__fixture/withdraw" || context.Request.Path == "/__fixture/regrant"))
+            {
+                using var scope = auth.Host.Services.CreateScope();
+                var store = scope.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
+                var enable = context.Request.Path == "/__fixture/regrant";
+                var changed = await store.ChangeAsync(OperatorSubject, withdrawn, enable, enable ? 2 : 1,
+                    "fixture-operator", context.RequestAborted);
+                context.Response.StatusCode = changed is null ? 409 : 204;
+                return;
+            }
             if (single && host == "account.pandacloud.cc" && context.Request.Path == "/__fixture/reject-session")
             {
                 rejectedSession.RejectCurrent();
@@ -547,6 +572,15 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 Assert.All(rows, row => Assert.True(row.UserId == OperatorSubject && row.Enabled && row.Version == 1));
                 Assert.Equal(1, await db.SecurityEvents.CountAsync(e =>
                     e.EventType == "application.migration.completed" && e.ActorUserId == OperatorSubject));
+                return;
+            }
+            if (withdrawn is not null)
+            {
+                var rows = await db.ApplicationGrants.ToListAsync();
+                Assert.Equal(2, rows.Count);
+                Assert.All(rows, row => Assert.True(row.UserId == OperatorSubject && row.Enabled &&
+                    row.Version == (row.ApplicationKey == withdrawn ? 3 : 1)));
+                Assert.False(await db.UserRoles.AnyAsync(row => row.UserId == roleTarget));
                 return;
             }
             if (roleLoginAtIssuer is { } issuerSession)
@@ -736,7 +770,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    publicJourney is "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
+                    publicJourney is "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },
