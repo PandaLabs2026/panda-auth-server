@@ -13,7 +13,8 @@ const deviceJourney = ['devices', 'devices-sign-out', 'devices-second', 'devices
 const chinese = journeyMode === 'public-security-zh';
 const inlineRoles = ['roles-inline', 'roles-expired', 'roles-defer'].includes(journeyMode);
 const publicRoles = inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
-const dualAdmission = ['dual-identity', 'dual-business'].includes(journeyMode);
+const orderRead = ['orders-identity', 'orders-business'].includes(journeyMode);
+const dualAdmission = orderRead || ['dual-identity', 'dual-business'].includes(journeyMode);
 const identityJourney = dualAdmission || publicRoles || ['identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
@@ -508,13 +509,25 @@ async function identityAdmin(users = '/admin/identity/users') {
     const shell = () => evaluate(`fetch('/admin/api/session').then(r => r.json()).then(
       s => [s.businessWorkspace, s.identityWorkspace, s.sessionStamp])`);
     const status = path => evaluate(`fetch(${JSON.stringify(path)}).then(r => r.status)`);
+    const dashboard = '/admin/api/dashboard?subject=fixture-order-owner';
+    async function verifyOrder() {
+      const result = await evaluate(`(async () => {
+        const response = await fetch('${dashboard}', { cache: 'no-store', redirect: 'error' });
+        if (!response.ok) return response.status;
+        const { permissions, orders } = await response.json();
+        return [permissions, orders.map(o => [o.id, o.subject, o.app_id, o.plan_name, o.amount_minor,
+          o.canceled_at, o.entitlement_active])];
+      })()`);
+      assert.deepEqual(result, [['read'], [['1', 'fixture-order-owner', 'bamboo', 'Fixture Read', '0', null, true]]]);
+    }
     const initial = await shell();
     assert.deepEqual(initial.slice(0, 2), [true, true]);
     assert.ok(initial[2]);
     assert.equal(await status('/admin/api/identity/users'), 200);
     await command('Page.navigate', { url: personal });
     await personalReady();
-    const businessLost = journeyMode === 'dual-business';
+    const businessLost = journeyMode === 'dual-business' || journeyMode === 'orders-business';
+    if (orderRead) await verifyOrder();
     for (const action of ['withdraw', 'regrant']) {
       assert.equal(await evaluate(`fetch('/__fixture/${action}', { method: 'POST' }).then(r => r.status)`), 204);
       const current = await shell();
@@ -522,7 +535,8 @@ async function identityAdmin(users = '/admin/identity/users') {
       assert.ok(current[2] === initial[2], 'shell instance must stay unchanged');
       for (const section of ['session', 'users'])
         assert.equal(await status('/admin/api/identity/' + section), businessLost ? 200 : 403, action + ' ' + section);
-      if (businessLost) assert.equal(await status('/admin/api/dashboard'), 403);
+      if (businessLost) assert.equal(await status(orderRead ? dashboard : '/admin/api/dashboard'), 403);
+      else if (orderRead) await verifyOrder();
       await personalReady();
     }
     return;
