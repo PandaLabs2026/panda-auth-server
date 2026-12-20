@@ -38,7 +38,9 @@ if [[ $# == 1 && $1 == security-browser ]]; then
     test_name=PandaAccountBrowserJointTests.AccountSecurityUsesSameOriginLoginAndServerBundle
     discovered=$("$DOTNET_ROOT/dotnet" test "${joint[@]}" --list-tests)
     grep -Fq "$test_name" <<< "$discovered"
-    exec "$DOTNET_ROOT/dotnet" test "${joint[@]}" --filter "FullyQualifiedName~$test_name"
+    public_name=PandaAccountBrowserJointTests.AccountSecurityUsesNewPublicRegistration
+    grep -Fq "$public_name" <<< "$discovered"
+    exec "$DOTNET_ROOT/dotnet" test "${joint[@]}" --filter "FullyQualifiedName~$test_name|FullyQualifiedName~$public_name"
 fi
 # For identity-browser build with -p:PandaAccountBrowserJoint=true first,
 # build the sibling standalone Me and Admin frontends and supply absolute Node and Chromium paths.

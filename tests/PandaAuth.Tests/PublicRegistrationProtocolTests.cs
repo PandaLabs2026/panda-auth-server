@@ -405,6 +405,23 @@ public sealed class PublicRegistrationProtocolTests
             return Task.CompletedTask;
         }
 
+        internal int Notices { get; private set; }
+        internal string? Previous { get; private set; }
+
+        public Task SendEmailChangeConfirmationAsync(string email, string token, CancellationToken ct)
+        {
+            Address = email;
+            Proof = token;
+            return Task.CompletedTask;
+        }
+
+        public Task SendEmailChangeNoticeAsync(string email, CancellationToken ct)
+        {
+            Previous = email;
+            Notices++;
+            return Task.CompletedTask;
+        }
+
         public Task SendPasswordResetNoticeAsync(string email, CancellationToken ct) => Task.CompletedTask;
     }
 }

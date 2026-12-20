@@ -65,6 +65,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [InlineData(true)]
     public Task PlatformAccountOpensPublicAccountCenterWithTheSameSubject(bool emailOnly) => RunJointAsync(unified: true, emailOnly);
 
+    [PostgresTheory]
+    [InlineData("public-security")]
+    [InlineData("public-security-zh")]
+    [InlineData("public-credentials")]
+    public Task AccountSecurityUsesNewPublicRegistration(string journey) =>
+        RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, publicJourney: journey);
+
     [PostgresFact]
     public Task AccountSecurityUsesSameOriginLoginAndServerBundle() =>
         RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true);
@@ -121,7 +128,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task AccountDevicesRevokeOnlyTheOtherBrowser() =>
         RunJointAsync(unified: true, emailOnly: true, devices: true);
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null)
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null)
     {
         var release = new BrowserRelease();
         var oasisLogin = oasisFirst.HasValue;
@@ -313,7 +320,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 });
             });
         });
-        using var adminTransport = hostedSecurity || oasisLogin ? null : new HttpMessageInvoker(admin.Server.CreateHandler());
+        using var adminTransport = hostedSecurity || oasisLogin || devices ? null : new HttpMessageInvoker(admin.Server.CreateHandler());
         using var workspaceKeys = new FixtureDirectory();
         var rejectedSession = new RejectedSession();
         await using var workspace = identityAdmin ? new WebApplicationFactory<IdentityWorkspace::Program>().WithWebHostBuilder(builder =>
@@ -394,9 +401,9 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     "public-email" => "/account/public/login/email",
                     _ => "/account/login",
                 };
-            if (host == "auth.pandacloud.cc" && context.Request.Path == "/__fixture/mail")
+            if (host == (publicJourney is not null ? loginHost : "auth.pandacloud.cc") && context.Request.Path == "/__fixture/mail")
             {
-                await context.Response.WriteAsJsonAsync(new { proof = mail.Proof });
+                await context.Response.WriteAsJsonAsync(new { proof = mail.Proof, address = mail.Address, notices = mail.Notices, previous = mail.Previous });
                 return;
             }
             if (host == loginHost && context.Request.Path == "/__fixture/operator")
@@ -432,6 +439,22 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     }
                 }
             }
+            // Mirror Account's public entry rewrite. The bundle still uses issuer asset paths.
+            if (accountSecurity && host == loginHost)
+            {
+                if (context.Request.Path == "/me/hosted-security" && context.Request.Method is "GET" or "HEAD")
+                    context.Request.Path = PandaAuthProfileApi.HostedSecurityPage;
+                else if (context.Request.Path == PandaAuthProfileApi.HostedSecurityPage)
+                {
+                    context.Response.StatusCode = StatusCodes.Status404NotFound;
+                    return;
+                }
+                if (context.Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityPage) ||
+                    context.Request.Path.StartsWithSegments("/account/security/mfa/user"))
+                    context.Request.Headers.Cookie = string.Join("; ", context.Request.Headers.Cookie.ToString()
+                        .Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                        .Where(pair => !pair.StartsWith("__Host-PandaSecurityHandoff=", StringComparison.Ordinal)));
+            }
             var transport = host switch
             {
                 "auth.pandacloud.cc" => authTransport,
@@ -466,7 +489,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, roleLoginAtIssuer); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, roleLoginAtIssuer, publicJourney); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -659,7 +682,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single, bool identityGrant, bool? roleLoginAtIssuer)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single, bool identityGrant, bool? roleLoginAtIssuer, string? publicJourney)
     {
         using var process = new Process
         {
@@ -674,7 +697,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     emailOnly ? "email" : "legacy",
                     devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
-                    identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : hostedSecurity ? "hosted-security" : string.Empty,
+                    identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },
             },
         };
