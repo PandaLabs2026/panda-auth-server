@@ -11,7 +11,7 @@ const registerSecurity = ['public-security', 'public-security-zh', 'public-crede
 const hostedSecurity = registerSecurity || journeyMode === 'hosted-security';
 const deviceJourney = ['devices', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
 const chinese = journeyMode === 'public-security-zh';
-const inlineRoles = journeyMode === 'roles-inline';
+const inlineRoles = ['roles-inline', 'roles-expired'].includes(journeyMode);
 const publicRoles = inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
 const identityJourney = publicRoles || ['identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
@@ -506,7 +506,9 @@ async function identityAdmin(users = '/admin/identity/users') {
   if (publicRoles) {
     assert.equal(await evaluate("document.body.innerText.includes('订单与权益')"), false);
     assert.equal(await evaluate("fetch('/admin/api/identity/actions/application-grant', {method:'POST'}).then(r => r.status)"), 404);
-    for (const adding of [true, false]) {
+    const attempts = journeyMode === 'roles-expired' ? ['expired', 'add', 'remove'] : ['add', 'remove'];
+    for (const attempt of attempts) {
+      const adding = attempt !== 'remove';
       const target = `[...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'))`;
       await waitFor(() => evaluate(`(() => {
         const button = [...(${target}?.querySelectorAll('button') ?? [])].find(x => x.textContent === '变更角色');
@@ -519,6 +521,26 @@ async function identityAdmin(users = '/admin/identity/users') {
       await evaluate(`${reader}.click()`);
       if (inlineRoles) {
         await clickLabel('核对角色变更');
+        if (attempt === 'expired') {
+          await rendered('验证后请重新选择角色');
+          assert.equal(await evaluate("document.body.innerText.includes('确认角色变更')"), false);
+          const previous = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(s => s.sessionStamp)");
+          await evaluate("document.querySelector('a[href*=\"switchAccount=1\"]').click()");
+          await waitFor(() => evaluate("location.pathname === '/login'"), 'forced authentication');
+          await login(operatorLogin, password);
+          await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
+          await submit('input[name=Code]');
+          await waitFor(() => evaluate(`location.pathname === ${JSON.stringify(users)}`), 'return to users');
+          await waitFor(() => evaluate(`(() => {
+            if (document.body.innerText.includes('browser-role-target@example.test')) return true;
+            [...document.links].find(a => a.textContent.trim() === '继续身份验证')?.click();
+            return false;
+          })()`), 'new workspace after step-up');
+          const current = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(s => s.sessionStamp)");
+          assert(current && previous && current !== previous, 'expected a new shell session');
+          assert.equal(await evaluate("!!document.querySelector('#role-editor-title')"), false);
+          continue;
+        }
         await rendered(adding ? '授予角色：reader' : '撤销角色：reader');
         assert.equal(await evaluate('location.origin'), origin);
         await clickLabel('确认角色变更');

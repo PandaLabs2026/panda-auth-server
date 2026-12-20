@@ -16,6 +16,11 @@ internal sealed class AccountShell(IHttpClientFactory clients, WorkspaceSettings
         shell is not null && shell.Session == state?.GetString(SessionProperty)
         && shell.Subject == state.GetString(SubjectProperty) && shell.Subject == principal?.FindFirstValue("sub");
 
+    internal static bool SameActorNewLogin(AuthenticationProperties? state, ClaimsPrincipal? principal, ShellBinding shell) =>
+        state?.GetString(SessionProperty) is { Length: 64 } previous && previous.All(char.IsAsciiHexDigitUpper)
+        && previous != shell.Session && shell.Subject == state.GetString(SubjectProperty)
+        && principal?.FindAll("sub").Select(c => c.Value).ToArray() is [var subject] && subject == shell.Subject;
+
     internal static async Task DiscardMismatchedTicketAsync(HttpContext context, string scheme, ShellBinding binding)
     {
         // A callback carrying the old handle would renew a fixed-lifetime ticket instead of storing a new one.
