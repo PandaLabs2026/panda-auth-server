@@ -209,6 +209,15 @@ if (settings.ActionChannelSecret is not null)
         await actions.CsrfAsync(context, await context.AuthenticateAsync(cookieScheme), csrf));
     if (!settings.GrantsOnly)
     {
+        if (settings.InlineRoles)
+        {
+            app.MapPost(api + "/actions/user-roles/preview", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
+                await actions.PrepareAsync(context, await context.AuthenticateAsync(cookieScheme), csrf, preview: true))
+                .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(8192));
+            app.MapPost(api + "/actions/user-roles/confirm", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
+                await actions.ConfirmRolesAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
+                .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(512));
+        }
         app.MapGet(api + "/actions/user-roles/{targetId}", async (string targetId, HttpContext context, HostedIdentityActions actions) =>
             await actions.ReadRolesAsync(targetId, context, await context.AuthenticateAsync(cookieScheme)));
         app.MapPost(api + "/actions/user-roles", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>

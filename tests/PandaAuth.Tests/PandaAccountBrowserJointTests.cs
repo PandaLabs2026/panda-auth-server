@@ -84,6 +84,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task IdentityRoleChangeUsesTheIssuerAndSurvivesBrowserReturn() =>
         RunJointAsync(unified: true, emailOnly: false, identityAdmin: true);
 
+    [PostgresFact]
+    public Task InlinePublicRoleChangesStayOnAccount() =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "roles-inline");
+
     [PostgresTheory]
     [InlineData(true)]
     [InlineData(false)]
@@ -134,6 +138,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
 
     private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null)
     {
+        var inline = publicJourney == "roles-inline";
+        var reader = new PandaRole { Name = "reader" };
         var drafts = publicJourney == "drafts";
         var release = new BrowserRelease();
         var oasisLogin = oasisFirst.HasValue;
@@ -155,6 +161,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var journey = new ConcurrentQueue<string>();
         await using var auth = await SecurityProtocolFixture.CreateAsync(services =>
         {
+            if (inline) services.AddSingleton(new ReviewedRole(reader.Id, "reader", "fixture-v1"));
             if (single) services.AddSingleton<ISingleAdminRelease>(release);
             services.RemoveAll<IEmailSender>();
             services.AddSingleton<IEmailSender>(mail);
@@ -221,7 +228,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 Assert.NotNull(await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, true, 0, "bootstrap", default));
             }
             var roles = setup.ServiceProvider.GetRequiredService<RoleService>();
-            Assert.True((await roles.CreateAsync(new PandaRole { Name = "reader" })).Succeeded);
+            Assert.True((await roles.CreateAsync(reader)).Succeeded);
             var target = new PandaUser { Id = candidate, Email = "browser-role-target@example.test",
                 EmailConfirmed = independent || migration, UserName = "browser-role-target",
                 Audience = migration ? AccountAudience.Platform : AccountAudience.Public };
@@ -342,6 +349,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseSetting("IdentityWorkspace:GrantMigrationOnly", migration.ToString());
             builder.UseSetting("IdentityWorkspace:SingleAdminMigration", single.ToString());
             builder.UseSetting("IdentityWorkspace:GrantActionsOnly", grantActions.ToString());
+            builder.UseSetting("IdentityWorkspace:InlineRoles", inline.ToString());
             builder.ConfigureLogging(logging => logging.ClearProviders());
             builder.ConfigureServices(services =>
             {
@@ -524,7 +532,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             }
             if (roleLoginAtIssuer is { } issuerSession)
             {
-                var changes = issuerSession ? 2 : 0;
+                var changes = issuerSession || inline ? 2 : 0;
                 Assert.Equal(changes, await db.AdminAuditLogs.CountAsync(row =>
                     row.TargetId == roleTarget && row.Action == AdminAuditAction.UserUpdateRoles));
                 Assert.Equal(changes, await db.SecurityEvents.CountAsync(e => e.ActorUserId == OperatorSubject &&
@@ -534,7 +542,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 Assert.Equal(OperatorSubject, only.UserId);
                 Assert.Equal(ApplicationGrant.IdentityAdmin, only.ApplicationKey);
                 Assert.True(only.Enabled && only.Version == 1);
-                if (!issuerSession)
+                if (!issuerSession && !inline)
                     Assert.Contains("GET auth.pandacloud.cc/account/security/admin-action/details 401", journey);
                 return;
             }
@@ -701,6 +709,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
+                    publicJourney == "roles-inline" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },

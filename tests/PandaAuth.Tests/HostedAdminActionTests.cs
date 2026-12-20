@@ -377,6 +377,96 @@ public sealed class HostedAdminActionTests
         Assert.Equal(1, await db.AdminAuditLogs.CountAsync(row => row.TargetId == target && row.Action == AdminAuditAction.ClientRotateSecret));
     }
 
+    [PostgresFact]
+    public async Task InlineRoleConfirmationRejectsStaleEventsAndReplays()
+    {
+        var reader = new PandaRole { Name = "reader" };
+        var target = new PandaUser { Audience = AccountAudience.Public, UserName = "inline-target",
+            Email = "inline-target@example.test", EmailConfirmed = true };
+        var callback = new Uri(AccountIdentityCallbackRegistrationCommand.LoginCallback);
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
+        {
+            services.AddSingleton<IStartupFilter>(new LoopbackPeer());
+            services.AddSingleton(new ReviewedRole(reader.Id, "reader", "test-1"));
+        }, new Dictionary<string, string>
+        {
+            ["IdentityWorkspace:ActionChannelSecret"] = Secret,
+            [AccountAdmission.UnifiedConfigurationKey] = "true",
+            ["Auth:EmailLogin:AccountAdminEnabled"] = "true",
+            ["Auth:ApplicationGrants:AdminShell"] = "true",
+            [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = "true",
+            [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = "true",
+            [LoginSessionService.AccountSsoKey] = "true",
+            [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
+        });
+        await fixture.EnableTotpAsync();
+        await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience, callback);
+        using var setup = fixture.Host.Services.CreateScope();
+        var users = setup.ServiceProvider.GetRequiredService<UserService>();
+        var actor = (await users.FindByIdAsync(fixture.UserId))!;
+        actor.Audience = AccountAudience.Public;
+        Assert.True((await users.UpdateAsync(actor)).Succeeded);
+        Assert.True((await users.CreateAsync(target, fixture.AdminPassword)).Succeeded);
+        Assert.True((await setup.ServiceProvider.GetRequiredService<RoleService>().CreateAsync(reader)).Succeeded);
+        var store = setup.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
+        Assert.NotNull(await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, true, 0, "bootstrap", default));
+        using var browser = fixture.Browser();
+        var credentials = await fixture.IssueAsync(browser, PandaAuthAdminApi.ClientId, "openid roles " + PandaAuthAdminApi.Scope,
+            callbackUri: callback, userName: "security-admin@example.test");
+        using var workspace = fixture.Browser();
+        workspace.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", credentials.GetProperty("access_token").GetString());
+        workspace.DefaultRequestHeaders.Add("X-Panda-Identity-Workspace", Secret);
+        var shell = new string('A', 64);
+        const string path = "/admin-api/hosted-actions/roles/";
+        async Task<JsonElement> Preview(params string[] names)
+        {
+            using var response = await workspace.PostAsJsonAsync(path + "preview",
+                new HostedAdminActionRequest(MfaOperations.AdminUpdateRoles, target.Id, names, shell, new string('b', 43)));
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadFromJsonAsync<JsonElement>();
+        }
+        async Task<HttpStatusCode> Confirm(Guid id, string? session = null)
+        {
+            using var response = await workspace.PostAsJsonAsync(path + "confirm", new InlineConfirmation(id, session ?? shell));
+            return response.StatusCode;
+        }
+        Assert.Equal("hosted", (await Preview("reader", "admin")).GetProperty("mode").GetString());
+        var first = (await Preview("reader")).GetProperty("operationId").GetGuid();
+        Assert.Equal(HttpStatusCode.Conflict, await Confirm(first, new string('B', 64)));
+        Assert.Equal(HttpStatusCode.Conflict, await Confirm(first));
+        var stale = (await Preview("reader")).GetProperty("operationId").GetGuid();
+        await using var db = fixture.Context();
+        var entry = await db.AccountBrowserSessions.SingleAsync();
+        var at = entry.MfaVerifiedAt;
+        entry.MfaEventVersion++;
+        await db.SaveChangesAsync();
+        Assert.Equal(HttpStatusCode.Forbidden, await Confirm(stale));
+        entry.MfaMethod = MfaClaimTypes.RecoveryCode;
+        entry.MfaEventVersion++;
+        await db.SaveChangesAsync();
+        Assert.Equal("stepUp", (await Preview("reader")).GetProperty("mode").GetString());
+        entry.MfaMethod = MfaClaimTypes.Totp;
+        entry.MfaVerifiedAt = at - 601;
+        entry.MfaEventVersion++;
+        await db.SaveChangesAsync();
+        Assert.Equal("stepUp", (await Preview("reader")).GetProperty("mode").GetString());
+        entry.MfaVerifiedAt = at;
+        entry.MfaEventVersion++;
+        await db.SaveChangesAsync();
+        var id = (await Preview("reader")).GetProperty("operationId").GetGuid();
+        var results = await Task.WhenAll(Confirm(id), Confirm(id));
+        Assert.Contains(HttpStatusCode.OK, results);
+        Assert.Contains(HttpStatusCode.Conflict, results);
+        var audit = await db.AdminAuditLogs.SingleAsync(row => row.TargetId == target.Id && row.Action == AdminAuditAction.UserUpdateRoles);
+        Assert.Contains(id.ToString(), audit.Detail);
+        var removal = (await Preview()).GetProperty("operationId").GetGuid();
+        db.RoleClaims.Add(new PandaRoleClaim { RoleId = reader.Id, ClaimType = "fixture", ClaimValue = "changed", Scope = "test" });
+        await db.SaveChangesAsync();
+        Assert.Equal(HttpStatusCode.Conflict, await Confirm(removal));
+        Assert.Equal("hosted", (await Preview()).GetProperty("mode").GetString());
+        Assert.Equal(1, await db.UserRoles.CountAsync(row => row.UserId == target.Id));
+    }
+
     private sealed class LoopbackPeer : IStartupFilter
     {
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
