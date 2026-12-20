@@ -1,4 +1,6 @@
+using System.Net.Sockets;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -14,6 +16,29 @@ namespace PandaAuth.Tests;
 
 public sealed class CloudControlRegistrationTests
 {
+    [Fact]
+    public void AuditFailureCodesAreFixedAndDoNotIncludeExceptionDetails()
+    {
+        const string privateDetail = "private-fixture";
+        (Exception Error, string Code)[] cases =
+        [
+            (new InvalidOperationException("CLOUD_CONTROL_CONSOLE_SCOPE_CLIENT_DRIFT"), "cloud_control_audit_client_drift"),
+            (new InvalidOperationException("CLOUD_CONTROL_SCOPE_RESOURCE_DRIFT"), "cloud_control_audit_scope_drift"),
+            (new PostgresException(privateDetail, "FATAL", "FATAL", "28P01"), "cloud_control_audit_pg_authentication"),
+            (new PostgresException(privateDetail, "ERROR", "ERROR", "42501"), "cloud_control_audit_pg_permission"),
+            (new PostgresException(privateDetail, "FATAL", "FATAL", "08006"), "cloud_control_audit_pg_connection"),
+            (new NpgsqlException(privateDetail, new SocketException()), "cloud_control_audit_pg_connection"),
+            (new ArgumentException(privateDetail), "cloud_control_audit_configuration"),
+            (new InvalidOperationException(privateDetail), "cloud_control_registration_failed"),
+        ];
+        foreach (var (error, expected) in cases)
+        {
+            var code = CloudControlRegistrationCommand.AuditFailureCode(error);
+            Assert.Equal(expected, code);
+            Assert.DoesNotContain(privateDetail, code, StringComparison.Ordinal);
+        }
+    }
+
     private static IHostEnvironment Environment() => new HostApplicationBuilder(new HostApplicationBuilderSettings
         { EnvironmentName=Environments.Development, DisableDefaults=true }).Environment;
     private static IConfiguration Config(string connection, bool? enabled=true, string issuer=PandaMadeScopes.CloudIssuer,
