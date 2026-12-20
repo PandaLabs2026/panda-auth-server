@@ -65,9 +65,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [InlineData(true)]
     public Task PlatformAccountOpensPublicAccountCenterWithTheSameSubject(bool emailOnly) => RunJointAsync(unified: true, emailOnly);
 
-    [PostgresFact]
-    public Task AccountSecurityUsesNewPublicRegistration() =>
-        RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, register: true);
+    [PostgresTheory]
+    [InlineData("public-security")]
+    [InlineData("public-security-zh")]
+    [InlineData("public-credentials")]
+    public Task AccountSecurityUsesNewPublicRegistration(string journey) =>
+        RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, publicJourney: journey);
 
     [PostgresFact]
     public Task AccountSecurityUsesSameOriginLoginAndServerBundle() =>
@@ -115,7 +118,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task AccountDevicesRevokeOnlyTheOtherBrowser() =>
         RunJointAsync(unified: true, emailOnly: true, devices: true);
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool register = false)
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, string? publicJourney = null)
     {
         var release = new BrowserRelease();
         var oasisLogin = oasisFirst.HasValue;
@@ -387,9 +390,9 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     "public-email" => "/account/public/login/email",
                     _ => "/account/login",
                 };
-            if (host == (register ? loginHost : "auth.pandacloud.cc") && context.Request.Path == "/__fixture/mail")
+            if (host == (publicJourney is not null ? loginHost : "auth.pandacloud.cc") && context.Request.Path == "/__fixture/mail")
             {
-                await context.Response.WriteAsJsonAsync(new { proof = mail.Proof });
+                await context.Response.WriteAsJsonAsync(new { proof = mail.Proof, address = mail.Address, notices = mail.Notices, previous = mail.Previous });
                 return;
             }
             if (host == loginHost && context.Request.Path == "/__fixture/operator")
@@ -437,9 +440,9 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 }
                 if (context.Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityPage) ||
                     context.Request.Path.StartsWithSegments("/account/security/mfa/user"))
-                    context.Request.Headers.Cookie = string.Join("; ", context.Request.Cookies
-                        .Where(pair => pair.Key != "__Host-PandaSecurityHandoff")
-                        .Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}"));
+                    context.Request.Headers.Cookie = string.Join("; ", context.Request.Headers.Cookie.ToString()
+                        .Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                        .Where(pair => !pair.StartsWith("__Host-PandaSecurityHandoff=", StringComparison.Ordinal)));
             }
             var transport = host switch
             {
@@ -475,7 +478,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, register); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, publicJourney); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -645,7 +648,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single, bool register)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single, string? publicJourney)
     {
         using var process = new Process
         {
@@ -659,7 +662,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : register ? "public-security" : hostedSecurity ? "hosted-security" : string.Empty,
+                    single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },
             },
         };

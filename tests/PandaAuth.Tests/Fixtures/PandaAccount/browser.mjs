@@ -7,6 +7,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const [gatewayPort, pin, platformSubject, loginMode, journeyMode] = process.argv.slice(2);
 const emailOnly = loginMode === 'email';
+const registerSecurity = ['public-security', 'public-security-zh', 'public-credentials'].includes(journeyMode);
+const hostedSecurity = registerSecurity || journeyMode === 'hosted-security';
+const chinese = journeyMode === 'public-security-zh';
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
 const registrationPassword = 'Fixture!BrowserAccount1234';
@@ -129,9 +132,10 @@ try {
       network.push(item.params.errorText);
   });
   await command('Network.enable');
-  const localeKey = ['hosted-security', 'public-security'].includes(journeyMode) ? 'panda.me.lang' : 'i18n-locale';
+  if (hostedSecurity) await command('Page.enable');
+  const localeKey = hostedSecurity ? 'panda.me.lang' : 'i18n-locale';
   await command('Page.addScriptToEvaluateOnNewDocument', {
-    source: `localStorage.setItem(${JSON.stringify(localeKey)}, "en")`,
+    source: `localStorage.setItem(${JSON.stringify(localeKey)}, "${chinese ? 'zh-CN' : 'en'}")`,
   });
   if (['devices', 'devices-sign-out', 'devices-second'].includes(journeyMode)) {
     await deviceSessions();
@@ -183,14 +187,13 @@ try {
     await command('Network.setBlockedURLs', { urls: ['*.woff2'] });
     await identityAdmin();
   } else if (platformSubject) {
-    const hostedSecurity = ['hosted-security', 'public-security'].includes(journeyMode);
     const localSecurity = hostedSecurity && emailOnly;
     const loginOrigin = localSecurity ? origin : issuer;
     const loginPath = localSecurity ? '/login' : '/account/login';
     const destination = hostedSecurity ? '/me/security' : '/me/my-apps';
     let expectedSubject = platformSubject;
     let password;
-    if (journeyMode === 'public-security') {
+    if (registerSecurity) {
       expectedSubject = await registerAccount(origin);
       assert.notEqual(expectedSubject, platformSubject);
       password = registrationPassword;
@@ -206,8 +209,10 @@ try {
         fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
         'PandaAccount session with the original platform subject');
     }
-    if (hostedSecurity) {
-      await clickLabel('Open security settings');
+    if (journeyMode === 'public-credentials') {
+      await credentials(expectedSubject);
+    } else if (hostedSecurity) {
+      await clickLabel(chinese ? '打开安全设置' : 'Open security settings');
       await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} &&
         location.pathname === ${JSON.stringify(localSecurity ? '/me/hosted-security' : '/public/me/hosted-security')} && location.hash === ""`), 'issuer-hosted security page');
       assert.equal(await evaluate('fetch("/account/security/mfa/user/session").then(r => r.status)'), 401);
@@ -217,9 +222,9 @@ try {
       assert.equal(pending.length, 1);
       assert(pending[0].secure && pending[0].httpOnly && pending[0].sameSite === 'Lax' &&
         pending[0].domain === 'account.pandacloud.cc' && pending[0].path === '/');
-      await rendered('Change password');
+      await rendered(chinese ? '修改密码' : 'Change password');
       if (localSecurity) {
-        await clickLabel('Set up TOTP');
+        await clickLabel(chinese ? '开始配置 TOTP' : 'Set up TOTP');
         await visible('#totp-code');
         // Keep this disposable fixture's enrollment material inside its isolated browser.
         assert.equal(await evaluate(`(async () => {
@@ -243,29 +248,29 @@ try {
           await window.fillFixtureOtp('#totp-code');
           return true;
         })()`), true);
-        await clickLabel('Confirm TOTP');
-        await rendered('Enabled: 1 TOTP');
-        await clickLabel('Generate new recovery codes');
+        await clickLabel(chinese ? '确认 TOTP' : 'Confirm TOTP');
+        await rendered(chinese ? '已启用：1 个 TOTP' : 'Enabled: 1 TOTP');
+        await clickLabel(chinese ? '生成新恢复码' : 'Generate new recovery codes');
         await visible('#grant-totp-code');
         await fill('#grant-password', password);
         // A fresh TOTP window is required after enrollment.
         await sleep(32000 - Date.now() % 30000);
         await evaluate("window.fillFixtureOtp('#grant-totp-code').then(() => delete window.fillFixtureOtp)");
-        await clickLabel('Verify and continue');
-        await rendered('10 unused recovery code(s)');
+        await clickLabel(chinese ? '验证并继续' : 'Verify and continue');
+        await rendered(chinese ? '10 个未用恢复码' : '10 unused recovery code(s)');
         assert.equal(await evaluate("new Set(Array.from(document.querySelectorAll('div.grid.font-mono > span'), x => x.textContent)).size"), 10);
-        await clickLabel("I've saved the recovery codes");
+        await clickLabel(chinese ? '已保存恢复码' : "I've saved the recovery codes");
         await waitFor(() => evaluate("document.querySelectorAll('div.grid.font-mono > span').length === 0"), 'codes hidden');
       }
-      await clickLabel('Return to account center');
+      await clickLabel(chinese ? '返回账户中心' : 'Return to account center');
       await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === "/me/security" &&
         fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(expectedSubject)})`),
         'return to the original account session');
       await waitFor(() => evaluate("location.hash === ''"), 'return fragment cleared');
       await waitFor(async () => (await handoff()).length === 0, 'handoff cookie deleted');
       assert.equal(network.filter(line => line === 'security return 204').length, 1);
-      await rendered('Returned to the account center.');
-      assert.equal(await evaluate('document.documentElement.lang'), 'en');
+      await rendered(chinese ? '已返回账户中心。' : 'Returned to the account center.');
+      assert.equal(await evaluate('document.documentElement.lang'), chinese ? 'zh-CN' : 'en');
       assert.equal(await evaluate('location.hash'), '');
       console.log('Hosted security accepted the live Auth session and returned to the original Account session.');
     } else {
@@ -573,6 +578,62 @@ async function identityAdmin(users = '/admin/identity/users') {
   console.log('Issuer, Account shell, identity action and logout passed in Chromium.');
 }
 
+async function credentials(subject) {
+  const session = () => evaluate('fetch("/me/api/session").then(r => r.status)');
+  const changed = 'account-updated@example.test';
+  const next = registrationPassword + 'New7';
+  async function relogin(email, password) {
+    assert.equal(await session(), 401);
+    await clickLabel('Sign in again');
+    await waitFor(() => evaluate("['/me/login','/login'].includes(location.pathname)"), 'relogin route');
+    if (await evaluate("location.pathname === '/me/login'")) {
+      await waitFor(() => evaluate(`(() => {
+        const action = [...document.querySelectorAll('a,button')].find(x => x.textContent.trim() === 'Continue to sign in');
+        if (!action) return false;
+        action.click(); return true;
+      })()`), 'continue to sign in');
+    }
+    await login(email, password);
+    await waitFor(() => evaluate(`location.pathname === '/me/security' && fetch('/me/api/session').then(r => r.ok && r.json()).then(s => s.subject === ${JSON.stringify(subject)})`), 'same subject after reauthentication');
+  }
+  await clickLabel('Open security settings');
+  await clickLabel('Change password');
+  for (const password of ['wrong', registrationPassword]) {
+    await fill('#change-email-password', password);
+    await fill('#new-password', next);
+    await clickLabel('Save new password');
+    if (password === 'wrong') {
+      await rendered('Your current password is incorrect.');
+      assert.equal(await session(), 200);
+    }
+  }
+  await rendered('Your password was changed. Please sign in again.');
+  await relogin(registrationEmail, next);
+  await clickLabel('Open security settings');
+  await clickLabel('Change sign-in email');
+  await fill('#new-login-email', changed);
+  await fill('#change-email-password', next);
+  await clickLabel('Send verification email');
+  await visible('#login-email-token');
+  const mail = () => evaluate("fetch('/__fixture/mail').then(r => r.json())");
+  const pending = await mail();
+  assert.equal(pending.address, changed);
+  assert(pending.proof);
+  await fill('#login-email-token', 'invalid');
+  await clickLabel('Confirm change');
+  await rendered('The verification token is incorrect, already used, or expired.');
+  assert.equal((await mail()).notices, 0);
+  assert.equal(await session(), 200);
+  await fill('#login-email-token', pending.proof);
+  await clickLabel('Confirm change');
+  await rendered('Your sign-in email was changed. Please sign in again.');
+  const receipt = await mail();
+  assert.equal(receipt.notices, 1);
+  assert.equal(receipt.previous, registrationEmail);
+  await relogin(changed, next);
+}
+
+
 async function registerAccount(authority) {
   await navigate('/me/login');
   await submit('form[action="/me/register"]');
@@ -701,7 +762,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && ['hosted-security', 'devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis', 'devices-sign-out'].includes(journeyMode);
+  const accountLogin = registerSecurity || emailOnly && ['hosted-security', 'devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis', 'devices-sign-out'].includes(journeyMode);
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);
