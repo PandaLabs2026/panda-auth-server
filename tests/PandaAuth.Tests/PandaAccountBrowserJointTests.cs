@@ -361,9 +361,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 app.UseStaticFiles(new StaticFileOptions { FileProvider = sales, RequestPath = "/sales-workbench" });
             });
         }
+        var callbackSizes = new ConcurrentQueue<(int Cookies, int RequestTarget)>();
         gateway.Run(async context =>
         {
             var host = context.Request.Host.Host;
+            if (personalFirst && host == "account.pandacloud.cc" && context.Request.Path == "/me/callback/login/pandaauth")
+                callbackSizes.Enqueue((context.Request.Headers.Cookie.ToString().Length,
+                    context.Request.Path.Value!.Length + context.Request.QueryString.Value!.Length));
             if (single && host == "account.pandacloud.cc" && context.Request.Path == "/__fixture/reject-session")
             {
                 rejectedSession.RejectCurrent();
@@ -458,6 +462,11 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             throw;
         }
         await gateway.StopAsync();
+        if (personalFirst)
+        {
+            Assert.Equal(5, callbackSizes.Count);
+            output.WriteLine($"Web callbacks: {callbackSizes.Count}, max Cookie characters: {callbackSizes.Max(x => x.Cookies)}, max request target characters: {callbackSizes.Max(x => x.RequestTarget)}");
+        }
 #if ORGANIZATION_JOINT
         bridge?.Verify();
         if (oasis is not null) await OrganizationBridge.VerifySharedIdentityAsync(oasis);
@@ -480,7 +489,14 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 var expectedApplication = made ? ApplicationGrant.PandaMadeAdmin : cloud ? ApplicationGrant.CloudConsole : ApplicationGrant.AccountAdmin;
                 var granted = await db.ApplicationGrants.SingleAsync(g => g.UserId == roleTarget);
                 Assert.Equal(expectedApplication, granted.ApplicationKey);
-                Assert.True(granted.Enabled && granted.Version == 1);
+                Assert.Equal(!personalFirst, granted.Enabled);
+                Assert.Equal(personalFirst ? 2 : 1, granted.Version);
+                if (personalFirst)
+                {
+                    Assert.Equal(OperatorSubject, granted.RevokedBy);
+                    Assert.Equal(1, await db.SecurityEvents.CountAsync(e => e.UserId == roleTarget &&
+                        e.ActorUserId == OperatorSubject && e.TargetId == expectedApplication && e.EventType == "application.revoked"));
+                }
                 Assert.Equal(OperatorSubject, granted.GrantedBy);
                 Assert.Equal(1, await db.SecurityEvents.CountAsync(e => e.UserId == roleTarget &&
                     e.ActorUserId == OperatorSubject && e.TargetId == expectedApplication && e.EventType == "application.granted"));
@@ -734,6 +750,6 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     {
         private int offset;
         public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddSeconds(Volatile.Read(ref offset));
-        internal void Advance() => Interlocked.CompareExchange(ref offset, 60, 0);
+        internal void Advance() => Interlocked.Add(ref offset, 60);
     }
 }
