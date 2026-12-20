@@ -8,6 +8,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
@@ -290,6 +291,14 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     options.ConfigurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
                         Issuer + ".well-known/openid-configuration", new OpenIdConnectConfigurationRetriever(),
                         new HttpDocumentRetriever(adminBackchannel));
+                    if (single)
+                    {
+                        options.Events.OnTicketReceived = context =>
+                        {
+                            Assert.True(context.Properties!.UpdateTokenValue("expires_at", DateTimeOffset.UtcNow.AddSeconds(-1).ToString("o")));
+                            return Task.CompletedTask;
+                        };
+                    }
                 });
             });
         });
