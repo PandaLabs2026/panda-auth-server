@@ -694,7 +694,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 throw new InvalidOperationException("Unexpected identity fixture origin.");
             if (uri.Port == 5200 && uri.AbsolutePath == PandaAuthAdminApi.Session &&
                 rejectedSession.Denies(request.Headers.Authorization?.Parameter))
-                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
             var backend = uri.Port switch
             {
                 5200 => auth,
