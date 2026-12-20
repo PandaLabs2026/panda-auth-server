@@ -1,4 +1,7 @@
+using System.IO;
+using System.Net.Sockets;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Shared;
 namespace PandaAuth.Server.Configuration;
@@ -53,9 +56,31 @@ public static class CloudControlRegistrationCommand
             var operation = consoleOnly ? "cloud-control-console-read-and-check-registration-v1" : "cloud-control-registration-only-v1";
             OperationalCommand.Write(output,new {Schema=1,Valid=true,Operation=operation});return 0;
         }
-        catch(Exception)
+        catch (Exception error)
         {
-            OperationalCommand.Write(output,new ConfigurationReport(1,false,[new("Auth:CloudControl","cloud_control_registration_failed")]));return 2;
+            var code = audit ? AuditFailureCode(error) : "cloud_control_registration_failed";
+            OperationalCommand.Write(output, new ConfigurationReport(1, false, [new("Auth:CloudControl", code)]));
+            return 2;
         }
     }
+
+    internal static string AuditFailureCode(Exception error) => error switch
+    {
+        // Only known, fixed application errors and SQLSTATEs enter the report.
+        InvalidOperationException { Message:
+            "CLOUD_CONTROL_EXISTING_API_REQUIRED" or "CLOUD_CONTROL_API_DRIFT" or
+            "CLOUD_CONTROL_CONSOLE_SCOPE_CLIENT_DRIFT" or "CLOUD_CONTROL_EXISTING_WEB_REQUIRED" or
+            "CLOUD_CONTROL_WEB_DRIFT" } => "cloud_control_audit_client_drift",
+        InvalidOperationException { Message:
+            "CLOUD_CONTROL_FLEET_SCOPE_REQUIRED" or "CLOUD_CONTROL_SCOPE_RESOURCE_DRIFT" }
+            => "cloud_control_audit_scope_drift",
+        PostgresException { SqlState: "28000" or "28P01" } => "cloud_control_audit_pg_authentication",
+        PostgresException { SqlState: "42501" } => "cloud_control_audit_pg_permission",
+        PostgresException postgres when postgres.SqlState.StartsWith("08", StringComparison.Ordinal)
+            => "cloud_control_audit_pg_connection",
+        NpgsqlException { InnerException: IOException or SocketException or TimeoutException }
+            => "cloud_control_audit_pg_connection",
+        ArgumentException => "cloud_control_audit_configuration",
+        _ => "cloud_control_registration_failed"
+    };
 }
