@@ -150,7 +150,8 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
 
     internal async Task<JsonElement> IssueAsync(HttpClient browser, string clientId, string scopes = "openid roles offline_access",
         Func<Task>? beforeExchange = null, HttpStatusCode expected = HttpStatusCode.OK, Uri? callbackUri = null,
-        string userName = "security-admin", bool silent = false, bool publicClient = false, HttpClient? tokenClient = null)
+        string userName = "security-admin", bool silent = false, bool publicClient = false, HttpClient? tokenClient = null,
+        bool requireFreshLogin = false)
     {
         var redirectUri = callbackUri?.AbsoluteUri ?? "http://localhost/callback";
         var authorize = "/connect/authorize?client_id=" + Uri.EscapeDataString(clientId) +
@@ -164,6 +165,7 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
             Assert.Equal(HttpStatusCode.Redirect, redirected.StatusCode);
             callback = redirected.Headers.Location!;
         }
+        else if (requireFreshLogin) callback = await CompleteAuthorizationAsync(browser, authorize + "&max_age=0", userName, followLoginReturn: true);
         else callback = await CompleteAuthorizationAsync(browser, authorize, userName);
         var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(callback.Query);
         Assert.True(query.ContainsKey("code"), "Authorization did not return a code.");
@@ -181,7 +183,8 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         return result.RootElement.Clone();
     }
 
-    internal async Task<Uri> CompleteAuthorizationAsync(HttpClient browser, string authorize, string userName = "security-admin")
+    internal async Task<Uri> CompleteAuthorizationAsync(HttpClient browser, string authorize, string userName = "security-admin",
+        bool followLoginReturn = false)
     {
         using var challenge = await browser.GetAsync(authorize);
         Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
@@ -228,6 +231,12 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
             });
             using var assertion = await browser.PostAsync("/account/mfa/challenge/totp", proof);
             Assert.Equal(HttpStatusCode.Redirect, assertion.StatusCode);
+        }
+        if (followLoginReturn)
+        {
+            Assert.StartsWith("/account/login", challenge.Headers.Location!.OriginalString);
+            Assert.DoesNotContain("max_age=0", login.Headers.Location!.OriginalString);
+            authorize = login.Headers.Location.OriginalString;
         }
         using var authorization = await browser.GetAsync(authorize);
         Assert.Equal(HttpStatusCode.Redirect, authorization.StatusCode);

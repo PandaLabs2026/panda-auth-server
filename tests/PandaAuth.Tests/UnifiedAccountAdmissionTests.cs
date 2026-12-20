@@ -143,6 +143,48 @@ public sealed class UnifiedAccountAdmissionTests
     public Task OasisSharedWebReusesAccountAndRevokesOnlyLinkedSession(string first, string second) =>
         VerifySharedSessionAsync("oasis-shared-web", first, second);
 
+    [PostgresFact]
+    public async Task OasisSharedWebFreshLoginAdvancesVerifiedAuthenticationTimeForTheSamePublicSubject()
+    {
+        const string oasis = "oasis-shared-web";
+        const string account = "panda-account-web";
+        const string email = "security-admin@example.test";
+        await using var fixture = await AccountFixtureAsync(oasis);
+        await fixture.RegisterClientAsync(oasis, publicClient: true);
+        await fixture.RegisterClientAsync(account, publicClient: true);
+        await using (var db = fixture.Context())
+        {
+            var user = await db.Users.SingleAsync(user => user.Id == fixture.UserId);
+            user.Audience = AccountAudience.Public;
+            await db.SaveChangesAsync();
+        }
+        using var browser = fixture.Browser();
+        await fixture.IssueAsync(browser, account, "openid", userName: email);
+        var inherited = await fixture.IssueAsync(browser, oasis, "openid", silent: true);
+        await Task.Delay(TimeSpan.FromMilliseconds(1100));
+        var renewed = await fixture.IssueAsync(browser, oasis, "openid", userName: email, requireFreshLogin: true);
+
+        var keys = new Microsoft.IdentityModel.Tokens.JsonWebKeySet(await browser.GetStringAsync("/.well-known/jwks"));
+        var handler = new Microsoft.IdentityModel.JsonWebTokens.JsonWebTokenHandler { MapInboundClaims = false };
+        async Task<long> AuthenticationTimeAsync(JsonElement tokens)
+        {
+            var jwt = tokens.GetProperty("id_token").GetString()!;
+            var validated = await handler.ValidateTokenAsync(jwt, new Microsoft.IdentityModel.Tokens.TokenValidationParameters
+            {
+                ValidIssuer = "http://localhost/", ValidAudience = oasis, IssuerSigningKeys = keys.GetSigningKeys(),
+                ValidateIssuerSigningKey = true, ValidateIssuer = true, ValidateAudience = true,
+                ValidateLifetime = true, RequireExpirationTime = true, RequireSignedTokens = true,
+            });
+            Assert.True(validated.IsValid, "Expected a valid signed Oasis ID token.");
+            Assert.Equal(fixture.UserId, validated.Claims[Claims.Subject]);
+            Assert.Equal("security-nonce", validated.Claims[Claims.Nonce]);
+            using var payload = JsonDocument.Parse(Microsoft.IdentityModel.Tokens.Base64UrlEncoder.DecodeBytes(jwt.Split('.')[1]));
+            return payload.RootElement.GetProperty(Claims.AuthenticationTime).GetInt64();
+        }
+        Assert.True(await AuthenticationTimeAsync(renewed) > await AuthenticationTimeAsync(inherited));
+        Assert.False((await GetUserInfoAsync(browser, renewed)).TryGetProperty("provisioning_mfa", out _));
+    }
+
     [PostgresTheory]
     [InlineData("cloud-console-web", "panda-account-web")]
     [InlineData("panda-account-web", "cloud-console-web")]
