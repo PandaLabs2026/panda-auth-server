@@ -394,6 +394,10 @@ async function identityAdmin(users = '/admin/identity/users') {
   }
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(users)}`), 'Account shell return');
   if (journeyMode === 'organizations') return;
+  if (emailOnly) {
+    const email = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(session => session.email)");
+    assert.equal(email, operatorLogin);
+  }
   await waitFor(() => evaluate(`(() => {
     if (document.body.innerText.includes('browser-role-target@example.test')) return true;
     const link = [...document.querySelectorAll('a')].find(x => x.textContent.trim() === '继续身份验证');
