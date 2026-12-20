@@ -213,6 +213,62 @@ public class LoginCookieTests
     }
 
     [Fact]
+    public async Task MfaEvidence_TracksTheLatestEventOnlyOnTheOriginalLogin()
+    {
+        var clock = new AuthenticationClock();
+        using var provider = TestUserStoreHost.Create(clock: clock);
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "editor" };
+        await provider.GetRequiredService<UserService>().CreateAsync(user, "Strong!Pass123");
+        var first = await IssueAsync(provider, user);
+        var other = await IssueAsync(provider, user);
+
+        async Task<string> Mark(string cookie, string method)
+        {
+            using var scope = provider.CreateScope();
+            var context = Context(scope.ServiceProvider, cookie);
+            await scope.ServiceProvider.GetRequiredService<LoginSessionService>().MarkMfaAsync(context, method);
+            return context.Response.Headers.SetCookie.Single()!.Split(';')[0];
+        }
+
+        async Task<System.Security.Claims.ClaimsPrincipal> Principal(string cookie)
+        {
+            using var scope = provider.CreateScope();
+            var session = await Context(scope.ServiceProvider, cookie).AuthenticateAsync(LoginSessionService.Scheme);
+            Assert.True(session.Succeeded);
+            return await TestUserStoreHost.CreateAuthorizationController(provider)
+                .CreatePrincipalAsync(user, [OpenIddict.Abstractions.OpenIddictConstants.Scopes.OpenId], session.Principal!);
+        }
+
+        var verified = clock.GetUtcNow().ToUnixTimeSeconds();
+        var totp = await Mark(first, MfaClaimTypes.Totp);
+        var sid = Assert.Single((await Principal(totp)).FindAll(PandaAuthClaims.SsoSessionId)).Value;
+        var second = await Principal(other);
+        Assert.NotEqual(sid, Assert.Single(second.FindAll(PandaAuthClaims.SsoSessionId)).Value);
+        Assert.Empty(second.FindAll(MfaClaimTypes.VerifiedAt));
+        Assert.Empty(second.FindAll(MfaClaimTypes.Method));
+
+        var window = TimeSpan.FromMinutes(10);
+        foreach (var age in new[] { -1, 0, 599, 600, 601 })
+        {
+            var issued = await Principal(totp);
+            Assert.Equal(MfaClaimTypes.Totp, Assert.Single(issued.FindAll(MfaClaimTypes.Method)).Value);
+            Assert.Equal(verified.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                Assert.Single(issued.FindAll(MfaClaimTypes.VerifiedAt)).Value);
+            var now = DateTimeOffset.FromUnixTimeSeconds(verified + age);
+            Assert.Equal(age is >= 0 and <= 600, RecentMfaRequirement.HasValidMfa(issued, now, window));
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(60));
+        var recovery = await Principal(await Mark(totp, MfaClaimTypes.RecoveryCode));
+        Assert.Equal(sid, Assert.Single(recovery.FindAll(PandaAuthClaims.SsoSessionId)).Value);
+        Assert.Equal(MfaClaimTypes.RecoveryCode, Assert.Single(recovery.FindAll(MfaClaimTypes.Method)).Value);
+        Assert.Equal((verified + 60).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            Assert.Single(recovery.FindAll(MfaClaimTypes.VerifiedAt)).Value);
+        // The general MFA helper alone cannot establish a recent TOTP event.
+        Assert.True(RecentMfaRequirement.HasValidMfa(recovery, clock.GetUtcNow(), window));
+    }
+
+    [Fact]
     public async Task LegacyMfaReconfiguration_UsesSeparateRestrictedCookieScheme()
     {
         using var provider = TestUserStoreHost.Create();
