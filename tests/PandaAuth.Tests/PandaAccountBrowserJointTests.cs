@@ -89,6 +89,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true);
 
     [PostgresFact]
+    public Task IdentityGrantDoesNotAssignRolesAndCanBeRevokedThroughAccount() =>
+        RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, identityGrant: true);
+
+    [PostgresFact]
     public Task IdentityOnlyOperatorGrantsCloudAccessThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, cloud: true);
 
@@ -118,7 +122,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task AccountDevicesRevokeOnlyTheOtherBrowser() =>
         RunJointAsync(unified: true, emailOnly: true, devices: true);
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, string? publicJourney = null)
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, string? publicJourney = null)
     {
         var release = new BrowserRelease();
         var oasisLogin = oasisFirst.HasValue;
@@ -478,7 +482,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, publicJourney); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, publicJourney); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -509,12 +513,19 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             if (independent || migration)
             {
                 if (migration) Assert.Equal(1, await db.ApplicationGrants.CountAsync());
-                var expectedApplication = made ? ApplicationGrant.PandaMadeAdmin : cloud ? ApplicationGrant.CloudConsole : ApplicationGrant.AccountAdmin;
+                var expectedApplication = identityGrant ? ApplicationGrant.IdentityAdmin :
+                    made ? ApplicationGrant.PandaMadeAdmin : cloud ? ApplicationGrant.CloudConsole : ApplicationGrant.AccountAdmin;
                 var granted = await db.ApplicationGrants.SingleAsync(g => g.UserId == roleTarget);
                 Assert.Equal(expectedApplication, granted.ApplicationKey);
-                Assert.Equal(!personalFirst, granted.Enabled);
-                Assert.Equal(personalFirst ? 2 : 1, granted.Version);
-                if (personalFirst)
+                var revoked = personalFirst || identityGrant;
+                Assert.Equal(!revoked, granted.Enabled);
+                Assert.Equal(revoked ? 2 : 1, granted.Version);
+                if (identityGrant)
+                {
+                    Assert.False(await db.UserRoles.AnyAsync(r => r.UserId == roleTarget));
+                    Assert.False(await db.SecurityEvents.AnyAsync(e => e.UserId == roleTarget && e.EventType == "user.roles_changed"));
+                }
+                if (revoked)
                 {
                     Assert.Equal(OperatorSubject, granted.RevokedBy);
                     Assert.Equal(1, await db.SecurityEvents.CountAsync(e => e.UserId == roleTarget &&
@@ -648,7 +659,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single, string? publicJourney)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single, bool identityGrant, string? publicJourney)
     {
         using var process = new Process
         {
@@ -662,7 +673,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
+                    identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },
             },
         };
