@@ -58,7 +58,10 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
                 ReturnState = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32)) });
         if (response.StatusCode != HttpStatusCode.OK) return BackendStatus(response);
         var result = await ReadAsync<RolePreview>(response.Content, context.RequestAborted);
-        if (result?.Mode == "hosted") return await BeginAsync(context, identity, binding, UpdateRoles, target, ordered);
+        // Older clients expect a destination immediately. New clients request it only on explicit continuation.
+        if (result?.Mode == "hosted")
+            return change.DeferHosted ? Results.Ok(new { mode = "hosted" })
+                : await BeginAsync(context, identity, binding, UpdateRoles, target, ordered);
         if (result?.Mode == "stepUp") return Results.Ok(new { mode = "stepUp" });
         return result is { Mode: "inline", OperationId: not null, Added: not null, Removed: not null }
             ? Results.Ok(result) : Results.StatusCode(503);
@@ -265,7 +268,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     internal static (Type, string) PendingKey(string instance) => (typeof(HostedIdentityActions), instance);
     private static bool ValidTarget(string target) => target.Length is > 0 and <= 450 && target.All(IsUrlCharacter);
     private sealed record RoleDetail(string Id, string[] Roles);
-    private sealed record RoleChange(string TargetId, string[] Roles);
+    private sealed record RoleChange(string TargetId, string[] Roles, bool DeferHosted = false);
     private sealed record RotationRequest(string TargetId);
     private sealed record RotationReply(string Location);
     private sealed record GrantRequest(string TargetId, AdminApplicationChange Change);

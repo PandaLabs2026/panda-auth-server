@@ -11,7 +11,7 @@ const registerSecurity = ['public-security', 'public-security-zh', 'public-crede
 const hostedSecurity = registerSecurity || journeyMode === 'hosted-security';
 const deviceJourney = ['devices', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
 const chinese = journeyMode === 'public-security-zh';
-const inlineRoles = ['roles-inline', 'roles-expired'].includes(journeyMode);
+const inlineRoles = ['roles-inline', 'roles-expired', 'roles-defer'].includes(journeyMode);
 const publicRoles = inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
 const identityJourney = publicRoles || ['identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
@@ -506,7 +506,8 @@ async function identityAdmin(users = '/admin/identity/users') {
   if (publicRoles) {
     assert.equal(await evaluate("document.body.innerText.includes('订单与权益')"), false);
     assert.equal(await evaluate("fetch('/admin/api/identity/actions/application-grant', {method:'POST'}).then(r => r.status)"), 404);
-    const attempts = journeyMode === 'roles-expired' ? ['expired', 'add', 'remove'] : ['add', 'remove'];
+    const attempts = journeyMode === 'roles-defer' ? ['cancel', 'continue']
+      : journeyMode === 'roles-expired' ? ['expired', 'add', 'remove'] : ['add', 'remove'];
     for (const attempt of attempts) {
       const adding = attempt !== 'remove';
       const target = `[...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'))`;
@@ -519,7 +520,18 @@ async function identityAdmin(users = '/admin/identity/users') {
       const reader = `[...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'reader')?.querySelector('input')`;
       assert.equal(await evaluate(`${reader}?.checked`), !adding);
       await evaluate(`${reader}.click()`);
-      if (inlineRoles) {
+      if (journeyMode === 'roles-defer') {
+        await evaluate(`[...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'admin').querySelector('input').click()`);
+        await clickLabel('核对角色变更');
+        await rendered('此操作需要在 auth.pandacloud.cc');
+        assert.equal(await evaluate('location.origin'), origin);
+        assert.equal(await evaluate("document.body.innerText.includes('确认角色变更')"), false);
+        if (attempt === 'cancel') {
+          await clickLabel('取消');
+          await waitFor(() => evaluate("!document.querySelector('#role-editor-title')"), 'cancel hosted preview');
+          continue;
+        }
+      } else if (inlineRoles) {
         await clickLabel('核对角色变更');
         if (attempt === 'expired') {
           await rendered('验证后请重新选择角色');
@@ -555,7 +567,7 @@ async function identityAdmin(users = '/admin/identity/users') {
       assert.equal(await evaluate("document.title"), "Panda Account | Panda Labs");
       assert.equal(await evaluate("document.querySelector('.account .brand').innerText.trim()"), "Panda Account");
       assert.equal(await evaluate(`!!document.querySelector('footer, [src^="/me/"], [href^="/me/"]')`), false);
-      if (journeyMode === 'roles-account') {
+      if (journeyMode === 'roles-account' || journeyMode === 'roles-defer') {
         await rendered('无法核验发起操作时的登录会话或权限，本页未提交操作');
         assert.equal(await evaluate("document.querySelector('#action-confirm').hidden"), true);
         return;
