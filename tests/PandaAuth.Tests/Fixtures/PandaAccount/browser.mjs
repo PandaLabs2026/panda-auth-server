@@ -40,10 +40,15 @@ async function waitFor(probe, detail, attempts = journeyMode === 'organizations'
 async function command(method, params = {}) {
   const id = ++sequence;
   return new Promise((resolve, reject) => {
+    function closed() {
+      reject(new Error('DevTools disconnected during ' + method));
+    }
+    socket.addEventListener('close', closed, { once: true });
     function receive(event) {
       const item = JSON.parse(event.data);
       if (item.id !== id) return;
       socket.removeEventListener('message', receive);
+      socket.removeEventListener('close', closed);
       if (item.error) reject(new Error(item.error.message));
       else resolve(item.result);
     }
@@ -112,6 +117,10 @@ try {
   });
   socket.addEventListener('message', event => {
     const item = JSON.parse(event.data);
+    if (item.method === 'Network.responseReceived') {
+      const { url, status } = item.params.response;
+      if (url === origin + '/me/api/security/return') network.push('security return ' + status);
+    }
     if (item.method === 'Network.requestWillBeSent') {
       const url = new URL(item.params.request.url);
       if (item.params.type === 'Document') network.push(`${item.params.request.method} ${url.origin}${url.pathname} (${url.pathname.length + url.search.length} characters)`);
@@ -120,7 +129,10 @@ try {
       network.push(item.params.errorText);
   });
   await command('Network.enable');
-  await command('Page.addScriptToEvaluateOnNewDocument', { source: 'localStorage.setItem("i18n-locale", "en")' });
+  const localeKey = ['hosted-security', 'public-security'].includes(journeyMode) ? 'panda.me.lang' : 'i18n-locale';
+  await command('Page.addScriptToEvaluateOnNewDocument', {
+    source: `localStorage.setItem(${JSON.stringify(localeKey)}, "en")`,
+  });
   if (['devices', 'devices-sign-out', 'devices-second'].includes(journeyMode)) {
     await deviceSessions();
   } else if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
@@ -171,25 +183,40 @@ try {
     await command('Network.setBlockedURLs', { urls: ['*.woff2'] });
     await identityAdmin();
   } else if (platformSubject) {
-    const hostedSecurity = journeyMode === 'hosted-security';
+    const hostedSecurity = ['hosted-security', 'public-security'].includes(journeyMode);
     const localSecurity = hostedSecurity && emailOnly;
     const loginOrigin = localSecurity ? origin : issuer;
     const loginPath = localSecurity ? '/login' : '/account/login';
     const destination = hostedSecurity ? '/me/security' : '/me/my-apps';
-    await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=' + encodeURIComponent(destination) });
-    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} &&
-      location.pathname === ${JSON.stringify(loginPath)} && new URLSearchParams(location.search).has("continuation")`), 'unified public sign-in');
-    const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
-    assert(password, 'Platform fixture credentials are missing');
-    await login(operatorLogin, password);
-    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(destination)} &&
-      fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
-      'PandaAccount session with the original platform subject');
+    let expectedSubject = platformSubject;
+    let password;
+    if (journeyMode === 'public-security') {
+      expectedSubject = await registerAccount(origin);
+      assert.notEqual(expectedSubject, platformSubject);
+      password = registrationPassword;
+      await navigate('/me/security');
+    } else {
+      await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=' + encodeURIComponent(destination) });
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} &&
+        location.pathname === ${JSON.stringify(loginPath)} && new URLSearchParams(location.search).has("continuation")`), 'unified public sign-in');
+      password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
+      assert(password, 'Platform fixture credentials are missing');
+      await login(operatorLogin, password);
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(destination)} &&
+        fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
+        'PandaAccount session with the original platform subject');
+    }
     if (hostedSecurity) {
       await clickLabel('Open security settings');
       await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} &&
-        location.pathname === "/public/me/hosted-security" && location.hash === ""`), 'issuer-hosted security page');
+        location.pathname === ${JSON.stringify(localSecurity ? '/me/hosted-security' : '/public/me/hosted-security')} && location.hash === ""`), 'issuer-hosted security page');
       assert.equal(await evaluate('fetch("/account/security/mfa/user/session").then(r => r.status)'), 401);
+      const handoff = async () => (await command('Network.getCookies', { urls: [origin + '/'] }))
+        .cookies.filter(cookie => cookie.name === '__Host-PandaSecurityHandoff');
+      const pending = await handoff();
+      assert.equal(pending.length, 1);
+      assert(pending[0].secure && pending[0].httpOnly && pending[0].sameSite === 'Lax' &&
+        pending[0].domain === 'account.pandacloud.cc' && pending[0].path === '/');
       await rendered('Change password');
       if (localSecurity) {
         await clickLabel('Set up TOTP');
@@ -197,30 +224,48 @@ try {
         // Keep this disposable fixture's enrollment material inside its isolated browser.
         assert.equal(await evaluate(`(async () => {
           if (location.origin !== 'https://account.pandacloud.cc' ||
-              location.pathname !== '/public/me/hosted-security') return false;
-          const input = document.querySelector('#totp-code');
+              location.pathname !== '/me/hosted-security') return false;
           const secret = document.querySelector('code.break-all')?.textContent;
           if (!/^[A-Z2-7]+$/.test(secret ?? '')) return false;
           const bits = Array.from(secret, c =>
             'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')).join('');
           const bytes = Uint8Array.from(bits.match(/.{8}/g), b => parseInt(b, 2));
           const key = await crypto.subtle.importKey('raw', bytes, {name:'HMAC', hash:'SHA-1'}, false, ['sign']);
-          const counter = new DataView(new ArrayBuffer(8));
-          counter.setBigUint64(0, BigInt(Math.floor(Date.now() / 30000)));
-          const mac = new DataView(await crypto.subtle.sign('HMAC', key, counter.buffer));
-          const code = (mac.getUint32(mac.getUint8(19) & 15) & 0x7fffffff) % 1000000;
-          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, String(code).padStart(6, '0'));
-          input.dispatchEvent(new Event('input', { bubbles: true }));
+          window.fillFixtureOtp = async selector => {
+            const counter = new DataView(new ArrayBuffer(8));
+            counter.setBigUint64(0, BigInt(Math.floor(Date.now() / 30000)));
+            const mac = new DataView(await crypto.subtle.sign('HMAC', key, counter.buffer));
+            const code = (mac.getUint32(mac.getUint8(19) & 15) & 0x7fffffff) % 1000000;
+            const field = document.querySelector(selector);
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, String(code).padStart(6, '0'));
+            field.dispatchEvent(new Event('input', { bubbles: true }));
+          };
+          await window.fillFixtureOtp('#totp-code');
           return true;
         })()`), true);
         await clickLabel('Confirm TOTP');
         await rendered('Enabled: 1 TOTP');
+        await clickLabel('Generate new recovery codes');
+        await visible('#grant-totp-code');
+        await fill('#grant-password', password);
+        // A fresh TOTP window is required after enrollment.
+        await sleep(32000 - Date.now() % 30000);
+        await evaluate("window.fillFixtureOtp('#grant-totp-code').then(() => delete window.fillFixtureOtp)");
+        await clickLabel('Verify and continue');
+        await rendered('10 unused recovery code(s)');
+        assert.equal(await evaluate("new Set(Array.from(document.querySelectorAll('div.grid.font-mono > span'), x => x.textContent)).size"), 10);
+        await clickLabel("I've saved the recovery codes");
+        await waitFor(() => evaluate("document.querySelectorAll('div.grid.font-mono > span').length === 0"), 'codes hidden');
       }
       await clickLabel('Return to account center');
       await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === "/me/security" &&
-        fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
+        fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(expectedSubject)})`),
         'return to the original account session');
+      await waitFor(() => evaluate("location.hash === ''"), 'return fragment cleared');
+      await waitFor(async () => (await handoff()).length === 0, 'handoff cookie deleted');
+      assert.equal(network.filter(line => line === 'security return 204').length, 1);
       await rendered('Returned to the account center.');
+      assert.equal(await evaluate('document.documentElement.lang'), 'en');
       assert.equal(await evaluate('location.hash'), '');
       console.log('Hosted security accepted the live Auth session and returned to the original Account session.');
     } else {
@@ -504,7 +549,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   console.log('Issuer, Account shell, identity action and logout passed in Chromium.');
 }
 
-async function registerAndSubscribe() {
+async function registerAccount(authority) {
   await navigate('/me/login');
   await submit('form[action="/me/register"]');
   await fill('input[name=Email]', registrationEmail);
@@ -517,7 +562,7 @@ async function registerAndSubscribe() {
   await submit('input[name=Password]');
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
     fetch("/me/api/session").then(r => r.status === 200)`), 'OIDC callback and authenticated session');
-  assert(network.some(request => request.includes(`${issuer}/connect/authorize`)), 'Account login must use the Auth issuer');
+  assert(network.some(request => request.includes(`${authority}/connect/authorize`)), 'Account login must use the Auth issuer');
   assert(network.some(request => request.includes(`${origin}/me/callback/login/pandaauth`)), 'Account login must return to /me');
   const { cookies: accountCookies } = await command('Network.getCookies', { urls: [origin + '/me/'] });
   assert(accountCookies.length > 0 && accountCookies.every(cookie => cookie.domain === 'account.pandacloud.cc'),
@@ -525,6 +570,11 @@ async function registerAndSubscribe() {
 
   const publicSubject = await evaluate('fetch("/me/api/session").then(r => r.json()).then(s => s.subject)');
   assert(publicSubject, "Authenticated subject is missing");
+  return publicSubject;
+}
+
+async function registerAndSubscribe() {
+  const publicSubject = await registerAccount(issuer);
   await navigate('/me/profile');
   await clickLabel('Edit profile');
   await fill('#profile-name', 'PandaAccount Browser Fixture');

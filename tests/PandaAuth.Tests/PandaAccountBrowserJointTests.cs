@@ -66,6 +66,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task PlatformAccountOpensPublicAccountCenterWithTheSameSubject(bool emailOnly) => RunJointAsync(unified: true, emailOnly);
 
     [PostgresFact]
+    public Task AccountSecurityUsesNewPublicRegistration() =>
+        RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, register: true);
+
+    [PostgresFact]
     public Task AccountSecurityUsesSameOriginLoginAndServerBundle() =>
         RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true);
 
@@ -111,7 +115,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task AccountDevicesRevokeOnlyTheOtherBrowser() =>
         RunJointAsync(unified: true, emailOnly: true, devices: true);
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false)
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool register = false)
     {
         var release = new BrowserRelease();
         var oasisLogin = oasisFirst.HasValue;
@@ -379,7 +383,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     "public-email" => "/account/public/login/email",
                     _ => "/account/login",
                 };
-            if (host == "auth.pandacloud.cc" && context.Request.Path == "/__fixture/mail")
+            if (host == (register ? loginHost : "auth.pandacloud.cc") && context.Request.Path == "/__fixture/mail")
             {
                 await context.Response.WriteAsJsonAsync(new { proof = mail.Proof });
                 return;
@@ -417,6 +421,22 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     }
                 }
             }
+            // Mirror Account's public entry rewrite. The bundle still uses issuer asset paths.
+            if (accountSecurity && host == loginHost)
+            {
+                if (context.Request.Path == "/me/hosted-security" && context.Request.Method is "GET" or "HEAD")
+                    context.Request.Path = PandaAuthProfileApi.HostedSecurityPage;
+                else if (context.Request.Path == PandaAuthProfileApi.HostedSecurityPage)
+                {
+                    context.Response.StatusCode = StatusCodes.Status404NotFound;
+                    return;
+                }
+                if (context.Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityPage) ||
+                    context.Request.Path.StartsWithSegments("/account/security/mfa/user"))
+                    context.Request.Headers.Cookie = string.Join("; ", context.Request.Cookies
+                        .Where(pair => pair.Key != "__Host-PandaSecurityHandoff")
+                        .Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}"));
+            }
             var transport = host switch
             {
                 "auth.pandacloud.cc" => authTransport,
@@ -451,7 +471,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, register); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -609,7 +629,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single, bool register)
     {
         using var process = new Process
         {
@@ -623,7 +643,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : hostedSecurity ? "hosted-security" : string.Empty,
+                    single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : register ? "public-security" : hostedSecurity ? "hosted-security" : string.Empty,
                 },
             },
         };
