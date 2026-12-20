@@ -26,7 +26,7 @@ namespace PandaAuth.Server.Features.Admin;
 [Route("~/admin-api/users")]
 [RequireConfirmedEmail]
 [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme, Policy = AdminApiAuthorization.PolicyName)]
-public sealed class AdminUsersController(
+public sealed partial class AdminUsersController(
     UserService userManager,
     RoleService roleManager,
     SessionSecurityService sessionSecurity,
@@ -705,6 +705,12 @@ public sealed class AdminUsersController(
         {
             return grantDenied;
         }
+        return await ApplyRolesAsync(id, request, cancellationToken);
+    }
+
+    private async Task<IActionResult> ApplyRolesAsync(string id, AdminUserRolesRequest? request,
+        CancellationToken cancellationToken, Guid? inlineOperation = null)
+    {
         if (request?.Roles is null || request.Roles.Any(string.IsNullOrWhiteSpace))
         {
             return Problem(statusCode: StatusCodes.Status400BadRequest, title: "无效的角色集合",
@@ -788,7 +794,10 @@ public sealed class AdminUsersController(
         var actualRoles = await userManager.GetRolesAsync(user);
         await audit.RecordAsync(
             AdminAuditing.Entry(User!, AdminAuditAction.UserUpdateRoles, "user", user.Id,
-                new { userName = user.UserName, from = currentRoles.ToArray(), to = actualRoles.ToArray() },
+                inlineOperation.HasValue
+                    ? (object)new { userName = user.UserName, from = currentRoles.ToArray(), to = actualRoles.ToArray(),
+                        operationId = inlineOperation.Value, risk = "L2-B", method = MfaClaimTypes.Totp }
+                    : new { userName = user.UserName, from = currentRoles.ToArray(), to = actualRoles.ToArray() },
                 HttpContext.Connection.RemoteIpAddress?.ToString()),
             cancellationToken);
         await securityEvents.RecordAsync(SecurityEventEntryFor(

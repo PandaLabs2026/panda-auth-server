@@ -23,7 +23,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     {
         var binding = await ActiveAsync(context, identity);
         return binding.Binding is null ? Results.StatusCode(binding.Status)
-            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly, settings.GrantActionsOnly, settings.SingleAdminMigration });
+            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly, settings.GrantActionsOnly, settings.SingleAdminMigration, settings.InlineRoles });
     }
 
     public async Task<IResult> ReadRolesAsync(string targetId, HttpContext context, AuthenticateResult identity)
@@ -39,7 +39,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         return confirmed.Binding is null ? Results.StatusCode(confirmed.Status) : Results.Ok(new { detail.Roles });
     }
 
-    public async Task<IResult> PrepareAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
+    public async Task<IResult> PrepareAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf, bool preview = false)
     {
         if (!await ValidPostAsync(context, csrf)) return Results.StatusCode(403);
         var current = await ActiveAsync(context, identity);
@@ -52,7 +52,33 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
             return Results.BadRequest();
 
         var ordered = roles.Order(StringComparer.Ordinal).ToArray();
-        return await BeginAsync(context, identity, binding, UpdateRoles, target, ordered);
+        if (!preview) return await BeginAsync(context, identity, binding, UpdateRoles, target, ordered);
+        using var response = await SendAsync(context, HttpMethod.Post, PreparePath + "/roles/preview", identity,
+            new { Operation = UpdateRoles, TargetId = target, Roles = ordered, ShellSession = binding.Session,
+                ReturnState = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32)) });
+        if (response.StatusCode != HttpStatusCode.OK) return BackendStatus(response);
+        var result = await ReadAsync<RolePreview>(response.Content, context.RequestAborted);
+        if (result?.Mode == "hosted") return await BeginAsync(context, identity, binding, UpdateRoles, target, ordered);
+        if (result?.Mode == "stepUp") return Results.Ok(new { mode = "stepUp" });
+        return result is { Mode: "inline", OperationId: not null, Added: not null, Removed: not null }
+            ? Results.Ok(result) : Results.StatusCode(503);
+    }
+
+    private sealed record RolePreview(string Mode, Guid? OperationId, string[]? Added, string[]? Removed);
+
+    public async Task<IResult> ConfirmRolesAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
+    {
+        if (!await ValidPostAsync(context, csrf)) return Results.StatusCode(403);
+        var input = await ReadAsync<JsonElement>(context.Request, context.RequestAborted);
+        if (input.ValueKind != JsonValueKind.Object || input.EnumerateObject().Count() != 1 ||
+            !input.TryGetProperty("operationId", out var id) || id.ValueKind != JsonValueKind.String ||
+            !id.TryGetGuid(out var operationId) || operationId == Guid.Empty) return Results.BadRequest();
+        var current = await ActiveAsync(context, identity);
+        if (current.Binding is not { } binding) return Results.StatusCode(current.Status);
+        using var response = await SendAsync(context, HttpMethod.Post, PreparePath + "/roles/confirm", identity,
+            new { operationId, ShellSession = binding.Session });
+        return response.StatusCode == HttpStatusCode.OK
+            ? Results.Ok(new { auditReference = operationId }) : BackendStatus(response);
     }
 
     public async Task<IResult> PrepareGrantAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)

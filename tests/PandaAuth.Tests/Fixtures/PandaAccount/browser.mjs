@@ -11,7 +11,8 @@ const registerSecurity = ['public-security', 'public-security-zh', 'public-crede
 const hostedSecurity = registerSecurity || journeyMode === 'hosted-security';
 const deviceJourney = ['devices', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
 const chinese = journeyMode === 'public-security-zh';
-const publicRoles = journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
+const inlineRoles = journeyMode === 'roles-inline';
+const publicRoles = inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
 const identityJourney = publicRoles || ['identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
@@ -516,6 +517,16 @@ async function identityAdmin(users = '/admin/identity/users') {
       const reader = `[...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'reader')?.querySelector('input')`;
       assert.equal(await evaluate(`${reader}?.checked`), !adding);
       await evaluate(`${reader}.click()`);
+      if (inlineRoles) {
+        await clickLabel('核对角色变更');
+        await rendered(adding ? '授予角色：reader' : '撤销角色：reader');
+        assert.equal(await evaluate('location.origin'), origin);
+        await clickLabel('确认角色变更');
+        await waitFor(() => evaluate(`!document.querySelector('#role-editor-title') &&
+          ${target}?.innerText.includes('reader') === ${adding}`), 'inline membership readback');
+        assert.equal(await evaluate('location.origin'), origin);
+        continue;
+      }
       await clickLabel('前往安全确认');
       await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
         location.pathname === '/account/security/admin-action' && !location.hash`), 'independent role confirmation');

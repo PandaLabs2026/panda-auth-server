@@ -216,7 +216,7 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     }
 
     private static Task RecordSessionAsync(HttpContext context, ClaimsPrincipal principal,
-        string scheme, DateTimeOffset expires)
+        string scheme, DateTimeOffset expires, bool signedIn = false)
     {
         if (!principal.HasClaim(BaseSession, "true")) return Task.CompletedTask;
         var session = new AccountBrowserSession
@@ -229,13 +229,21 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
                 AccountAdmission.PlatformAccessVersionClaim)!, System.Globalization.CultureInfo.InvariantCulture) : null,
             ExpiresAt = expires
         };
+        // Sliding cookie renewal must never replay an older authentication event.
+        if (signedIn && principal.FindFirstValue(MfaClaimTypes.Method) is MfaClaimTypes.Totp or MfaClaimTypes.RecoveryCode
+            && long.TryParse(principal.FindFirstValue(MfaClaimTypes.VerifiedAt), out var at))
+        {
+            session.MfaMethod = principal.FindFirstValue(MfaClaimTypes.Method);
+            session.MfaVerifiedAt = at;
+            session.MfaEventVersion = 1;
+        }
         return context.RequestServices.GetRequiredService<SessionRevocationService>()
             .RecordAsync(session, context.RequestAborted);
     }
 
     internal static Task RecordSignInAsync(CookieSignedInContext context) =>
         RecordSessionAsync(context.HttpContext, context.Principal!, context.Scheme.Name,
-            context.Properties.ExpiresUtc!.Value);
+            context.Properties.ExpiresUtc!.Value, signedIn: true);
 
     /// <summary>Each validation reads authoritative account state; a pending old read cannot restore acceptance.</summary>
     internal static async Task ValidateCookieAsync(

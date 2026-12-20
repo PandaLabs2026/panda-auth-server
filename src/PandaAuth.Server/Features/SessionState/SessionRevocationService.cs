@@ -18,16 +18,33 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
         if (db.Database.IsNpgsql())
         {
             await db.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO panda_account_browser_sessions ("SessionIdHash", "UserId", "SecurityVersion", "PlatformVersion", "ExpiresAt")
-                VALUES ({session.SessionIdHash}, {session.UserId}, {session.SecurityVersion}, {session.PlatformVersion}, {session.ExpiresAt})
+                INSERT INTO panda_account_browser_sessions AS s
+                    ("SessionIdHash", "UserId", "SecurityVersion", "PlatformVersion", "ExpiresAt",
+                     "MfaMethod", "MfaVerifiedAt", "MfaEventVersion")
+                VALUES ({session.SessionIdHash}, {session.UserId}, {session.SecurityVersion}, {session.PlatformVersion}, {session.ExpiresAt},
+                        {session.MfaMethod}, {session.MfaVerifiedAt}, {session.MfaEventVersion})
                 ON CONFLICT ("SessionIdHash") DO UPDATE
-                SET "ExpiresAt" = GREATEST(panda_account_browser_sessions."ExpiresAt", EXCLUDED."ExpiresAt")
+                SET "ExpiresAt" = GREATEST(s."ExpiresAt", EXCLUDED."ExpiresAt"),
+                    "MfaMethod" = COALESCE(EXCLUDED."MfaMethod", s."MfaMethod"),
+                    "MfaVerifiedAt" = COALESCE(EXCLUDED."MfaVerifiedAt", s."MfaVerifiedAt"),
+                    "MfaEventVersion" = CASE WHEN EXCLUDED."MfaEventVersion" IS NULL THEN s."MfaEventVersion"
+                                             ELSE COALESCE(s."MfaEventVersion", 0) + 1 END
+                WHERE s."UserId" = EXCLUDED."UserId" AND s."SecurityVersion" = EXCLUDED."SecurityVersion"
                 """, cancellationToken);
             return;
         }
         var existing = await db.AccountBrowserSessions.FindAsync([session.SessionIdHash], cancellationToken);
         if (existing is null) db.AccountBrowserSessions.Add(session);
-        else if (existing.ExpiresAt < session.ExpiresAt) existing.ExpiresAt = session.ExpiresAt;
+        else if (existing.UserId == session.UserId && existing.SecurityVersion == session.SecurityVersion)
+        {
+            if (existing.ExpiresAt < session.ExpiresAt) existing.ExpiresAt = session.ExpiresAt;
+            if (session.MfaEventVersion is not null)
+            {
+                existing.MfaMethod = session.MfaMethod;
+                existing.MfaVerifiedAt = session.MfaVerifiedAt;
+                existing.MfaEventVersion = (existing.MfaEventVersion ?? 0) + 1;
+            }
+        }
         await db.SaveChangesAsync(cancellationToken);
     }
 
