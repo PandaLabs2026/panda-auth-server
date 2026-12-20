@@ -179,13 +179,28 @@ app.MapGet(api + "/{section}", async (string section, HttpContext context, Accou
     if (!ticket.Succeeded) return Results.Unauthorized();
     var lookup = await shell.ReadAsync(context);
     if (lookup.Binding is null) return Results.StatusCode(lookup.Status);
-    if (!AccountShell.Matches(ticket.Properties, ticket.Principal, lookup.Binding)) return Results.StatusCode(403);
+    if (!AccountShell.Matches(ticket.Properties, ticket.Principal, lookup.Binding))
+    {
+        if (section == "session") app.Logger.LogWarning("Workspace session rejected before issuer check at shell binding");
+        return Results.StatusCode(403);
+    }
     var response = await QueryAuthAsync(context, upstream + PageQuery(context.Request, section),
         ticket.Properties?.GetTokenValue("access_token"));
+    if (section == "session" && response.Status is StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden)
+    {
+        // A fixed-lifetime store ignores renewals. Retaining this handle would discard
+        // the fresh bearer on the next successful OIDC callback.
+        app.Logger.LogWarning("Workspace session rejected by issuer with status {Status}", response.Status);
+        await context.SignOutAsync(cookieScheme);
+    }
     if (response.Status != StatusCodes.Status200OK) return Results.StatusCode(response.Status);
     var confirmed = await shell.ReadAsync(context);
     if (confirmed.Binding is null) return Results.StatusCode(confirmed.Status);
-    if (!AccountShell.Matches(ticket.Properties, ticket.Principal, confirmed.Binding)) return Results.StatusCode(403);
+    if (!AccountShell.Matches(ticket.Properties, ticket.Principal, confirmed.Binding))
+    {
+        if (section == "session") app.Logger.LogWarning("Workspace session rejected after issuer check at shell binding");
+        return Results.StatusCode(403);
+    }
     return Results.Bytes(response.Body!, "application/json");
 });
 if (settings.ActionChannelSecret is not null)

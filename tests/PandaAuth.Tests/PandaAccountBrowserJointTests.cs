@@ -295,6 +295,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         using var adminTransport = hostedSecurity || oasisLogin ? null : new HttpMessageInvoker(admin.Server.CreateHandler());
         using var workspaceKeys = new FixtureDirectory();
+        var rejectedSession = new RejectedSession();
         await using var workspace = identityAdmin ? new WebApplicationFactory<IdentityWorkspace::Program>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment(Environments.Development).UseContentRoot(workspaceKeys.Path);
@@ -314,7 +315,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             {
                 services.AddSingleton<IStartupFilter>(new LoopbackPeer());
                 services.ConfigureAll<HttpClientFactoryOptions>(options => options.HttpMessageHandlerBuilderActions.Add(
-                    http => http.AdditionalHandlers.Add(new IdentityBackchannel(authTransport, adminTransport!, journey))));
+                    http => http.AdditionalHandlers.Add(new IdentityBackchannel(authTransport, adminTransport!, journey, rejectedSession))));
                 services.PostConfigure<OpenIdConnectOptions>("AccountIdentityWorkspaceOidc", options =>
                 {
                     options.Backchannel = adminBackchannel;
@@ -354,6 +355,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         gateway.Run(async context =>
         {
             var host = context.Request.Host.Host;
+            if (single && host == "account.pandacloud.cc" && context.Request.Path == "/__fixture/reject-session")
+            {
+                rejectedSession.RejectCurrent();
+                context.Response.StatusCode = 204;
+                return;
+            }
             var loginHost = sameOrigin ? "account.pandacloud.cc" : "auth.pandacloud.cc";
             if (sameOrigin && host == loginHost && context.Request.Path == "/login")
                 context.Request.Path = context.Request.Query["flow"].ToString() switch
@@ -664,13 +671,30 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         }
     }
 
-    private sealed class IdentityBackchannel(HttpMessageInvoker auth, HttpMessageInvoker admin, ConcurrentQueue<string> journey)
+    private sealed class RejectedSession
+    {
+        private string? current;
+        private string? rejected;
+
+        internal void RejectCurrent() => rejected = current ?? throw new InvalidOperationException("No workspace session");
+        internal bool Denies(string? token)
+        {
+            current = token;
+            return token is not null && token == rejected;
+        }
+    }
+
+    private sealed class IdentityBackchannel(HttpMessageInvoker auth, HttpMessageInvoker admin, ConcurrentQueue<string> journey,
+        RejectedSession rejectedSession)
         : DelegatingHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (request.RequestUri is not { IsLoopback: true } uri)
                 throw new InvalidOperationException("Unexpected identity fixture origin.");
+            if (uri.Port == 5200 && uri.AbsolutePath == PandaAuthAdminApi.Session &&
+                rejectedSession.Denies(request.Headers.Authorization?.Parameter))
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
             var backend = uri.Port switch
             {
                 5200 => auth,
