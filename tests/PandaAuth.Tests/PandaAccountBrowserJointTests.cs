@@ -89,6 +89,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "roles-expired");
 
     [PostgresFact]
+    public Task HostedRolePreviewDefersPreparationUntilExplicitContinuation() =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "roles-defer");
+
+    [PostgresFact]
     public Task InlinePublicRoleChangesStayOnAccount() =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "roles-inline");
 
@@ -142,7 +146,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
 
     private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null)
     {
-        var inline = publicJourney is "roles-inline" or "roles-expired";
+        var inline = publicJourney is "roles-inline" or "roles-expired" or "roles-defer";
         var reader = new PandaRole { Name = "reader" };
         var drafts = publicJourney == "drafts";
         var release = new BrowserRelease();
@@ -547,7 +551,15 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             }
             if (roleLoginAtIssuer is { } issuerSession)
             {
-                var changes = issuerSession || inline ? 2 : 0;
+                var deferred = publicJourney == "roles-defer";
+                if (deferred)
+                {
+                    Assert.Equal(2, journey.Count(row => row.StartsWith("POST loopback:5200/admin-api/hosted-actions/roles/preview 200 ", StringComparison.Ordinal)));
+                    Assert.Single(journey, row => row.StartsWith("POST loopback:5200/admin-api/hosted-actions 200 ", StringComparison.Ordinal));
+                    Assert.Equal(1, await db.MfaChallenges.CountAsync(row => row.Purpose == "admin.hosted.prepared" && row.ConsumedAt == null));
+                    Assert.False(await db.SecurityEvents.AnyAsync(e => e.EventType == "admin.hosted_action_confirmed"));
+                }
+                var changes = issuerSession || (inline && !deferred) ? 2 : 0;
                 Assert.Equal(changes, await db.AdminAuditLogs.CountAsync(row =>
                     row.TargetId == roleTarget && row.Action == AdminAuditAction.UserUpdateRoles));
                 Assert.Equal(changes, await db.SecurityEvents.CountAsync(e => e.ActorUserId == OperatorSubject &&
@@ -557,7 +569,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 Assert.Equal(OperatorSubject, only.UserId);
                 Assert.Equal(ApplicationGrant.IdentityAdmin, only.ApplicationKey);
                 Assert.True(only.Enabled && only.Version == 1);
-                if (!issuerSession && !inline)
+                if (!issuerSession && (!inline || deferred))
                     Assert.Contains("GET auth.pandacloud.cc/account/security/admin-action/details 401", journey);
                 return;
             }
@@ -724,7 +736,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    publicJourney is "roles-inline" or "roles-expired" ? publicJourney :
+                    publicJourney is "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },
