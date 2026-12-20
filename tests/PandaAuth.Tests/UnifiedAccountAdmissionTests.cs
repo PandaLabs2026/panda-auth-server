@@ -1,4 +1,5 @@
 using PandaAuth.Server.Configuration;
+using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Features.SessionState;
 using System.Net;
 using System.Net.Http.Headers;
@@ -305,6 +306,33 @@ public sealed class UnifiedAccountAdmissionTests
     }
 
     [PostgresFact]
+    public async Task SessionMfaEvent_SameSecondReplacementAndSlidingRenewal()
+    {
+        await using var fixture = await AccountFixtureAsync();
+        using var scope = fixture.Host.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var sessions = scope.ServiceProvider.GetRequiredService<SessionRevocationService>();
+        var now = DateTimeOffset.UtcNow;
+        var hash = SessionRevocationService.HashSessionId(PandaAuthSessionApi.SsoPartition, Guid.NewGuid().ToString("N"));
+        Task Record(string? method) => sessions.RecordAsync(new AccountBrowserSession
+        {
+            SessionIdHash = hash, UserId = fixture.UserId, SecurityVersion = "example",
+            ExpiresAt = now.AddHours(1), MfaMethod = method,
+            MfaVerifiedAt = method is null ? null : now.ToUnixTimeSeconds(),
+            MfaEventVersion = method is null ? null : 1
+        }, default);
+        await Record(null);
+        Assert.Null((await db.AccountBrowserSessions.AsNoTracking().SingleAsync()).MfaEventVersion);
+        await Record(MfaClaimTypes.Totp);
+        await Record(MfaClaimTypes.RecoveryCode);
+        await Record(null);
+        var latest = await db.AccountBrowserSessions.AsNoTracking().SingleAsync();
+        Assert.Equal(2L, latest.MfaEventVersion);
+        Assert.Equal(MfaClaimTypes.RecoveryCode, latest.MfaMethod);
+        Assert.Equal(now.ToUnixTimeSeconds(), latest.MfaVerifiedAt);
+    }
+
+    [PostgresFact]
     public async Task PublicShellRefreshPreservesOriginalMfaAcrossSilentWorkspaceAuthorization()
     {
         const string shell = "panda-account-admin-web";
@@ -351,6 +379,11 @@ public sealed class UnifiedAccountAdmissionTests
             callbackUri: callback, silent: true);
         Assert.False(identity.TryGetProperty("refresh_token", out _));
         Assert.Equal((workspace, original.Sid, original.Method, original.At), events[2]);
+        var record = await scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>()
+            .AccountBrowserSessions.AsNoTracking().SingleAsync();
+        Assert.Equal(1L, record.MfaEventVersion);
+        Assert.Equal(original.Method, record.MfaMethod);
+        Assert.Equal(long.Parse(original.At, System.Globalization.CultureInfo.InvariantCulture), record.MfaVerifiedAt);
         Assert.NotNull(await grants.ChangeAsync(user.Id, ApplicationGrant.IdentityAdmin, false, 1, "operator", default));
         using var denied = await RefreshAsync(browser, shell, renewed);
         Assert.Equal(HttpStatusCode.BadRequest, denied.StatusCode);

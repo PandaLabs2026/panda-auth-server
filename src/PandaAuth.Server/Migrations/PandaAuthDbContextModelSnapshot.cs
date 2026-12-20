@@ -239,6 +239,15 @@ namespace PandaAuth.Server.Migrations
                     b.Property<DateTimeOffset>("ExpiresAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<long?>("MfaEventVersion")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("MfaMethod")
+                        .HasColumnType("text");
+
+                    b.Property<long?>("MfaVerifiedAt")
+                        .HasColumnType("bigint");
+
                     b.Property<long?>("PlatformVersion")
                         .HasColumnType("bigint");
 
