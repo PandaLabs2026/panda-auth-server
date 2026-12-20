@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const [gatewayPort, pin, platformSubject, loginMode, journeyMode] = process.argv.slice(2);
 const emailOnly = loginMode === 'email';
+const identityJourney = ['identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
 const registrationPassword = 'Fixture!BrowserAccount1234';
@@ -166,7 +167,7 @@ try {
       await clickLabel('开通记录');
       await rendered(platformSubject);
     }
-  } else if (journeyMode === 'made-grant' || journeyMode === 'cloud-grant' || journeyMode === 'grant-migration' || journeyMode === 'single-admin' || journeyMode === 'identity-admin' || journeyMode === 'personal-first') {
+  } else if (identityJourney) {
     // The identity assertions use text and controls, not the appearance of web fonts.
     await command('Network.setBlockedURLs', { urls: ['*.woff2'] });
     await identityAdmin();
@@ -347,7 +348,8 @@ async function identityAdmin(users = '/admin/identity/users') {
   const migration = single || journeyMode === 'grant-migration';
   const cloud = journeyMode === 'cloud-grant';
   const made = journeyMode === 'made-grant';
-  const grantLabel = single ? '核对并迁移本人权限' : made ? '授予PandaMade 管理台' : cloud ? '授予云控制台' : '授予业务运营';
+  const identityGrant = journeyMode === 'identity-grant';
+  const grantLabel = identityGrant ? '授予身份管理' : single ? '核对并迁移本人权限' : made ? '授予PandaMade 管理台' : cloud ? '授予云控制台' : '授予业务运营';
   const loginOrigin = emailOnly ? origin : issuer;
   const personalFirst = journeyMode === 'personal-first';
   const switchAccount = emailOnly && journeyMode === 'identity-admin';
@@ -440,6 +442,18 @@ async function identityAdmin(users = '/admin/identity/users') {
       for (const path of ['user-roles', 'client-secret'])
         assert.equal(await evaluate(`fetch('/admin/api/identity/actions/${path}', {method: 'POST'}).then(r => r.status)`), 404);
     } else assert.equal(await evaluate("document.body.innerText.includes('订单与权益')"), false);
+    if (identityGrant) {
+      // The workspace must reject self-grant even with a valid session and CSRF token.
+      assert.equal(await evaluate(`(async () => {
+        const api = '/admin/api/identity/actions/';
+        const { csrf } = await fetch(api + 'csrf').then(r => r.json());
+        return (await fetch(api + 'application-grant', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', RequestVerificationToken: csrf },
+          body: JSON.stringify({ targetId: ${JSON.stringify(platformSubject)},
+            change: { applicationKey: 'account-admin', enabled: true, expectedVersion: 0 } }),
+        })).status;
+      })()`), 400);
+    }
     await clickLabel(grantLabel);
   } else {
     await waitFor(() => evaluate(`(() => {
@@ -469,11 +483,20 @@ async function identityAdmin(users = '/admin/identity/users') {
   assert.equal(await evaluate('location.hash'), '');
   assert.match(await evaluate('document.querySelector("main code")?.textContent ?? document.querySelector("code").textContent'), /^[a-f\d-]{36}$/i);
 
-  if (personalFirst) {
+  if (personalFirst || identityGrant) {
+    const revoke = identityGrant ? '撤销身份管理' : '撤销业务运营';
     await command('Page.navigate', { url: origin + users });
-    await rendered('撤销业务运营');
-    await clickLabel('撤销业务运营');
-    await rendered('撤销业务运营准入权限');
+    await rendered(revoke);
+    if (identityGrant) {
+      await rendered('身份管理：需分配身份管理员角色，需本人绑定验证器');
+      assert.equal(await evaluate(`fetch('/admin/api/identity/users').then(r => r.json()).then(({ items }) => {
+        const target = items.find(user => user.email === 'browser-role-target@example.test');
+        return target.identityRoles.length === 0 && target.applications.length === 1 &&
+          target.applications[0] === 'identity-admin' && target.editableGrantVersions['identity-admin'] === 1;
+      })`), true);
+    }
+    await clickLabel(revoke);
+    await rendered(revoke + '准入权限');
     await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
     await fill('#action-password', password);
     await submit('#action-totp');
@@ -651,7 +674,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && ['hosted-security', 'devices', 'devices-second', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first', 'oasis-first', 'account-oasis', 'devices-sign-out'].includes(journeyMode);
+  const accountLogin = emailOnly && (identityJourney || ['hosted-security', 'devices', 'devices-second', 'oasis-first', 'account-oasis', 'devices-sign-out'].includes(journeyMode));
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
   await fill(credential, identifier);
