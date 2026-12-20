@@ -128,8 +128,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task AccountDevicesRevokeOnlyTheOtherBrowser() =>
         RunJointAsync(unified: true, emailOnly: true, devices: true);
 
+    [PostgresFact]
+    public Task BusinessEditorSavesDraftsWithoutPublishing() =>
+        RunJointAsync(true, false, publicJourney: "drafts");
+
     private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null)
     {
+        var drafts = publicJourney == "drafts";
         var release = new BrowserRelease();
         var oasisLogin = oasisFirst.HasValue;
         var independent = identityAdmin && emailOnly && !migration;
@@ -144,7 +149,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var hostedAssets = hostedSecurity && !accountSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
         if (hostedAssets is not null) Assert.True(File.Exists(Path.Combine(hostedAssets, "index.html")));
         Assert.True(billing.IsLoopback);
-        if (independent || (!identityAdmin && !organizations)) Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
+        if (independent || (!identityAdmin && !drafts && !organizations)) Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
         var mail = new PublicRegistrationProtocolTests.RegistrationMail();
         var clock = new FixtureClock();
         var journey = new ConcurrentQueue<string>();
@@ -258,7 +263,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 builder.UseSetting("AccountCenter:HostedSecurityEnabled", "true");
                 builder.UseSetting("AccountCenter:HostedSecuritySameOrigin", accountSecurity.ToString());
             }
-            else if (!identityAdmin && !organizations && !oasisLogin && !devices)
+            else if (!identityAdmin && !drafts && !organizations && !oasisLogin && !devices)
             {
                 builder.UseSetting("AccountCenter:CatalogueUrl", billing.AbsoluteUri);
                 builder.UseSetting("AccountCenter:CatalogueToken", Required("ACCOUNT_TEST_TOKEN"));
@@ -275,7 +280,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     http => http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing, accountWeb: true))));
             });
         });
-        using var webTransport = (identityAdmin && !independent) || organizations ? null : new HttpMessageInvoker(web.Server.CreateHandler());
+        using var webTransport = (identityAdmin && !independent) || drafts || organizations ? null : new HttpMessageInvoker(web.Server.CreateHandler());
         HttpMessageInvoker? cleanupTransport = null;
         using var adminKeys = new FixtureDirectory();
         using var adminBackchannel = new HttpClient(new RouteAuthBackchannel(authTransport, billing)
