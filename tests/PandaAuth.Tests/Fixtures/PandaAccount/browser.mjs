@@ -552,12 +552,19 @@ async function identityAdmin(users = '/admin/identity/users') {
       await clickLabel('前往安全确认');
       await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
         location.pathname === '/account/security/admin-action' && !location.hash`), 'independent role confirmation');
+      assert.equal(await evaluate("document.title"), "Panda Account | Panda Labs");
+      assert.equal(await evaluate("document.querySelector('.account .brand').innerText.trim()"), "Panda Account");
+      assert.equal(await evaluate(`!!document.querySelector('footer, [src^="/me/"], [href^="/me/"]')`), false);
       if (journeyMode === 'roles-account') {
         await rendered('无法核验发起操作时的登录会话或权限，本页未提交操作');
         assert.equal(await evaluate("document.querySelector('#action-confirm').hidden"), true);
         return;
       }
       await rendered('变更用户角色');
+      await rendered('目标账号 ID');
+      await rendered('当前密码和认证器验证码');
+      assert.equal(await evaluate("document.querySelector('#action-return').href"), 'https://account.pandacloud.cc/admin/identity/users');
+      assert.equal(await evaluate("document.querySelector('#action-details').hidden"), false);
       assert.equal(await evaluate("document.querySelector('#action-roles').textContent"), adding ? 'reader' : '移除全部角色');
       assert.equal(await evaluate("document.querySelector('#action-password').required"), true);
       await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));

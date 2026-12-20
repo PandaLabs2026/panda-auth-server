@@ -45,6 +45,13 @@
       }
       document.getElementById("action-name").textContent = name;
       document.getElementById("action-target").textContent = detail.targetId;
+      if (detail.operation === "admin.users.update-roles") {
+        if (!Array.isArray(detail.roles) || !detail.targetId) throw new Error();
+        document.getElementById("action-target-label").textContent = "目标账号 ID";
+        const back = document.getElementById("action-return");
+        back.href = "https://account.pandacloud.cc/admin/identity/users";
+        back.textContent = "返回用户管理";
+      }
       if (Array.isArray(detail.roles)) {
         const roles = document.getElementById("action-roles");
         roles.textContent = detail.roles.length ? detail.roles.join("、") : "移除全部角色";
@@ -57,7 +64,9 @@
         event.preventDefault();
         void confirm(detail.csrf);
       }, { once: true });
-      status.textContent = "核对动作后，输入验证码确认授权。";
+      status.textContent = password.required
+        ? "请核对操作和目标，输入当前密码和认证器验证码确认授权。"
+        : "请核对操作和目标，输入认证器验证码确认授权。";
       form.hidden = false;
     } catch {
       status.textContent = "无法读取这次确认请求，请返回身份管理重新发起。";
