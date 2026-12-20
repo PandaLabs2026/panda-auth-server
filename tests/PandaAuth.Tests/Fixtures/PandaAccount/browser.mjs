@@ -469,6 +469,17 @@ async function identityAdmin(users = '/admin/identity/users') {
   assert.equal(await evaluate('location.hash'), '');
   assert.match(await evaluate('document.querySelector("main code")?.textContent ?? document.querySelector("code").textContent'), /^[a-f\d-]{36}$/i);
 
+  if (personalFirst) {
+    await command('Page.navigate', { url: origin + users });
+    await rendered('撤销业务运营');
+    await clickLabel('撤销业务运营');
+    await rendered('撤销业务运营准入权限');
+    await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
+    await fill('#action-password', password);
+    await submit('#action-totp');
+    await rendered('应用授权已更新。');
+    assert.equal(await evaluate('location.hash'), '');
+  }
   if (emailOnly && !migration) {
     await command('Page.navigate', { url: personal });
     await personalReady();
@@ -478,6 +489,19 @@ async function identityAdmin(users = '/admin/identity/users') {
       assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 200, path);
   }
   if (personalFirst) {
+    // Two overlapping same-origin challenges followed by a retry. Never retain
+    // redirect URLs or cookie values in test output.
+    const cookieCount = async () => (await command('Network.getCookies', {
+      urls: [origin + '/me/callback/login/pandaauth'],
+    })).cookies.length;
+    const before = await cookieCount();
+    const complete = path => evaluate(`fetch('/me/login?continue=1&returnUrl=' + encodeURIComponent(${JSON.stringify(path)}),
+      { mode: 'same-origin', cache: 'no-store' }).then(r => r.ok && r.redirected && new URL(r.url).pathname)`);
+    assert.deepEqual(await Promise.all([complete('/me/security'), complete('/me/devices')]),
+      ['/me/security', '/me/devices']);
+    assert.equal(await complete('/me/security'), '/me/security');
+    assert.equal(await cookieCount(), before, 'completed transactions must release temporary cookies');
+    await personalReady();
     await logoutPublic();
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`), 'Me logout return');
   } else {

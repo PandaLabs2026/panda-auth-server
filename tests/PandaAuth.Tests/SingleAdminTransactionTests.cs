@@ -35,6 +35,8 @@ public sealed class SingleAdminTransactionTests
         Missing,
         DifferentRequest,
         DifferentAction,
+        OtherActor,
+        OperatorDrift,
         ProofExpired,
         WithdrawnBeforeCommit
     }
@@ -48,6 +50,8 @@ public sealed class SingleAdminTransactionTests
     [PostgresTheory]
     [InlineData(WriteAttempt.Matches)]
     [InlineData(WriteAttempt.Missing)]
+    [InlineData(WriteAttempt.OtherActor)]
+    [InlineData(WriteAttempt.OperatorDrift)]
     [InlineData(WriteAttempt.DifferentRequest)]
     [InlineData(WriteAttempt.DifferentAction)]
     [InlineData(WriteAttempt.ProofExpired)]
@@ -129,6 +133,10 @@ public sealed class SingleAdminTransactionTests
         var laterApproval = writeAttempt switch
         {
             WriteAttempt.Missing => null,
+            WriteAttempt.OperatorDrift => batch with
+            {
+                CurrentOperatorsJson = batch.CurrentOperatorsJson.Replace(owner.Id, seed.Id, StringComparison.Ordinal)
+            },
             WriteAttempt.DifferentRequest => await CreateBatchAsync(db, owner.Id, seed.Id, now),
             _ => batch
         };
@@ -141,6 +149,12 @@ public sealed class SingleAdminTransactionTests
         var writer = new SingleAdminMigration(writerDb, config, release, Proofs(writerDb), clock);
         var granted = writeAttempt == WriteAttempt.Matches;
         var submittedActionId = writeAttempt == WriteAttempt.DifferentAction ? Guid.NewGuid() : operationId;
+        if (writeAttempt == WriteAttempt.OtherActor)
+        {
+            var identity = (ClaimsIdentity)actor.Identity!;
+            identity.RemoveClaim(identity.FindFirst("sub")!);
+            identity.AddClaim(new Claim("sub", seed.Id));
+        }
         Assert.Equal(granted, await writer.ApplyAsync(actor, proofId, submittedActionId, default));
         Assert.Equal(granted || writeAttempt == WriteAttempt.WithdrawnBeforeCommit, release.ObservedWrites);
         Assert.False(await writer.ApplyAsync(actor, proofId, operationId, default));
@@ -152,6 +166,14 @@ public sealed class SingleAdminTransactionTests
         Assert.All(grants, row => Assert.True(row.UserId == owner.Id && row.Enabled && row.Version == 1));
         var audit = await auditDb.SecurityEvents.AsNoTracking().Where(e => e.CorrelationId == requestId).ToListAsync();
         Assert.Equal(granted ? 3 : 0, audit.Count);
+        if (granted)
+        {
+            string[] expected = [ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin];
+            Assert.Equal(expected, grants.Select(g => g.ApplicationKey).Order(StringComparer.Ordinal));
+            Assert.Equal(expected, audit.Where(e => e.EventType == "application.granted")
+                .Select(e => e.TargetId).Order(StringComparer.Ordinal));
+            Assert.Equal(requestId, Assert.Single(audit, e => e.EventType == "application.migration.completed").TargetId);
+        }
         Assert.All(audit, e => Assert.Equal(owner.Id, e.ActorUserId));
         Assert.All(audit, e => Assert.Equal(operationId, JsonSerializer.Deserialize<JsonElement>(e.Metadata!).GetProperty("hostedActionId").GetGuid()));
     }
