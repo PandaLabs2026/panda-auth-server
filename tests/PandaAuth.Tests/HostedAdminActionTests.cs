@@ -378,8 +378,20 @@ public sealed class HostedAdminActionTests
     }
 
     [PostgresFact]
-    public async Task InlineRoleConfirmationRejectsStaleEventsAndReplays()
+    public Task InlineRoleConfirmationRejectsStaleEventsAndReplays() => RunInlineAsync(null);
+
+    [PostgresTheory]
+    [InlineData("logout")]
+    [InlineData("regrant")]
+    [InlineData("freeze")]
+    [InlineData("security-version")]
+    [InlineData("totp-expired")]
+    [InlineData("preview-expired")]
+    public Task InlinePreviewInvalidation(string reason) => RunInlineAsync(reason);
+
+    private static async Task RunInlineAsync(string? reason)
     {
+        var clock = new ProtocolClock();
         var reader = new PandaRole { Name = "reader" };
         var target = new PandaUser { Audience = AccountAudience.Public, UserName = "inline-target",
             Email = "inline-target@example.test", EmailConfirmed = true };
@@ -387,6 +399,7 @@ public sealed class HostedAdminActionTests
         await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
         {
             services.AddSingleton<IStartupFilter>(new LoopbackPeer());
+            services.AddSingleton<TimeProvider>(clock);
             services.AddSingleton(new ReviewedRole(reader.Id, "reader", "test-1"));
         }, new Dictionary<string, string>
         {
@@ -429,6 +442,64 @@ public sealed class HostedAdminActionTests
         {
             using var response = await workspace.PostAsJsonAsync(path + "confirm", new InlineConfirmation(id, session ?? shell));
             return response.StatusCode;
+        }
+        if (reason is not null)
+        {
+            await using var check = fixture.Context();
+            if (reason == "totp-expired")
+            {
+                var session = await check.AccountBrowserSessions.SingleAsync();
+                session.MfaVerifiedAt = clock.GetUtcNow().ToUnixTimeSeconds() - 570;
+                await check.SaveChangesAsync();
+            }
+            var pending = (await Preview("reader")).GetProperty("operationId").GetGuid();
+            switch (reason)
+            {
+                case "logout":
+                    const string shellClient = "panda-account-admin-web";
+                    var logout = new Uri("http://localhost/logout");
+                    await fixture.RegisterClientAsync(shellClient, logoutUri: logout);
+                    var tokens = await fixture.IssueAsync(browser, shellClient, "openid email offline_access", silent: true);
+                    using (var logoutClient = fixture.Browser())
+                    using (var form = new FormUrlEncodedContent(new Dictionary<string, string>
+                    {
+                        ["client_id"] = shellClient, ["post_logout_redirect_uri"] = logout.AbsoluteUri,
+                        ["id_token_hint"] = tokens.GetProperty("id_token").GetString()!,
+                    }))
+                    using (var ack = await logoutClient.PostAsync("/connect/logout", form))
+                    {
+                        Assert.Equal(HttpStatusCode.Redirect, ack.StatusCode);
+                        Assert.Equal("1", Assert.Single(ack.Headers.GetValues("X-Panda-Sso-Revoked")));
+                    }
+                    break;
+                case "regrant":
+                    Assert.NotNull(await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, false, 1, "operator", default));
+                    Assert.NotNull(await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, true, 2, "operator", default));
+                    break;
+                case "freeze":
+                    var active = (await users.ReloadAsync(actor.Id))!;
+                    active.Status = UserStatus.Frozen;
+                    Assert.True((await users.UpdateAsync(active)).Succeeded);
+                    break;
+                case "security-version":
+                    Assert.True((await users.UpdateSecurityStampAsync((await users.ReloadAsync(actor.Id))!)).Succeeded);
+                    break;
+                case "totp-expired":
+                    clock.Advance();
+                    break;
+                case "preview-expired":
+                    for (var minute = 0; minute < 6; minute++) clock.Advance();
+                    break;
+                default: throw new ArgumentOutOfRangeException(nameof(reason));
+            }
+            var status = await Confirm(pending);
+            if (reason == "preview-expired") Assert.Equal(HttpStatusCode.Conflict, status);
+            else if (reason == "totp-expired") Assert.Equal(HttpStatusCode.Forbidden, status);
+            else Assert.Contains(status, new[] { HttpStatusCode.Unauthorized, HttpStatusCode.Forbidden });
+            Assert.False(await check.UserRoles.AnyAsync(row => row.UserId == target.Id));
+            Assert.False(await check.AdminAuditLogs.AnyAsync(row => row.TargetId == target.Id && row.Action == AdminAuditAction.UserUpdateRoles));
+            Assert.False(await check.SecurityEvents.AnyAsync(row => row.UserId == target.Id && row.EventType == "user.roles_changed"));
+            return;
         }
         Assert.Equal("hosted", (await Preview("reader", "admin")).GetProperty("mode").GetString());
         var first = (await Preview("reader")).GetProperty("operationId").GetGuid();

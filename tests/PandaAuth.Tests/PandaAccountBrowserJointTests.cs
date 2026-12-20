@@ -85,6 +85,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         RunJointAsync(unified: true, emailOnly: false, identityAdmin: true);
 
     [PostgresFact]
+    public Task ExpiredRoleEvidenceRequiresFreshLoginAndNewPreview() =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "roles-expired");
+
+    [PostgresFact]
     public Task InlinePublicRoleChangesStayOnAccount() =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "roles-inline");
 
@@ -138,7 +142,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
 
     private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null)
     {
-        var inline = publicJourney == "roles-inline";
+        var inline = publicJourney is "roles-inline" or "roles-expired";
         var reader = new PandaRole { Name = "reader" };
         var drafts = publicJourney == "drafts";
         var release = new BrowserRelease();
@@ -393,9 +397,20 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             });
         }
         var callbackSizes = new ConcurrentQueue<(int Cookies, int RequestTarget)>();
+        var expirePreview = publicJourney == "roles-expired" ? 1 : 0;
         gateway.Run(async context =>
         {
             var host = context.Request.Host.Host;
+            if (host == "account.pandacloud.cc" && context.Request.Path == "/admin/api/identity/actions/user-roles/preview"
+                && Interlocked.Exchange(ref expirePreview, 0) == 1)
+            {
+                // Age only the isolated event, leaving both client tokens and their original timestamps intact.
+                await using var state = auth.Context();
+                var original = await state.AccountBrowserSessions.SingleAsync(s => s.UserId == OperatorSubject);
+                original.MfaVerifiedAt = clock.GetUtcNow().ToUnixTimeSeconds() - 601;
+                await state.SaveChangesAsync();
+                clock.Advance();
+            }
             if (personalFirst && host == "account.pandacloud.cc" && context.Request.Path == "/me/callback/login/pandaauth")
                 callbackSizes.Enqueue((context.Request.Headers.Cookie.ToString().Length,
                     context.Request.Path.Value!.Length + context.Request.QueryString.Value!.Length));
@@ -709,7 +724,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    publicJourney == "roles-inline" ? publicJourney :
+                    publicJourney is "roles-inline" or "roles-expired" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },

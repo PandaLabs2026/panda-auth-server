@@ -14,6 +14,28 @@ namespace PandaAuth.Tests;
 public class IdentityTicketTests
 {
     [Fact]
+    public void OnlyTheSameActorCanRestartAfterShellLogin()
+    {
+        var original = new string('A', 64);
+        var current = new ShellBinding("issuer", "actor", new string('B', 64));
+        var properties = new AuthenticationProperties();
+        properties.Items[AccountShell.SubjectProperty] = "actor";
+        var identity = new ClaimsIdentity([new Claim("sub", "actor")], "workspace");
+        var principal = new ClaimsPrincipal(identity);
+        Assert.False(AccountShell.SameActorNewLogin(properties, principal, current));
+        properties.Items[AccountShell.SessionProperty] = original;
+        Assert.True(AccountShell.SameActorNewLogin(properties, principal, current));
+        Assert.False(AccountShell.SameActorNewLogin(properties, principal, current with { Session = original }));
+        Assert.False(AccountShell.SameActorNewLogin(properties, principal, current with { Subject = "other" }));
+        properties.Items[AccountShell.SubjectProperty] = "other";
+        Assert.False(AccountShell.SameActorNewLogin(properties, principal, current));
+        Assert.False(AccountShell.SameActorNewLogin(properties, principal, current with { Subject = "other" }));
+        properties.Items[AccountShell.SubjectProperty] = "actor";
+        identity.AddClaim(new Claim("sub", "other"));
+        Assert.False(AccountShell.SameActorNewLogin(properties, principal, current));
+    }
+
+    [Fact]
     public async Task ChallengeRetiresOnlyTheMismatchedWorkspaceHandle()
     {
         const string scheme = "workspace";

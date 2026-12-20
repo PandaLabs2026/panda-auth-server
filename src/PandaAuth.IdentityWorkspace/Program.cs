@@ -181,6 +181,13 @@ app.MapGet(api + "/{section}", async (string section, HttpContext context, Accou
     if (lookup.Binding is null) return Results.StatusCode(lookup.Status);
     if (!AccountShell.Matches(ticket.Properties, ticket.Principal, lookup.Binding))
     {
+        // Only a read-only probe can restart OIDC after a same-user shell login.
+        // Never carry an old workspace token or a pending write into the new session.
+        if (section == "session" && AccountShell.SameActorNewLogin(ticket.Properties, ticket.Principal, lookup.Binding))
+        {
+            await context.SignOutAsync(cookieScheme);
+            return Results.Unauthorized();
+        }
         if (section == "session") app.Logger.LogWarning("Workspace session rejected before issuer check at shell binding");
         return Results.StatusCode(403);
     }
