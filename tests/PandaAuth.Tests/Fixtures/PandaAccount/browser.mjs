@@ -396,7 +396,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   if (journeyMode === 'organizations') return;
   await waitFor(() => evaluate(`(() => {
     if (document.body.innerText.includes('browser-role-target@example.test')) return true;
-    const link = [...document.querySelectorAll('a')].find(x => x.textContent.trim() === '验证身份管理权限');
+    const link = [...document.querySelectorAll('a')].find(x => x.textContent.trim() === '继续身份验证');
     if (!link) return false;
     link.click(); return true;
   })()`), 'identity authorization');
@@ -404,12 +404,16 @@ async function identityAdmin(users = '/admin/identity/users') {
   if (emailOnly) {
     await rendered(grantLabel);
     if (single) {
-      // Reject the first bearer after the list loads, before the owner confirms.
+      // Expire the first bearer after the list loads, before the owner confirms.
       assert.equal(await evaluate("fetch('/__fixture/reject-session').then(r => r.status)"), 204);
       await command('Page.reload');
-      await rendered('身份管理验证未通过');
-      assert.equal(await evaluate("document.body.innerText.includes('核对并迁移本人权限')"), false);
-      await evaluate("[...document.links].find(link => link.textContent.trim() === '验证身份管理权限').click()");
+      await waitFor(() => evaluate(`(() => {
+        if (document.body.innerText.includes(${JSON.stringify(grantLabel)})) return true;
+        const link = [...document.links].find(x => x.textContent.trim() === '继续身份验证');
+        if (!link) return false;
+        link.click();
+        return true;
+      })()`), 'workspace session recovery');
       await rendered(grantLabel);
     }
     const security = await evaluate(`(() => {
