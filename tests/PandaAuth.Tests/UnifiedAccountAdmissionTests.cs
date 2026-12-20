@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Configuration;
 using OpenIddict.EntityFrameworkCore.Models;
+using OpenIddict.Server;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Security;
@@ -23,8 +24,9 @@ public sealed class UnifiedAccountAdmissionTests
     private const string PlatformClient = "unified-platform";
     private const string Scopes = "openid roles email offline_access";
 
-    private static Task<SecurityProtocolFixture> AccountFixtureAsync(string? product = null, bool independentConsole = false, bool independentMade = false) =>
-        SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
+    private static Task<SecurityProtocolFixture> AccountFixtureAsync(string? product = null, bool independentConsole = false, bool independentMade = false,
+        Action<IServiceCollection>? configure = null) =>
+        SecurityProtocolFixture.CreateAsync(configure, settings: new Dictionary<string, string>
         {
             [AccountAdmission.UnifiedConfigurationKey] = "true",
             ["Auth:Issuer"] = product is "cloud-console-web" or PandaMadeScopes.AdminClient ? PandaMadeScopes.CloudIssuer : "http://localhost/",
@@ -300,6 +302,63 @@ public sealed class UnifiedAccountAdmissionTests
         foreach (var tokens in new[] { independent, otherAdmin })
             Assert.Equal(fixture.UserId, (await GetUserInfoAsync(other, tokens)).GetProperty("sub").GetString());
         await fixture.IssueAsync(other, shell, scopes, silent: true);
+    }
+
+    [PostgresFact]
+    public async Task PublicShellRefreshPreservesOriginalMfaAcrossSilentWorkspaceAuthorization()
+    {
+        const string shell = "panda-account-admin-web";
+        const string workspace = PandaAuthAdminApi.ClientId;
+        const string email = "security-admin@example.test";
+        var callback = new Uri(AccountIdentityCallbackRegistrationCommand.LoginCallback);
+        // Observe only the issuer-side facts, never the serialized tickets or credentials.
+        var events = new List<(string Client, string Sid, string Method, string At)>();
+        await using var fixture = await AccountFixtureAsync(configure: services =>
+            services.AddOpenIddict().AddServer(options =>
+                options.AddEventHandler<OpenIddictServerEvents.ProcessSignInContext>(handler => handler
+                    .SetOrder(OpenIddictServerHandlers.GenerateAccessToken.Descriptor.Order - 500)
+                    .UseInlineHandler(context =>
+                    {
+                        if (context.AccessTokenPrincipal is not null && context.Principal is { } principal)
+                            events.Add((context.Request.ClientId!,
+                                principal.FindAll(PandaAuthClaims.SsoSessionId).Single().Value,
+                                principal.FindAll(MfaClaimTypes.Method).Single().Value,
+                                principal.FindAll(MfaClaimTypes.VerifiedAt).Single().Value));
+                        return default;
+                    }))));
+        await fixture.RegisterClientAsync(shell);
+        await fixture.RegisterClientAsync(workspace, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience, callback);
+        await fixture.EnableTotpAsync();
+        using var scope = fixture.Host.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserService>();
+        var user = (await users.FindByIdAsync(fixture.UserId))!;
+        user.Audience = AccountAudience.Public;
+        Assert.True((await users.UpdateAsync(user)).Succeeded);
+        var grants = scope.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
+        Assert.NotNull(await grants.ChangeAsync(user.Id, ApplicationGrant.IdentityAdmin, true, 0, "operator", default));
+        using var browser = fixture.Browser();
+        var tokens = await fixture.IssueAsync(browser, shell, "openid email offline_access", userName: email);
+        var original = Assert.Single(events);
+        Assert.Equal(shell, original.Client);
+        Assert.Equal(MfaClaimTypes.Totp, original.Method);
+        Assert.True(long.TryParse(original.At, out _));
+        await Task.Delay(TimeSpan.FromMilliseconds(1100));
+        using var refreshed = await RefreshAsync(browser, shell, tokens);
+        refreshed.EnsureSuccessStatusCode();
+        var renewed = await refreshed.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(original, events[1]);
+        var identity = await fixture.IssueAsync(browser, workspace, "openid roles " + PandaAuthAdminApi.Scope,
+            callbackUri: callback, silent: true);
+        Assert.False(identity.TryGetProperty("refresh_token", out _));
+        Assert.Equal((workspace, original.Sid, original.Method, original.At), events[2]);
+        Assert.NotNull(await grants.ChangeAsync(user.Id, ApplicationGrant.IdentityAdmin, false, 1, "operator", default));
+        using var denied = await RefreshAsync(browser, shell, renewed);
+        Assert.Equal(HttpStatusCode.BadRequest, denied.StatusCode);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/admin-api/session");
+        request.Headers.Authorization = Bearer(identity);
+        using var response = await browser.SendAsync(request);
+        Assert.True(response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized);
+        Assert.Equal(3, events.Count);
     }
 
     [PostgresFact]
