@@ -94,6 +94,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task DualAdmissionNeverRestoresARegrantedWorkspaceInTheOldSession(string journey) =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: journey);
 
+    [PostgresTheory]
+    [InlineData("orders-identity")]
+    [InlineData("orders-business")]
+    public Task DualWorkspaceOrdersFollowOriginalBusinessGrant(string journey) =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: journey);
+
     [PostgresFact]
     public Task HostedRolePreviewDefersPreparationUntilExplicitContinuation() =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "roles-defer");
@@ -154,8 +160,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     {
         var withdrawn = publicJourney switch
         {
-            "dual-identity" => ApplicationGrant.IdentityAdmin,
-            "dual-business" => ApplicationGrant.AccountAdmin,
+            "dual-identity" or "orders-identity" => ApplicationGrant.IdentityAdmin,
+            "dual-business" or "orders-business" => ApplicationGrant.AccountAdmin,
             _ => null
         };
         var inline = publicJourney is "roles-inline" or "roles-expired" or "roles-defer";
@@ -170,7 +176,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var sameOrigin = (migration || sharedLogin) && roleLoginAtIssuer != true;
         var grantActions = independent && !roleLoginAtIssuer.HasValue;
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
-        var isolatedOnly = hostedSecurity || identityAdmin || oasisLogin || devices;
+        var orderRead = publicJourney is "orders-identity" or "orders-business";
+        var isolatedOnly = hostedSecurity || (identityAdmin && !orderRead) || oasisLogin || devices;
         var billing = new Uri(isolatedOnly ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
         var hostedAssets = hostedSecurity && !accountSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
         if (hostedAssets is not null) Assert.True(File.Exists(Path.Combine(hostedAssets, "index.html")));
@@ -770,7 +777,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    publicJourney is "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
+                    publicJourney is "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },
