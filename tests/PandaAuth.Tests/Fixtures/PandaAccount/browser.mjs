@@ -95,7 +95,7 @@ async function clickLabel(label) {
   await waitFor(() => evaluate(`(() => {
     const button = [...document.querySelectorAll("button")].find(x => x.textContent.trim() === ${JSON.stringify(label)});
     if (!button || button.disabled) return false;
-    window.confirm = () => true;
+    if (button.textContent.trim() !== '保存应用草稿') window.confirm = () => true;
     button.click();
     return true;
   })()`), label);
@@ -103,6 +103,26 @@ async function clickLabel(label) {
 
 async function rendered(text) {
   await waitFor(() => evaluate(`document.body?.innerText.includes(${JSON.stringify(text)})`), text);
+}
+
+async function saveAppDraft(entry) {
+  await command('Page.enable');
+  let accepted = false;
+  const confirm = event => {
+    const item = JSON.parse(event.data);
+    if (item.method !== 'Page.javascriptDialogOpening') return;
+    accepted = item.params.type === 'confirm' && new URL(item.params.url).origin === origin &&
+      item.params.message.includes('新入口：' + entry + '\n目标：' + new URL(entry).host + '\n');
+    void command('Page.handleJavaScriptDialog', { accept: accepted });
+  };
+  socket.addEventListener('message', confirm);
+  try {
+    await clickLabel('保存应用草稿');
+    await rendered('草稿已保存，尚未发布。');
+    assert(accepted);
+  } finally {
+    socket.removeEventListener('message', confirm);
+  }
 }
 
 try {
@@ -144,6 +164,20 @@ try {
     await deviceSessions();
   } else if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
     await sharedOasis(journeyMode === 'oasis-first');
+  } else if (journeyMode === 'drafts') {
+    await identityAdmin('/admin');
+    await fill('input[name=appId]', 'draft-only');
+    await fill('input[name=name]', 'Draft only');
+    const entry = 'https://draft.example.test/';
+    await fill('input[name=url]', entry);
+    await saveAppDraft(entry);
+    await navigate('/admin/plans');
+    await fill('input[name=version]', '17');
+    await fill('input[name=appId]', 'bamboo');
+    await fill('input[name=name]', 'Draft plan');
+    await clickLabel('保存套餐草稿');
+    await rendered('草稿已保存，尚未发布。');
+    assert.equal(await evaluate("[...document.querySelectorAll('button')].some(b => b.textContent === '发布')"), false);
   } else if (journeyMode === 'organizations') {
     await identityAdmin('/admin');
     const appId = 'oasis-sales-workbench';
@@ -152,7 +186,7 @@ try {
     await fill('input[name=appId]', appId);
     await fill('input[name=name]', title);
     await fill('input[name=url]', entry);
-    await clickLabel('保存应用草稿');
+    await saveAppDraft(entry);
     const row = status => `[...document.querySelectorAll('tbody tr')].find(tr =>
       ${JSON.stringify([appId, title, entry, status])}.every((value, i) => tr.cells[i]?.textContent === value))`;
     await waitFor(() => evaluate(`!!(${row('草稿')}?.querySelector('button:not(:disabled)'))`), 'Sales draft');
@@ -446,15 +480,17 @@ async function identityAdmin(users = '/admin/identity/users') {
     assert.equal(await evaluate("fetch('/me/api/session').then(r => r.status)"), 401);
   }
   await login(operatorLogin, password);
-  await visible('input[name=Code]');
-  await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
-  await submit('input[name=Code]');
+  if (journeyMode !== 'drafts') {
+    await visible('input[name=Code]');
+    await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
+    await submit('input[name=Code]');
+  }
   if (personalFirst) {
     await personalReady();
     await command('Page.navigate', { url: admin });
   }
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(users)}`), 'Account shell return');
-  if (journeyMode === 'organizations') return;
+  if (['organizations', 'drafts'].includes(journeyMode)) return;
   if (emailOnly) {
     const email = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(session => session.email)");
     assert.equal(email, operatorLogin);
