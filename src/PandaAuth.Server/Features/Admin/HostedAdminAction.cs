@@ -10,13 +10,15 @@ using PandaAuth.Shared;
 namespace PandaAuth.Server.Features.Admin;
 
 public sealed record HostedAdminActionRequest(string Operation, string TargetId,
-    string[]? Roles, string ShellSession, string ReturnState, AdminApplicationChange? Change = null);
+    string[]? Roles, string ShellSession, string ReturnState, AdminApplicationChange? Change = null, string? NewStatus = null);
 
 internal sealed record HostedAdminAction(Guid Id, string Operation, string TargetId,
     string[]? Roles, string Actor, string LoginSession, string ShellSession, string ReturnState, string? GrantVersion = null,
-    AdminApplicationChange? Change = null, string? MigrationDigest = null)
+    AdminApplicationChange? Change = null, string? MigrationDigest = null, string? NewStatus = null, string? TargetVersion = null)
 {
-    public Dictionary<string, string?>? GrantParameters => Change is not null
+    public Dictionary<string, string?>? GrantParameters => NewStatus is not null
+        ? new() { ["status"] = NewStatus, ["targetVersion"] = TargetVersion }
+        : Change is not null
         ? new()
         {
             ["applicationKey"] = Change.ApplicationKey,
@@ -44,6 +46,8 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
         if (configuration.GetValue<bool>("IdentityWorkspace:SingleAdminMigration"))
             return migration && !actions && !WorkspaceEnabled && operation == MfaOperations.AdminMigrateOwnGrants;
         if (operation == MfaOperations.AdminMigrateOwnGrants) return false;
+        if (operation == MfaOperations.AdminSetStatus)
+            return WorkspaceEnabled && !migration && !actions && configuration.GetValue<bool>("IdentityWorkspace:UserStatusActions");
         if (operation != MfaOperations.AdminSetApplicationGrant) return !migration && !actions;
         return migration != actions && actions == WorkspaceEnabled;
     }
@@ -75,10 +79,16 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
 
         if (!AllowedOperation(request.Operation)) return null;
         if (request.Operation != MfaOperations.AdminSetApplicationGrant && request.Change is not null) return null;
+        if (request.Operation != MfaOperations.AdminSetStatus && request.NewStatus is not null) return null;
         string[]? roles = null;
         if (request.Operation == MfaOperations.AdminMigrateOwnGrants)
         {
             if (subject != request.TargetId || request.Roles is not null) return null;
+        }
+        else if (request.Operation == MfaOperations.AdminSetStatus)
+        {
+            if (subject == request.TargetId || request.Roles is not null ||
+                request.NewStatus is not ("Active" or "Frozen")) return null;
         }
         else if (request.Operation == MfaOperations.AdminUpdateRoles)
         {
@@ -107,7 +117,7 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
         var versions = actor.FindAll(ApplicationGrantValidation.VersionClaim).ToArray();
         if (versions.Length > 1 || WorkspaceEnabled != ApplicationGrantValidation.IdentityTicket(actor)) return null;
         return new HostedAdminAction(Guid.Empty, request.Operation, request.TargetId,
-            roles, subject, login.ToString("N"), request.ShellSession, request.ReturnState, versions.SingleOrDefault()?.Value, request.Change);
+            roles, subject, login.ToString("N"), request.ShellSession, request.ReturnState, versions.SingleOrDefault()?.Value, request.Change, NewStatus: request.NewStatus);
     }
 
     internal string Seal(HostedAdminAction action) =>

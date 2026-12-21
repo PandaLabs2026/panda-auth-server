@@ -14,6 +14,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     IMemoryCache pending, IHttpClientFactory clients, ILogger<HostedIdentityActions> logger)
 {
     private const string MigrateOwn = "admin.users.migrate-approved-grants";
+    private const string SetStatus = "admin.users.set-status";
     private const string SetGrant = "admin.users.set-application-grant";
     private const string UpdateRoles = "admin.users.update-roles";
     private const string RotateSecret = "admin.clients.rotate-secret";
@@ -23,7 +24,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     {
         var binding = await ActiveAsync(context, identity);
         return binding.Binding is null ? Results.StatusCode(binding.Status)
-            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly, settings.GrantActionsOnly, settings.SingleAdminMigration, settings.InlineRoles, settings.EmailActivationUsers });
+            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly, settings.GrantActionsOnly, settings.SingleAdminMigration, settings.InlineRoles, settings.EmailActivationUsers, settings.UserStatusActions });
     }
 
     public async Task<IResult> CreateUserAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
@@ -132,6 +133,20 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         return await BeginAsync(context, identity, binding, SetGrant, target, null, input.Change);
     }
 
+    private sealed record StatusRequest(string TargetId, string NewStatus);
+
+    public async Task<IResult> PrepareStatusAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
+    {
+        if (!settings.UserStatusActions || settings.GrantsOnly) return Results.NotFound();
+        if (!await ValidPostAsync(context, csrf)) return Results.StatusCode(403);
+        var current = await ActiveAsync(context, identity);
+        if (current.Binding is not { } binding) return Results.StatusCode(current.Status);
+        var input = await ReadAsync<StatusRequest>(context.Request, context.RequestAborted);
+        if (input?.TargetId is not { } target || !ValidTarget(target) || target == binding.Subject ||
+            input.NewStatus is not ("Active" or "Frozen")) return Results.BadRequest();
+        return await BeginAsync(context, identity, binding, SetStatus, target, null, newStatus: input.NewStatus);
+    }
+
     public async Task<IResult> PrepareRotationAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
     {
         if (!await ValidPostAsync(context, csrf)) return Results.StatusCode(403);
@@ -144,11 +159,11 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     }
 
     private async Task<IResult> BeginAsync(HttpContext context, AuthenticateResult identity, ShellBinding binding,
-        string operation, string target, string[]? roles, AdminApplicationChange? change = null)
+        string operation, string target, string[]? roles, AdminApplicationChange? change = null, string? newStatus = null)
     {
         var state = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
         using var response = await SendAsync(context, HttpMethod.Post, PreparePath, identity,
-            new { Operation = operation, TargetId = target, Roles = roles, Change = change, ShellSession = binding.Session, ReturnState = state });
+            new { Operation = operation, TargetId = target, Roles = roles, Change = change, NewStatus = newStatus, ShellSession = binding.Session, ReturnState = state });
         if (response.StatusCode != HttpStatusCode.OK)
         {
             if (operation == MigrateOwn)
@@ -159,7 +174,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         if (prepared?.Ticket is not { Length: > 0 and <= 16384 } ticket || !ticket.All(IsUrlCharacter))
             return Results.StatusCode(503);
 
-        pending.Set(PendingKey(binding.Session), new Pending(state, ticket, operation, target, roles, change),
+        pending.Set(PendingKey(binding.Session), new Pending(state, ticket, operation, target, roles, change, newStatus),
             TimeSpan.FromMinutes(5));
         var origin = settings.GrantsOnly ? settings.PublicOrigin : settings.Issuer;
         var location = new Uri(origin, "/account/security/admin-action#ticket=" + ticket);
@@ -204,6 +219,17 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
             return changed.StatusCode == HttpStatusCode.OK
                 ? Results.Ok(new { auditReference = redeemed.ActionId, grantChanged = true }) : BackendStatus(changed);
         }
+        if (prepared.Operation == SetStatus)
+        {
+            if (!settings.UserStatusActions || prepared.TargetId == binding.Subject ||
+                prepared.NewStatus is not ("Active" or "Frozen") || prepared.NewStatus != redeemed.NewStatus ||
+                redeemed.GrantId == Guid.Empty) return Results.StatusCode(403);
+            var status = prepared.NewStatus == "Frozen" ? UserStatus.Frozen : UserStatus.Active;
+            using var result = await SendAsync(context, HttpMethod.Post, PandaAuthAdminApi.UserStatus(prepared.TargetId),
+                identity, new AdminUserStatusRequest(status), redeemed.GrantId, workspaceChannel: true);
+            return result.StatusCode == HttpStatusCode.OK
+                ? Results.Ok(new { auditReference = redeemed.ActionId, statusChanged = true }) : BackendStatus(result);
+        }
         if (prepared.Operation == RotateSecret) return await RotateAsync(context, identity, binding, prepared, redeemed);
         if (redeemed.GrantId == Guid.Empty || redeemed.Roles is null || prepared.Roles is null
             || !redeemed.Roles.SequenceEqual(prepared.Roles, StringComparer.Ordinal)) return Results.StatusCode(503);
@@ -242,13 +268,13 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         && context.Request.HasJsonContentType() && await csrf.IsRequestValidAsync(context);
 
     private async Task<HttpResponseMessage> SendAsync(HttpContext context, HttpMethod method, string path,
-        AuthenticateResult identity, object? body = null, Guid? grant = null)
+        AuthenticateResult identity, object? body = null, Guid? grant = null, bool workspaceChannel = false)
     {
         using var request = new HttpRequestMessage(method, path);
         if (body is not null) request.Content = JsonContent.Create(body);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", identity.Properties!.GetTokenValue("access_token"));
         if (grant is { } grantId) request.Headers.Add("X-Panda-Mfa-Grant", grantId.ToString("N"));
-        else if (method == HttpMethod.Post) request.Headers.Add("X-Panda-Identity-Workspace", settings.ActionChannelSecret!);
+        if (method == HttpMethod.Post && (grant is null || workspaceChannel)) request.Headers.Add("X-Panda-Identity-Workspace", settings.ActionChannelSecret!);
         try
         {
             using var client = clients.CreateClient("auth-admin");
@@ -286,8 +312,8 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     private sealed record RotationRequest(string TargetId);
     private sealed record RotationReply(string Location);
     private sealed record GrantRequest(string TargetId, AdminApplicationChange Change);
-    private sealed record Pending(string State, string Ticket, string Operation, string TargetId, string[]? Roles, AdminApplicationChange? Change);
+    private sealed record Pending(string State, string Ticket, string Operation, string TargetId, string[]? Roles, AdminApplicationChange? Change, string? NewStatus);
     private sealed record Prepared(string Ticket);
     private sealed record ConfirmationReturn(string State, Guid Confirmation);
-    private sealed record Redeemed(Guid GrantId, Guid ActionId, string Operation, string TargetId, string[]? Roles, string? Rotation, AdminApplicationChange? Change, bool Migrated = false);
+    private sealed record Redeemed(Guid GrantId, Guid ActionId, string Operation, string TargetId, string[]? Roles, string? Rotation, AdminApplicationChange? Change, bool Migrated = false, string? NewStatus = null);
 }

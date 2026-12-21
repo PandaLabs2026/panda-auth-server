@@ -216,6 +216,10 @@ if (settings.ActionChannelSecret is not null)
         await actions.CsrfAsync(context, await context.AuthenticateAsync(cookieScheme), csrf));
     if (!settings.GrantsOnly)
     {
+        if (settings.UserStatusActions)
+            app.MapPost(api + "/actions/user-status", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
+                await actions.PrepareStatusAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
+                .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(2048));
         if (settings.EmailActivationUsers)
             app.MapPost(api + "/actions/users", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
                 await actions.CreateUserAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))

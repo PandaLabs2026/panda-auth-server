@@ -383,6 +383,11 @@ public sealed partial class AdminUsersController(
             user.RegisterChannel, user.CreatedAt, user.UpdatedAt));
     }
 
+    internal static string? StatusVersion(PandaUser target, string? next) =>
+        target is { Audience: AccountAudience.Public, EmailConfirmed: true, EmailActivationPending: false, SecurityStamp.Length: > 0 }
+        && (target.Status, next) is (UserStatus.Active, "Frozen") or (UserStatus.Frozen, "Active")
+            ? AccountSecurityVersion.From(target) : null;
+
     /// <summary>冻结 / 解冻。幂等：状态未变化时不产生吊销与审计。冻结后该用户全部有效令牌即时吊销。</summary>
     [HttpPost("{id}/status")]
     public async Task<IActionResult> SetStatus(
@@ -390,9 +395,21 @@ public sealed partial class AdminUsersController(
         [FromBody] AdminUserStatusRequest? request,
         CancellationToken cancellationToken)
     {
+        var parameters = new Dictionary<string, string?> { ["status"] = request?.Status.ToString() };
+        if (ApplicationGrantValidation.IdentityTicket(User))
+        {
+            var tickets = HttpContext.RequestServices.GetRequiredService<HostedAdminActionTickets>();
+            if (!tickets.WorkspaceEnabled || !tickets.AdmitWorkspace(HttpContext) ||
+                configuration?.GetValue<bool>("IdentityWorkspace:UserStatusActions") != true ||
+                configuration.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly") ||
+                configuration.GetValue<bool>("IdentityWorkspace:GrantActionsOnly")) return NotFound();
+            var target = await userManager.FindByIdAsync(id);
+            if (target is null || StatusVersion(target, parameters["status"]) is not { } version) return Conflict();
+            parameters["targetVersion"] = version;
+        }
         if (await MfaOperationGrantGate.ConsumeAsync(this, grants, securityEvents,
                 User.FindFirst(Claims.Subject)?.Value ?? string.Empty, MfaOperations.AdminSetStatus, id,
-                new Dictionary<string, string?> { ["status"] = request?.Status.ToString() }, cancellationToken)
+                parameters, cancellationToken)
             is { } grantDenied)
         {
             return grantDenied;

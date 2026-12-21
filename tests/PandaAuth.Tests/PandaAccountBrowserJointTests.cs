@@ -134,6 +134,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task PersonalLoginReusesSessionForIdentityAdminAndLogsOutBoth() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, personalFirst: true);
 
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task IdentityAdminStatusRequiresIssuerSession(bool issuer) =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: issuer,
+            publicJourney: issuer ? "status-issuer" : "status-account");
+
     [PostgresFact]
     public Task IdentityAdminCreatesPendingAccountWithoutGrants() =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "pending-user");
@@ -215,6 +222,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             ["Auth:EmailLogin:CloudConsoleWebEnabled"] = cloud.ToString(),
             ["Auth:ApplicationGrants:ManageCloudConsole"] = cloud.ToString(),
             ["IdentityWorkspace:GrantMigrationOnly"] = migration.ToString(),
+            ["IdentityWorkspace:UserStatusActions"] = (publicJourney is "status-issuer" or "status-account").ToString(),
             ["IdentityWorkspace:EmailActivationUsers"] = (publicJourney == "pending-user").ToString(),
             ["IdentityWorkspace:SingleAdminMigration"] = single.ToString(),
             ["IdentityWorkspace:GrantActionsOnly"] = grantActions.ToString(),
@@ -383,6 +391,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseSetting("IdentityWorkspace:GrantMigrationOnly", migration.ToString());
             builder.UseSetting("IdentityWorkspace:SingleAdminMigration", single.ToString());
             builder.UseSetting("IdentityWorkspace:GrantActionsOnly", grantActions.ToString());
+            builder.UseSetting("IdentityWorkspace:UserStatusActions", (publicJourney is "status-issuer" or "status-account").ToString());
             builder.UseSetting("IdentityWorkspace:EmailActivationUsers", (publicJourney == "pending-user").ToString());
             builder.UseSetting("IdentityWorkspace:InlineRoles", inline.ToString());
             builder.ConfigureLogging(logging => logging.ClearProviders());
@@ -607,6 +616,16 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 Assert.True(await db.SecurityEvents.AnyAsync(e => e.EventType == "user.created" && e.ActorUserId == OperatorSubject));
                 return;
             }
+            if (publicJourney is "status-account" or "status-issuer")
+            {
+                var count = publicJourney == "status-issuer" ? 1 : 0;
+                foreach (var action in new[] { AdminAuditAction.UserFreeze, AdminAuditAction.UserUnfreeze })
+                    Assert.Equal(count, await db.AdminAuditLogs.CountAsync(a => a.TargetId == roleTarget && a.Action == action));
+                Assert.Equal(2 * count, await db.SecurityEvents.CountAsync(e => e.ActorUserId == OperatorSubject &&
+                    e.UserId == roleTarget && e.EventType == "user.status_changed"));
+                Assert.Equal(UserStatus.Active, (await db.Users.SingleAsync(u => u.Id == roleTarget)).Status);
+                return;
+            }
             if (roleLoginAtIssuer is { } issuerSession)
             {
                 var deferred = publicJourney == "roles-defer";
@@ -794,7 +813,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    publicJourney is "pending-user" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
+                    publicJourney is "status-account" or "status-issuer" or "pending-user" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },
