@@ -181,6 +181,28 @@ try {
     await clickLabel('保存套餐草稿');
     await rendered('草稿已保存，尚未发布。');
     assert.equal(await evaluate("[...document.querySelectorAll('button')].some(b => b.textContent === '发布')"), false);
+  } else if (journeyMode === 'provisioning-read') {
+    await identityAdmin('/admin');
+    const response = (action, fields = {}, csrf = true) => evaluate(`(async () => {
+      const session = await fetch('/admin/api/session').then(r => r.json());
+      const body = new URLSearchParams({ action: ${JSON.stringify(action)}, ...${JSON.stringify(fields)} });
+      if (${csrf}) body.set(session.csrfName, session.csrfToken);
+      const r = await fetch('/admin/api/provisioning', { method: 'POST', body });
+      return [r.status, (await r.json().catch(() => ({}))).error ?? null];
+    })()`);
+    const id = '1447a53b-05e0-4098-b78d-e6507ab3ac99';
+    assert.equal((await response('list', {}, false))[0], 400);
+    assert.deepEqual(await response('list'), [200, null]);
+    assert.deepEqual(await response('detail', { organizationId: id }), [200, null]);
+    assert.deepEqual(await response('history', { operationId: id }), [200, null]);
+    for (const [action, fields] of [
+      ['resolve', { email: 'fixture@example.test' }],
+      ['create', { confirmationId: id }],
+      ['add', { organizationId: id, confirmationId: id }],
+      ['reconcile', { operationId: id }],
+    ]) {
+      assert.deepEqual(await response(action, fields), [403, 'recent_mfa_required']);
+    }
   } else if (journeyMode === 'organizations') {
     await identityAdmin('/admin');
     const appId = 'oasis-sales-workbench';
@@ -483,7 +505,7 @@ async function identityAdmin(users = '/admin/identity/users') {
     assert.equal(await evaluate("fetch('/me/api/session').then(r => r.status)"), 401);
   }
   await login(operatorLogin, password);
-  if (journeyMode !== 'drafts') {
+  if (!['drafts', 'provisioning-read'].includes(journeyMode)) {
     await visible('input[name=Code]');
     await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
     await submit('input[name=Code]');
@@ -493,7 +515,7 @@ async function identityAdmin(users = '/admin/identity/users') {
     await command('Page.navigate', { url: admin });
   }
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(users)}`), 'Account shell return');
-  if (['organizations', 'drafts'].includes(journeyMode)) return;
+  if (['organizations', 'drafts', 'provisioning-read'].includes(journeyMode)) return;
   if (emailOnly) {
     const email = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(session => session.email)");
     assert.equal(email, operatorLogin);
@@ -534,17 +556,12 @@ async function identityAdmin(users = '/admin/identity/users') {
     await clickLabel('新建账号');
     await fill('#new-user-email', 'new-user@example.test');
     await clickLabel('创建待激活账号');
-    await rendered('验证后请重新填写邮箱');
-    // The legacy creation gate checks wall time. Wait for a fresh TOTP period without future-dating the login.
-    await sleep(31000 - Date.now() % 30000);
-    await reauthenticate();
-    assert.equal(await evaluate("document.body.innerText.includes('new-user@example.test')"), false);
-    await clickLabel('新建账号');
-    assert.equal(await evaluate("document.querySelector('#new-user-email').value"), '');
-    await fill('#new-user-email', 'new-user@example.test');
-    await clickLabel('创建待激活账号');
     await rendered('账号已创建，请由本人通过邮箱激活。');
     await rendered('new-user@example.test');
+    await clickLabel('新建账号');
+    await fill('#new-user-email', 'expired-session@example.test');
+    await clickLabel('创建待激活账号');
+    await rendered('需要重新验证身份。');
     return;
   }
   if (dualAdmission) {
