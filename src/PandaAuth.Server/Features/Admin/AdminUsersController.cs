@@ -206,6 +206,23 @@ public sealed partial class AdminUsersController(
         return Ok(new AdminPageResult<AdminUserSummaryV2>(items, total, pageNumber, size));
     }
 
+    [HttpPost("~/admin-api/hosted-actions/users")]
+    [RequestSizeLimit(2048)]
+    public async Task<IActionResult> CreatePendingUser([FromBody] AdminCreateUserV2Request? input, CancellationToken ct)
+    {
+        var tickets = HttpContext.RequestServices.GetRequiredService<HostedAdminActionTickets>();
+        if (configuration is null || !configuration.GetValue<bool>("IdentityWorkspace:EmailActivationUsers") ||
+            configuration.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly") ||
+            configuration.GetValue<bool>("IdentityWorkspace:GrantActionsOnly") ||
+            !tickets.WorkspaceEnabled || !tickets.AdmitWorkspace(HttpContext)) return NotFound();
+        if (input?.Email is not { Length: > 0 and <= 254 } || input.DisplayName != null) return BadRequest();
+        if (!ApplicationGrantValidation.IdentityTicket(User) || User.FindFirstValue("sub") is not { } actor ||
+            User.FindAll(PandaAuthClaims.SsoSessionId).ToArray() is not [var session] ||
+            !Guid.TryParseExact(session.Value, "N", out _) || await RecentEventAsync(actor, session.Value, ct) is null)
+            return StatusCode(403);
+        return await CreateV2(input, ct);
+    }
+
     [HttpPost("~" + PandaAuthAdminApi.UsersV2)]
     public async Task<IActionResult> CreateV2([FromBody] AdminCreateUserV2Request? request, CancellationToken ct)
     {
