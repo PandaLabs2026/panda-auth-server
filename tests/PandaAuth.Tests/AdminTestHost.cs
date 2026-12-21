@@ -26,13 +26,13 @@ namespace PandaAuth.Tests;
 /// </summary>
 internal static class AdminTestHost
 {
-    public static (ServiceProvider Provider, StubTokenRevoker Revoker) Create()
+    public static (ServiceProvider Provider, StubTokenRevoker Revoker) Create(string? databaseName = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddMvcCore();
         services.AddDbContext<PandaAuthDbContext>(builder => builder
-            .UseInMemoryDatabase(Guid.NewGuid().ToString("N"))
+            .UseInMemoryDatabase(databaseName ?? Guid.NewGuid().ToString("N"))
             .UseOpenIddict());
         services.AddUserStore();
         services.AddOpenIddict()
