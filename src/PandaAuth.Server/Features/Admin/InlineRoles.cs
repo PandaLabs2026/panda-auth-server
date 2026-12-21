@@ -99,18 +99,21 @@ public sealed partial class AdminUsersController
             && !await db.RoleClaims.AnyAsync(r => r.RoleId == policy.Id, ct);
     }
 
-    private async Task<long?> RecentEventAsync(HostedAdminAction action, CancellationToken ct)
+    private Task<long?> RecentEventAsync(HostedAdminAction action, CancellationToken ct) =>
+        RecentEventAsync(action.Actor, action.LoginSession, ct);
+
+    private async Task<long?> RecentEventAsync(string actor, string login, CancellationToken ct)
     {
         var services = HttpContext.RequestServices;
-        var user = await userManager.FindByIdAsync(action.Actor);
+        var user = await userManager.FindByIdAsync(actor);
         if (user?.Audience != AccountAudience.Public ||
             !await AdminApiAuthorization.CurrentActorAsync(user, User, userManager,
                 services.GetRequiredService<AccountAdmission>(), ct) ||
-            !await db.TotpFactors.AnyAsync(f => f.UserId == action.Actor && f.ConfirmedAt != null && f.RevokedAt == null, ct))
+            !await db.TotpFactors.AnyAsync(f => f.UserId == actor && f.ConfirmedAt != null && f.RevokedAt == null, ct))
             return null;
         var sessions = await services.GetRequiredService<SessionRevocationService>()
-            .LiveSessionsAsync(action.Actor, action.LoginSession, ct);
-        var hash = SessionRevocationService.HashSessionId(PandaAuthSessionApi.SsoPartition, action.LoginSession);
+            .LiveSessionsAsync(actor, login, ct);
+        var hash = SessionRevocationService.HashSessionId(PandaAuthSessionApi.SsoPartition, login);
         var current = sessions?.SingleOrDefault(s => s.SessionIdHash == hash);
         var now = services.GetRequiredService<TimeProvider>().GetUtcNow().ToUnixTimeSeconds();
         return current is { MfaMethod: MfaClaimTypes.Totp, MfaVerifiedAt: long at, MfaEventVersion: > 0 }

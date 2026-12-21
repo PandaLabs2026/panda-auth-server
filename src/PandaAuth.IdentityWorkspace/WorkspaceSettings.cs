@@ -2,7 +2,7 @@ namespace PandaAuth.IdentityWorkspace;
 
 internal sealed record WorkspaceSettings(Uri PublicOrigin, Uri Issuer, Uri ShellOrigin, Uri AuthApiOrigin,
     string ShellSecret, string ClientSecret, string KeyDirectory, string? ActionChannelSecret, bool GrantMigrationOnly = false,
-    bool GrantActionsOnly = false, bool SingleAdminMigration = false, bool InlineRoles = false)
+    bool GrantActionsOnly = false, bool SingleAdminMigration = false, bool InlineRoles = false, bool EmailActivationUsers = false)
 {
     internal bool GrantsOnly => GrantMigrationOnly || GrantActionsOnly;
 
@@ -33,7 +33,8 @@ internal sealed record WorkspaceSettings(Uri PublicOrigin, Uri Issuer, Uri Shell
         if (single && (!migration || actionSecret is null)) throw new InvalidOperationException("Single-admin migration needs the migration channel.");
         if (migration && actions) throw new InvalidOperationException("Grant modes are mutually exclusive.");
         return new(origin, issuer, shell, api, shellSecret, clientSecret, keys, actionSecret, migration, actions, single,
-            !migration && !actions && config.GetValue<bool>("IdentityWorkspace:InlineRoles"));
+            !migration && !actions && config.GetValue<bool>("IdentityWorkspace:InlineRoles"),
+            !migration && !actions && actionSecret != null && config.GetValue<bool>("IdentityWorkspace:EmailActivationUsers"));
     }
 
     private static Uri Origin(string value, bool loopback = false)

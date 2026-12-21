@@ -23,7 +23,21 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     {
         var binding = await ActiveAsync(context, identity);
         return binding.Binding is null ? Results.StatusCode(binding.Status)
-            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly, settings.GrantActionsOnly, settings.SingleAdminMigration, settings.InlineRoles });
+            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly, settings.GrantActionsOnly, settings.SingleAdminMigration, settings.InlineRoles, settings.EmailActivationUsers });
+    }
+
+    public async Task<IResult> CreateUserAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
+    {
+        if (!settings.EmailActivationUsers || settings.GrantsOnly) return Results.NotFound();
+        if (!await ValidPostAsync(context, csrf)) return Results.StatusCode(403);
+        var input = await ReadAsync<AdminCreateUserV2Request>(context.Request, context.RequestAborted);
+        if (input?.Email is not { Length: > 0 and <= 254 } email || email != email.Trim() || input.DisplayName != null)
+            return Results.BadRequest();
+        var current = await ActiveAsync(context, identity);
+        if (current.Binding is null) return Results.StatusCode(current.Status);
+        using var response = await SendAsync(context, HttpMethod.Post, "/admin-api/hosted-actions/users", identity, input);
+        if ((int)response.StatusCode == 428) return Results.StatusCode(428);
+        return response.StatusCode == HttpStatusCode.OK ? Results.Ok(new { pending = true }) : BackendStatus(response);
     }
 
     public async Task<IResult> ReadRolesAsync(string targetId, HttpContext context, AuthenticateResult identity)
