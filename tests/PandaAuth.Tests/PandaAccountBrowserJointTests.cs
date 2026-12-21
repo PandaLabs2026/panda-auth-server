@@ -134,6 +134,15 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task PersonalLoginReusesSessionForIdentityAdminAndLogsOutBoth() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, personalFirst: true);
 
+    [PostgresTheory]
+    [InlineData("auth-logout")]
+    [InlineData("auth-replace")]
+    [InlineData("admin-logout")]
+    [InlineData("admin-replace")]
+    [InlineData("unavailable")]
+    public Task M2OriginalSessions(string change) =>
+        RunJointAsync(true, true, identityAdmin: true, migration: true, single: true, sessionChange: change);
+
     private sealed class BrowserRelease : ISingleAdminRelease
     {
         internal SingleAdminBatch? Batch { get; set; }
@@ -156,7 +165,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task BusinessEditorSavesDraftsWithoutPublishing() =>
         RunJointAsync(true, false, publicJourney: "drafts");
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null)
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null, string? sessionChange = null)
     {
         var withdrawn = publicJourney switch
         {
@@ -168,6 +177,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var reader = new PandaRole { Name = "reader" };
         var drafts = publicJourney == "drafts";
         var release = new BrowserRelease();
+        var observation = new MigrationObservation();
         var oasisLogin = oasisFirst.HasValue;
         var independent = identityAdmin && emailOnly && !migration;
         var candidate = Guid.NewGuid().ToString("N");
@@ -188,6 +198,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var journey = new ConcurrentQueue<string>();
         await using var auth = await SecurityProtocolFixture.CreateAsync(services =>
         {
+            if (sessionChange != null) observation.Attach(services);
             if (inline) services.AddSingleton(new ReviewedRole(reader.Id, "reader", "fixture-v1"));
             if (single) services.AddSingleton<ISingleAdminRelease>(release);
             services.RemoveAll<IEmailSender>();
@@ -341,6 +352,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.ConfigureServices(services =>
             {
                 if (identityAdmin) services.AddSingleton<IStartupFilter>(new LoopbackPeer());
+                if (sessionChange != null) services.AddSingleton<IStartupFilter>(observation);
                 services.ConfigureAll<HttpClientFactoryOptions>(options =>
                     options.HttpMessageHandlerBuilderActions.Add(http =>
                         http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing, cleanup: () => cleanupTransport))));
@@ -361,6 +373,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 });
             });
         });
+        using var probeClient = sessionChange == null ? null : admin.Server.CreateClient();
         using var adminTransport = hostedSecurity || oasisLogin || devices ? null : new HttpMessageInvoker(admin.Server.CreateHandler());
         using var workspaceKeys = new FixtureDirectory();
         var rejectedSession = new RejectedSession();
@@ -448,6 +461,22 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 var changed = await store.ChangeAsync(OperatorSubject, withdrawn, enable, enable ? 2 : 1,
                     "fixture-operator", context.RequestAborted);
                 context.Response.StatusCode = changed is null ? 409 : 204;
+                return;
+            }
+            if (sessionChange != null && host == "account.pandacloud.cc" &&
+                context.Request.Path == "/__fixture/migration-binding" && HttpMethods.IsPost(context.Request.Method))
+            {
+                try
+                {
+                    await observation.ExerciseAsync(auth.Host.Services, admin.Services, release.Batch!, context, sessionChange, probeClient!);
+                }
+                catch (Exception error)
+                {
+                    journey.Enqueue($"Migration check {error.GetType().Name} {error.StackTrace}");
+                    context.Response.StatusCode = 500;
+                    return;
+                }
+                context.Response.StatusCode = 204;
                 return;
             }
             if (single && host == "account.pandacloud.cc" && context.Request.Path == "/__fixture/reject-session")
@@ -553,7 +582,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, roleLoginAtIssuer, publicJourney); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, roleLoginAtIssuer, sessionChange == null ? publicJourney : "migration-binding"); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -572,6 +601,14 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         if (identityAdmin)
         {
             await using var db = auth.Context();
+            if (sessionChange != null)
+            {
+                var digest = release.Batch!.ApprovedSha256;
+                Assert.True(observation.CheckedBeforeChange);
+                Assert.False(await observation.CheckAsync(digest));
+                Assert.Empty(await db.ApplicationGrants.ToListAsync());
+                return;
+            }
             if (single)
             {
                 var rows = await db.ApplicationGrants.ToListAsync();
@@ -777,7 +814,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    publicJourney is "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
+                    publicJourney is "migration-binding" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },

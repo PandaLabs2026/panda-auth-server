@@ -57,6 +57,7 @@
   </ItemGroup>
   <ItemGroup Condition="'$(PandaAccountBrowserJoint)' != 'true'">
     <Compile Remove="PandaAccountBrowserJointTests.cs" />
+    <Compile Remove="MigrationObservation.cs" />
   </ItemGroup>
   <PropertyGroup Condition="'$(OrganizationJoint)' == 'true'">
     <DefineConstants>$(DefineConstants);ORGANIZATION_JOINT</DefineConstants>

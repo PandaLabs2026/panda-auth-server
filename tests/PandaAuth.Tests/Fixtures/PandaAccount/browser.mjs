@@ -15,7 +15,7 @@ const inlineRoles = ['roles-inline', 'roles-expired', 'roles-defer'].includes(jo
 const publicRoles = inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
 const orderRead = ['orders-identity', 'orders-business'].includes(journeyMode);
 const dualAdmission = orderRead || ['dual-identity', 'dual-business'].includes(journeyMode);
-const identityJourney = dualAdmission || publicRoles || ['identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
+const identityJourney = dualAdmission || publicRoles || ['identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'migration-binding', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
 const registrationPassword = 'Fixture!BrowserAccount1234';
@@ -440,7 +440,7 @@ async function sharedOasis(oasisFirst) {
 }
 
 async function identityAdmin(users = '/admin/identity/users') {
-  const single = journeyMode === 'single-admin';
+  const single = journeyMode === 'single-admin' || journeyMode === 'migration-binding';
   const migration = single || journeyMode === 'grant-migration';
   const cloud = journeyMode === 'cloud-grant';
   const made = journeyMode === 'made-grant';
@@ -698,6 +698,10 @@ async function identityAdmin(users = '/admin/identity/users') {
     await rendered('将本人已有的业务运营和身份管理权限迁移到统一账号');
     assert.match(await evaluate('document.getElementById("action-name").textContent'), /审批摘要 [a-f0-9]{12}/);
   } else if (emailOnly) await rendered(grantLabel + '准入权限');
+  if (journeyMode === 'migration-binding') {
+    assert.equal(await evaluate("fetch('/__fixture/migration-binding', { method: 'POST' }).then(r => r.status)"), 204);
+    return;
+  }
   await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
   await fill('#action-password', password);
   await submit('#action-totp');
