@@ -218,8 +218,8 @@ public sealed partial class AdminUsersController(
         if (input?.Email is not { Length: > 0 and <= 254 } || input.DisplayName != null) return BadRequest();
         if (!ApplicationGrantValidation.IdentityTicket(User) || User.FindFirstValue("sub") is not { } actor ||
             User.FindAll(PandaAuthClaims.SsoSessionId).ToArray() is not [var session] ||
-            !Guid.TryParseExact(session.Value, "N", out _) || await RecentEventAsync(actor, session.Value, ct) is null)
-            return StatusCode(403);
+            !Guid.TryParseExact(session.Value, "N", out _)) return StatusCode(403);
+        if (await RecentEventAsync(actor, session.Value, ct) is null) return StatusCode(428);
         return await CreateV2(input, ct);
     }
 

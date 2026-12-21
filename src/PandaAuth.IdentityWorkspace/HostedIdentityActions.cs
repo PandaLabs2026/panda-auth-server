@@ -36,6 +36,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         var current = await ActiveAsync(context, identity);
         if (current.Binding is null) return Results.StatusCode(current.Status);
         using var response = await SendAsync(context, HttpMethod.Post, "/admin-api/hosted-actions/users", identity, input);
+        if ((int)response.StatusCode == 428) return Results.StatusCode(428);
         return response.StatusCode == HttpStatusCode.OK ? Results.Ok(new { pending = true }) : BackendStatus(response);
     }
 

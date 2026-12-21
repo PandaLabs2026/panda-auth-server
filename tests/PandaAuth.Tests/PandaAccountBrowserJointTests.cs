@@ -428,19 +428,20 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             });
         }
         var callbackSizes = new ConcurrentQueue<(int Cookies, int RequestTarget)>();
-        var expirePreview = publicJourney == "roles-expired" ? 1 : 0;
+        var expirePreview = publicJourney switch { "roles-expired" => 1, "pending-user" => 3, _ => 0 };
         gateway.Run(async context =>
         {
             var host = context.Request.Host.Host;
-            if (host == "account.pandacloud.cc" && context.Request.Path == "/admin/api/identity/actions/user-roles/preview"
-                && Interlocked.Exchange(ref expirePreview, 0) == 1)
+            if (host == "account.pandacloud.cc" && context.Request.Path ==
+                (publicJourney == "pending-user" ? "/admin/api/identity/actions/users" : "/admin/api/identity/actions/user-roles/preview")
+                && Interlocked.Decrement(ref expirePreview) == 0)
             {
                 // Age only the isolated event, leaving both client tokens and their original timestamps intact.
                 await using var state = auth.Context();
                 var original = await state.AccountBrowserSessions.SingleAsync(s => s.UserId == OperatorSubject);
                 original.MfaVerifiedAt = clock.GetUtcNow().ToUnixTimeSeconds() - 601;
                 await state.SaveChangesAsync();
-                clock.Advance();
+                if (publicJourney != "pending-user") clock.Advance();
             }
             if (personalFirst && host == "account.pandacloud.cc" && context.Request.Path == "/me/callback/login/pandaauth")
                 callbackSizes.Enqueue((context.Request.Headers.Cookie.ToString().Length,

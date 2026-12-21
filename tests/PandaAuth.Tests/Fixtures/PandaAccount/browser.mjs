@@ -505,7 +505,24 @@ async function identityAdmin(users = '/admin/identity/users') {
     link.click(); return true;
   })()`), 'identity authorization');
   await rendered('browser-role-target@example.test');
+  async function reauthenticate() {
+    const previous = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(s => s.sessionStamp)");
+    await evaluate("document.querySelector('a[href*=\"switchAccount=1\"]').click()");
+    await waitFor(() => evaluate("location.pathname === '/login'"), 'forced authentication');
+    await login(operatorLogin, password);
+    await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
+    await submit('input[name=Code]');
+    await waitFor(() => evaluate(`location.pathname === ${JSON.stringify(users)}`), 'return to users');
+    await waitFor(() => evaluate(`(() => {
+      if (document.body.innerText.includes('browser-role-target@example.test')) return true;
+      [...document.links].find(a => a.textContent.trim() === '继续身份验证')?.click();
+      return false;
+    })()`), 'new workspace after step-up');
+    const current = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(s => s.sessionStamp)");
+    assert(current && previous && current !== previous, 'expected a new shell session');
+  }
   if (journeyMode === 'pending-user') {
+    await rendered("新建账号");
     const post = extra => evaluate(`(async () => {
       const csrf = (await (await fetch('/admin/api/identity/actions/csrf')).json()).csrf;
       return (await fetch('/admin/api/identity/actions/users', { method: 'POST',
@@ -515,6 +532,15 @@ async function identityAdmin(users = '/admin/identity/users') {
     assert.equal(await post(false), 403);
     assert.equal(await post(true), 400);
     await clickLabel('新建账号');
+    await fill('#new-user-email', 'new-user@example.test');
+    await clickLabel('创建待激活账号');
+    await rendered('验证后请重新填写邮箱');
+    // The legacy creation gate checks wall time. Wait for a fresh TOTP period without future-dating the login.
+    await sleep(31000 - Date.now() % 30000);
+    await reauthenticate();
+    assert.equal(await evaluate("document.body.innerText.includes('new-user@example.test')"), false);
+    await clickLabel('新建账号');
+    assert.equal(await evaluate("document.querySelector('#new-user-email').value"), '');
     await fill('#new-user-email', 'new-user@example.test');
     await clickLabel('创建待激活账号');
     await rendered('账号已创建，请由本人通过邮箱激活。');
@@ -590,20 +616,7 @@ async function identityAdmin(users = '/admin/identity/users') {
         if (attempt === 'expired') {
           await rendered('验证后请重新选择角色');
           assert.equal(await evaluate("document.body.innerText.includes('确认角色变更')"), false);
-          const previous = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(s => s.sessionStamp)");
-          await evaluate("document.querySelector('a[href*=\"switchAccount=1\"]').click()");
-          await waitFor(() => evaluate("location.pathname === '/login'"), 'forced authentication');
-          await login(operatorLogin, password);
-          await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
-          await submit('input[name=Code]');
-          await waitFor(() => evaluate(`location.pathname === ${JSON.stringify(users)}`), 'return to users');
-          await waitFor(() => evaluate(`(() => {
-            if (document.body.innerText.includes('browser-role-target@example.test')) return true;
-            [...document.links].find(a => a.textContent.trim() === '继续身份验证')?.click();
-            return false;
-          })()`), 'new workspace after step-up');
-          const current = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(s => s.sessionStamp)");
-          assert(current && previous && current !== previous, 'expected a new shell session');
+          await reauthenticate();
           assert.equal(await evaluate("!!document.querySelector('#role-editor-title')"), false);
           continue;
         }
