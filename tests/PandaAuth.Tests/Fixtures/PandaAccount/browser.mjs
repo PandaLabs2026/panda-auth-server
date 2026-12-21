@@ -15,7 +15,7 @@ const inlineRoles = ['roles-inline', 'roles-expired', 'roles-defer'].includes(jo
 const publicRoles = inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
 const orderRead = ['orders-identity', 'orders-business'].includes(journeyMode);
 const dualAdmission = orderRead || ['dual-identity', 'dual-business'].includes(journeyMode);
-const identityJourney = dualAdmission || publicRoles || ['pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
+const identityJourney = dualAdmission || publicRoles || ['status-issuer', 'status-account', 'pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
 const registrationPassword = 'Fixture!BrowserAccount1234';
@@ -446,7 +446,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   const made = journeyMode === 'made-grant';
   const identityGrant = journeyMode === 'identity-grant';
   const grantLabel = identityGrant ? '授予身份管理' : single ? '核对并迁移本人权限' : made ? '授予PandaMade 管理台' : cloud ? '授予云控制台' : '授予业务运营';
-  const loginOrigin = emailOnly && journeyMode !== 'roles-issuer' ? origin : issuer;
+  const loginOrigin = emailOnly && !['roles-issuer', 'status-issuer'].includes(journeyMode) ? origin : issuer;
   const personalFirst = journeyMode === 'personal-first';
   const switchAccount = emailOnly && journeyMode === 'identity-admin';
   const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
@@ -520,6 +520,39 @@ async function identityAdmin(users = '/admin/identity/users') {
     })()`), 'new workspace after step-up');
     const current = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(s => s.sessionStamp)");
     assert(current && previous && current !== previous, 'expected a new shell session');
+  }
+  if (journeyMode === 'status-account' || journeyMode === 'status-issuer') {
+    const invalid = withToken => evaluate(`(async () => {
+      const csrf = (await (await fetch('/admin/api/identity/actions/csrf')).json()).csrf;
+      return (await fetch('/admin/api/identity/actions/user-status', { method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(${withToken} ? { RequestVerificationToken: csrf } : {}) },
+        body: JSON.stringify({ targetId: 'invalid', newStatus: 'Deleted' }) })).status;
+    })()`);
+    assert.equal(await invalid(false), 403);
+    assert.equal(await invalid(true), 400);
+    for (const label of ['冻结账号', '恢复账号']) {
+      await waitFor(() => evaluate(`(() => {
+        const row = [...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'));
+        const button = [...row.querySelectorAll('button')].find(x => x.innerText.trim() === '${label}');
+        if (!button) return false;
+        button.click(); return true;
+      })()`), label);
+      await waitFor(() => evaluate("location.pathname === '/account/security/admin-action'"), 'status confirmation');
+      assert.equal(await evaluate('location.origin'), issuer);
+      if (journeyMode === 'status-account') {
+        await rendered('无法核验发起操作时的登录会话或权限，本页未提交操作');
+        assert.equal(await evaluate("document.querySelector('#action-confirm').hidden"), true);
+        return;
+      }
+      await rendered(label);
+      assert.equal(await evaluate("document.querySelector('#action-password').required"), false);
+      await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
+      await submit('#action-totp');
+      await rendered('账号状态已更新。');
+      await command('Page.navigate', { url: origin + users });
+      await rendered('browser-role-target@example.test');
+    }
+    return;
   }
   if (journeyMode === 'pending-user') {
     await rendered("新建账号");
@@ -985,7 +1018,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && journeyMode !== 'roles-issuer' && (identityJourney || deviceJourney || hostedSecurity ||
+  const accountLogin = emailOnly && !['roles-issuer', 'status-issuer'].includes(journeyMode) && (identityJourney || deviceJourney || hostedSecurity ||
     ['oasis-first', 'account-oasis'].includes(journeyMode));
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);

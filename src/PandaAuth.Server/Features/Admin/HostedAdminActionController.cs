@@ -51,6 +51,13 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             if (await migration.ReviewAsync(User, ct) is not { } digest) return StatusCode(403);
             action = action with { MigrationDigest = digest };
         }
+        if (action.Operation == MfaOperations.AdminSetStatus)
+        {
+            var target = await users.FindByIdAsync(action.TargetId);
+            if (target is null || AdminUsersController.StatusVersion(target, action.NewStatus) is not { } version)
+                return Conflict();
+            action = action with { TargetVersion = version };
+        }
         var id = await challenges.CreateAsync(Prepared, action.Actor, [], TimeSpan.FromMinutes(5), ct);
         return Ok(new { ticket = tickets.Seal(action with { Id = id }) });
     }
@@ -67,6 +74,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             action.TargetId,
             action.Roles,
             action.Change,
+            action.NewStatus,
             action.MigrationDigest,
             passwordRequired = MfaOperations.RequiresPassword(action.Operation),
             csrf = antiforgery.GetAndStoreTokens(HttpContext).RequestToken,
@@ -131,7 +139,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         }
         return action.Operation == MfaOperations.AdminRotateSecret
             ? Ok(new { rotation = tickets.SealRotationGrant(action, grant), actionId = action.Id, action.Operation, action.TargetId })
-            : Ok(new { grantId = grant, actionId = action.Id, action.Operation, action.TargetId, action.Roles, action.Change });
+            : Ok(new { grantId = grant, actionId = action.Id, action.Operation, action.TargetId, action.Roles, action.Change, action.NewStatus });
     }
 
     [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme,

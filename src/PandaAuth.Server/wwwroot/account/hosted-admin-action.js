@@ -16,6 +16,7 @@
   const names = {
     "admin.users.migrate-approved-grants": "将本人已有的业务运营和身份管理权限迁移到统一账号",
     "admin.users.set-application-grant": "变更应用授权",
+    "admin.users.set-status": "变更账号状态",
     "admin.users.update-roles": "变更用户角色",
     "admin.clients.rotate-secret": "轮换客户端密钥",
   };
@@ -43,10 +44,14 @@
         if (!change || !Object.hasOwn(apps, change.applicationKey) || typeof change.enabled !== "boolean") throw new Error();
         name = (change.enabled ? "授予" : "撤销") + apps[change.applicationKey] + "准入权限";
       }
+      if (detail.operation === "admin.users.set-status") {
+        if (!["Frozen", "Active"].includes(detail.newStatus) || !detail.targetId) throw new Error();
+        name = detail.newStatus === "Frozen" ? "冻结账号（将撤销现有会话）" : "恢复账号（需重新登录）";
+      }
       document.getElementById("action-name").textContent = name;
       document.getElementById("action-target").textContent = detail.targetId;
-      if (detail.operation === "admin.users.update-roles") {
-        if (!Array.isArray(detail.roles) || !detail.targetId) throw new Error();
+      if (["admin.users.set-status", "admin.users.update-roles"].includes(detail.operation)) {
+        if ((detail.operation === "admin.users.update-roles" && !Array.isArray(detail.roles)) || !detail.targetId) throw new Error();
         document.getElementById("action-target-label").textContent = "目标账号 ID";
         const back = document.getElementById("action-return");
         back.href = "https://account.pandacloud.cc/admin/identity/users";
