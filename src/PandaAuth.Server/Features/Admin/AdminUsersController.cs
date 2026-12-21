@@ -10,6 +10,7 @@ using OpenIddict.EntityFrameworkCore.Models;
 using OpenIddict.Validation.AspNetCore;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Tokens;
+using PandaAuth.Server.Features.SessionState;
 using PandaAuth.Server.Features.Profile;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
@@ -219,14 +220,32 @@ public sealed partial class AdminUsersController(
         if (!ApplicationGrantValidation.IdentityTicket(User) || User.FindFirstValue("sub") is not { } actor ||
             User.FindAll(PandaAuthClaims.SsoSessionId).ToArray() is not [var session] ||
             !Guid.TryParseExact(session.Value, "N", out _)) return StatusCode(403);
-        if (await RecentEventAsync(actor, session.Value, ct) is null) return StatusCode(428);
-        return await CreateV2(input, ct);
+        if (await userManager.FindByIdAsync(actor) is not { Audience: AccountAudience.Public })
+            return StatusCode(403);
+
+        var services = HttpContext.RequestServices;
+        var sessions = await services.GetRequiredService<SessionRevocationService>()
+            .LiveSessionsAsync(actor, session.Value, ct);
+        if (sessions is null) return Unauthorized();
+        var sessionHash = SessionRevocationService.HashSessionId(PandaAuthSessionApi.SsoPartition, session.Value);
+        var current = sessions.Single(s => s.SessionIdHash == sessionHash);
+        var now = services.GetRequiredService<TimeProvider>().GetUtcNow().ToUnixTimeSeconds();
+        if (current is not { MfaMethod: MfaClaimTypes.Totp, MfaVerifiedAt: > 0, MfaEventVersion: > 0 }
+            || current.MfaVerifiedAt > now) return StatusCode(428);
+
+        return await CreateEmailActivationUserAsync(input, ct);
     }
 
     [HttpPost("~" + PandaAuthAdminApi.UsersV2)]
-    public async Task<IActionResult> CreateV2([FromBody] AdminCreateUserV2Request? request, CancellationToken ct)
+    public Task<IActionResult> CreateV2([FromBody] AdminCreateUserV2Request? request, CancellationToken ct)
     {
-        var result = await Create(request is null ? null : new AdminCreateUserRequest
+        if (!AdminApiAuthorization.HasValidMfa(User)) return Task.FromResult<IActionResult>(AdminApiAuthorization.MfaRequired());
+        return CreateEmailActivationUserAsync(request, ct);
+    }
+
+    private async Task<IActionResult> CreateEmailActivationUserAsync(AdminCreateUserV2Request? request, CancellationToken ct)
+    {
+        var result = await CreateUserAsync(request is null ? null : new AdminCreateUserRequest
         {
             Email = request.Email,
             DisplayName = request.DisplayName,
@@ -242,11 +261,16 @@ public sealed partial class AdminUsersController(
     /// 需要八小时内任一 MFA；建的是别人的号，不存在把自己锁在门外的路径。
     /// </summary>
     [HttpPost]
-    public async Task<IActionResult> Create(
+    public Task<IActionResult> Create(
         [FromBody] AdminCreateUserRequest? request,
         CancellationToken cancellationToken)
     {
-        if (!AdminApiAuthorization.HasValidMfa(User)) return AdminApiAuthorization.MfaRequired();
+        if (!AdminApiAuthorization.HasValidMfa(User)) return Task.FromResult<IActionResult>(AdminApiAuthorization.MfaRequired());
+        return CreateUserAsync(request, cancellationToken);
+    }
+
+    private async Task<IActionResult> CreateUserAsync(AdminCreateUserRequest? request, CancellationToken cancellationToken)
+    {
         if (!ModelState.IsValid) return ValidationProblem(ModelState);
 
         if (request is null)
