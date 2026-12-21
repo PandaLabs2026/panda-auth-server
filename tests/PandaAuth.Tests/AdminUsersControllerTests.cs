@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.Extensions.Configuration;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Http;
@@ -20,9 +21,9 @@ namespace PandaAuth.Tests;
 
 public class AdminUsersControllerTests
 {
-    private static (AdminUsersController Controller, ServiceProvider Provider, StubTokenRevoker Revoker) Create(IConfiguration? configuration = null)
+    private static (AdminUsersController Controller, ServiceProvider Provider, StubTokenRevoker Revoker) Create(IConfiguration? configuration = null, string? databaseName = null)
     {
-        var (provider, revoker) = AdminTestHost.Create();
+        var (provider, revoker) = AdminTestHost.Create(databaseName);
         var controller = new AdminUsersController(
             provider.GetRequiredService<UserService>(),
             provider.GetRequiredService<RoleService>(),
@@ -182,6 +183,49 @@ public class AdminUsersControllerTests
         var detail = Assert.IsType<AdminUserDetail>(ok.Value);
         Assert.Equal("dave", detail.UserName);
         Assert.Contains(PandaAuthRoles.Admin, detail.Roles);
+    }
+
+    [Fact]
+    public async Task PublicFreezeCycleRequiresSeparateProofAndDoesNotReviveLogin()
+    {
+        var (controller, provider, revoker) = Create(databaseName: Guid.NewGuid().ToString("N"));
+        using var owned = provider;
+        var users = provider.GetRequiredService<UserService>();
+        var user = new PandaUser { Audience = AccountAudience.Public, UserName = "freeze-cycle",
+            Email = "freeze-cycle@example.test", EmailConfirmed = true };
+        Assert.True((await users.CreateAsync(user, "Passw0rd!1234")).Succeeded);
+
+        async Task<string> Login()
+        {
+            using var scope = provider.CreateScope();
+            var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+            var current = await scope.ServiceProvider.GetRequiredService<UserService>().FindByIdAsync(user.Id);
+            await scope.ServiceProvider.GetRequiredService<LoginSessionService>().SignInAsync(
+                context, current!, false, AccountAudience.Public, emailLogin: true);
+            return context.Response.Headers.SetCookie.Single()!.Split(';')[0];
+        }
+        async Task<bool> Accepted(string cookie)
+        {
+            using var scope = provider.CreateScope();
+            var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+            context.Request.Headers.Cookie = cookie;
+            return (await context.AuthenticateAsync(LoginSessionService.PublicScheme)).Succeeded;
+        }
+
+        var original = await Login();
+        Assert.True(await Accepted(original));
+        await TestGrants.AuthorizeAsync(provider, controller, MfaOperations.AdminSetStatus, user.Id,
+            TestGrants.Status(UserStatus.Frozen));
+        Assert.IsType<OkObjectResult>(await controller.SetStatus(user.Id, new(UserStatus.Frozen), default));
+        Assert.False(await Accepted(original));
+        Assert.IsNotType<OkObjectResult>(await controller.SetStatus(user.Id, new(UserStatus.Active), default));
+        Assert.Equal(UserStatus.Frozen, (await users.FindByIdAsync(user.Id))!.Status);
+        await TestGrants.AuthorizeAsync(provider, controller, MfaOperations.AdminSetStatus, user.Id,
+            TestGrants.Status(UserStatus.Active));
+        Assert.IsType<OkObjectResult>(await controller.SetStatus(user.Id, new(UserStatus.Active), default));
+        Assert.False(await Accepted(original));
+        Assert.True(await Accepted(await Login()));
+        Assert.Equal([user.Id, user.Id], revoker.RevokedUsers);
     }
 
     [Fact]
