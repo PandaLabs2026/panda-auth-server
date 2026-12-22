@@ -25,10 +25,10 @@ internal static class ActivationIdentityPreflight
     {
         Require(input.Instance is "fleet" or "t0000" && !string.IsNullOrEmpty(input.RuntimeConnection));
         var result = new NpgsqlConnectionStringBuilder(input.RuntimeConnection);
-        var database = "panda_auth_" + input.Instance;
+        var database = input.Instance == "fleet" ? "panda_auth" : "panda_auth_t0000";
         var host = input.Instance == "fleet" ? "127.0.0.1" : "pandalabs-postgres";
         Require(result.Host == host && result.Port == 5432 && result.Database == database
-            && result.Username == database + "_runtime" && !string.IsNullOrEmpty(result.Password)
+            && result.Username == "panda_auth_" + input.Instance + "_runtime" && !string.IsNullOrEmpty(result.Password)
             && string.IsNullOrEmpty(result.Options));
         result.Pooling = false;
         result.Timeout = 10;

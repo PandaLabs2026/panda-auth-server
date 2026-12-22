@@ -60,7 +60,7 @@ public static class ControlledActors
                 var runtime=ControlledCryptography.Connection(crypto.ConnectionString);
                 var migration=new NpgsqlConnectionStringBuilder(input.MigrationConnection);
                 Require(migration.Host==runtime.Host && migration.Port==runtime.Port && migration.Database==runtime.Database &&
-                    migration.Username==runtime.Database+"_migrator" && !string.IsNullOrEmpty(migration.Password));
+                    migration.Username==ControlledCryptography.RolePrefix(runtime.Database)+"_migrator" && !string.IsNullOrEmpty(migration.Password));
                 migration.Pooling=false;migration.Timeout=10;migration.CommandTimeout=30;
                 var binding=Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(ControlledTransport.Canonical(crypto.Spec))));
                 Write(Path.Combine(root,"actors-started.json"),JsonSerializer.SerializeToUtf8Bytes(new{schema=1,specSha256=binding},Json));

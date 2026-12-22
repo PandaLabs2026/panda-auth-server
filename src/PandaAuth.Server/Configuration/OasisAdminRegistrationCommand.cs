@@ -254,7 +254,7 @@ internal static class OasisAdminRegistrationCommand
 
         return environment.IsDevelopment()
             ? connection.Database is { } database && database.StartsWith("panda_auth_quality_", StringComparison.Ordinal)
-            : environment.IsProduction() && connection.Port == 5432 && connection.Database == "panda_auth_fleet"
+            : environment.IsProduction() && connection.Port == 5432 && connection.Database == "panda_auth"
                 && connection.Username == "panda_auth_fleet_migrator";
     }
 

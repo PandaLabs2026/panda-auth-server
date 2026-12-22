@@ -77,6 +77,15 @@ public sealed class ControlledCryptographyTests : IDisposable
     }
 
     [Fact]
+    public void RenamedCloneKeepsPlatformRolesAndRejectsHistoricalRoles()
+    {
+        const string prefix = "Host=127.0.0.1;Port=55432;Database=panda_auth;Password=fixture;Username=";
+        Assert.Equal("panda_auth", ControlledCryptography.Connection(prefix + "panda_auth_fleet_runtime").Database);
+        foreach (var wrong in new[] { "panda_auth", "panda_auth_runtime", "panda_auth_migrator", "panda_auth_t0000_runtime" })
+            Assert.ThrowsAny<Exception>(() => ControlledCryptography.Connection(prefix + wrong));
+    }
+
+    [Fact]
     public void ConnectionCannotSelectAProductionPortOrASeparateNamespace()
     {
         foreach(var value in new[]{"Host=127.0.0.1;Port=5432;Database=panda_auth_fleet;Username=panda_auth_fleet_runtime;Password=private",

@@ -18,7 +18,7 @@ public static class ControlledCryptoSnapshot
     public static string Fingerprint(string database, string oid,string owner)
     {
         Require(System.Text.RegularExpressions.Regex.IsMatch(owner,"\\A[a-f0-9]{64}\\z") &&
-            database is "panda_auth_fleet" or "panda_auth_t0000" && System.Text.RegularExpressions.Regex.IsMatch(oid,"\\A[1-9][0-9]*\\z"));
+            database is "panda_auth" or "panda_auth_fleet" or "panda_auth_t0000" && System.Text.RegularExpressions.Regex.IsMatch(oid,"\\A[1-9][0-9]*\\z"));
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("panda-auth-controlled-db-v1\0"+owner+"\0"+"127.0.0.1\0"+"55432\0"+database+"\0"+oid)));
     }
     private static void Require(bool value)

@@ -68,7 +68,7 @@ internal static class WebsiteAdminClientCommand
                 root.GetProperty("administratorEmail").GetString() != administratorEmail) throw new InvalidOperationException();
             var connection = configuration.GetConnectionString("Default")!;
             var options = new NpgsqlConnectionStringBuilder(connection);
-            if (options.Host != "127.0.0.1" || options.Port != 5432 || options.Database != "panda_auth_fleet" ||
+            if (options.Host != "127.0.0.1" || options.Port != 5432 || options.Database != "panda_auth" ||
                 options.Username != "panda_auth_fleet_runtime") throw new InvalidOperationException();
             options.MaxPoolSize = 1; options.CommandTimeout = 10;
             using var services = PortalClientCommand.Services(options.ConnectionString);
