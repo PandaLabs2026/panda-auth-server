@@ -137,6 +137,14 @@ static async Task RunServerAsync(string[] args)
         return;
     }
 
+    if (SessionMfaMigrationCommand.IsRequested(args))
+    {
+        var commandBuilder = WebApplication.CreateBuilder([]);
+        Environment.ExitCode = await SessionMfaMigrationCommand.RunAsync(
+            args, commandBuilder.Configuration, commandBuilder.Environment, Console.Out);
+        return;
+    }
+
     if (AdminResourceMigrationCommand.IsRequested(args))
     {
         var commandBuilder = WebApplication.CreateBuilder([]);
