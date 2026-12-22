@@ -16,7 +16,7 @@ public sealed class ActivationHumanProtocolTests
         new string('c', 64), new string('d', 64), DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1),
         "https://auth.appliket.com/", FirstPartyClients.AdminWeb, "fixture-client-secret",
         "https://auth.appliket.com/admin/callback/login/pandaauth", Actor("approved-admin", 'e'), Actor("approved-nonadmin", 'f'))
-        { RuntimeConnection = "Host=127.0.0.1;Port=5432;Database=panda_auth_fleet;Username=panda_auth_fleet_runtime;Password=fixture-only",
+        { RuntimeConnection = "Host=127.0.0.1;Port=5432;Database=panda_auth;Username=panda_auth_fleet_runtime;Password=fixture-only",
           DatabaseFingerprint = new string('9', 64) };
     private static ActivationHumanIdentity Actor(string name, char subject) => new(name, "fixture-password",
         Convert.ToBase64String(new byte[20]), new string(subject, 64), Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(name))));
@@ -52,7 +52,7 @@ public sealed class ActivationHumanProtocolTests
         Assert.Equal(input, ActivationHumanProtocol.Parse(line, key => env.GetValueOrDefault(key), DateTimeOffset.UtcNow));
         foreach (var changed in new[] { input with { ClientId = FirstPartyClients.MeWeb },
             input with { SourceSha256 = input.SourceSha256 + "\n" },
-            input with { RuntimeConnection = "Host=foreign.invalid;Database=panda_auth_fleet;Username=panda_auth_fleet_runtime;Password=fixture-only" },
+            input with { RuntimeConnection = "Host=foreign.invalid;Database=panda_auth;Username=panda_auth_fleet_runtime;Password=fixture-only" },
             input with { RuntimeConnection = input.RuntimeConnection + ";Options=-c role=postgres" },
             input with { Identity = Actor(" approved-admin ", 'e') },
             input with { ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(-1) },

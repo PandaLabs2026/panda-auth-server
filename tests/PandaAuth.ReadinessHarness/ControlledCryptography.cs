@@ -90,12 +90,19 @@ public static class ControlledCryptography
             Require(current.TryGetValue(id, out var actual) && actual == hash);
     }
 
+    // Isolated recovery accepts archived names. The platform roles did not change.
+    internal static string RolePrefix(string? database) => database switch
+    {
+        "panda_auth" or "panda_auth_fleet" => "panda_auth_fleet",
+        "panda_auth_t0000" => "panda_auth_t0000",
+        _ => throw new InvalidOperationException("controlled_database_invalid")
+    };
+
     public static NpgsqlConnectionStringBuilder Connection(string value)
     {
         var connection = new NpgsqlConnectionStringBuilder(value);
         Require(connection.Host == "127.0.0.1" && connection.Port == 55432 &&
-            connection.Database is "panda_auth_fleet" or "panda_auth_t0000" &&
-            connection.Username == connection.Database + "_runtime" && !string.IsNullOrEmpty(connection.Password));
+            connection.Username == RolePrefix(connection.Database) + "_runtime" && !string.IsNullOrEmpty(connection.Password));
         connection.Pooling = false;
         connection.Timeout = 10;
         connection.CommandTimeout = 30;
