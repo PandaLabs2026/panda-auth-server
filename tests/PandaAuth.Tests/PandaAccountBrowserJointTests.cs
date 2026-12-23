@@ -69,6 +69,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [PostgresTheory]
     [InlineData("public-security")]
     [InlineData("public-security-zh")]
+    [InlineData("public-rotation-lost")]
+    [InlineData("public-rotation")]
     [InlineData("public-totp-password")]
     [InlineData("public-totp-email")]
     [InlineData("public-credentials")]
@@ -199,6 +201,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var independent = identityAdmin && emailOnly && !migration;
         var candidate = Guid.NewGuid().ToString("N");
         var accountSecurity = hostedSecurity && emailOnly;
+        var renewPassword = publicJourney is "public-rotation" or "public-rotation-lost" or "public-totp-password";
         var sharedLogin = independent || oasisLogin || devices || accountSecurity;
         var sameOrigin = (migration || sharedLogin) && roleLoginAtIssuer != true;
         var grantActions = independent && !roleLoginAtIssuer.HasValue;
@@ -259,6 +262,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             [PublicRegistrationController.EnabledConfiguration] = "true",
             ["Auth:PublicRegistration:ClientAllowlist"] = Client,
             ["Profile:Enabled"] = "true", ["Profile:AllowedClients:0"] = Client,
+            ["Profile:PasswordSessionRenewal"] = renewPassword.ToString(),
             ["Profile:HostedSecurityBundle"] = accountSecurity ? Required("PANDA_AUTH_HOSTED_SECURITY_BUNDLE") : "",
             ["Profile:HostedSecurityClientId"] = hostedSecurity ? Client : "",
             ["Profile:HostedSecurityReturnUri"] = hostedSecurity ? AccountOrigin + "me/security" : "",
@@ -340,6 +344,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
             if (hostedSecurity)
             {
+                builder.UseSetting("AccountCenter:PasswordSessionRenewal", renewPassword.ToString());
                 builder.UseSetting("AccountCenter:HostedSecurityEnabled", "true");
                 builder.UseSetting("AccountCenter:HostedSecuritySameOrigin", accountSecurity.ToString());
             }
@@ -640,7 +645,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await gateway.StopAsync();
         if (publicJourney == "public-totp-password")
             Assert.Equal([AccountNotice.AuthenticatorChanged, AccountNotice.PasswordChanged], mail.AccountNotices);
-        if (publicJourney == "public-credentials")
+        if (publicJourney is "public-credentials" or "public-rotation" or "public-rotation-lost")
             Assert.Equal([AccountNotice.PasswordChanged], mail.AccountNotices);
         if (publicJourney is "public-security" or "public-security-zh")
             Assert.Equal([AccountNotice.AuthenticatorChanged, AccountNotice.RecoveryCodesGenerated], mail.AccountNotices);
