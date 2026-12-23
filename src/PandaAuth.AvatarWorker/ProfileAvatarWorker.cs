@@ -32,7 +32,18 @@ public static class ProfileAvatarWorker
         return true;
     });
 
-    public static async Task<int> RunAsync(Stream input, Stream output, CancellationToken ct)
+    public static async Task<int> RunCommandAsync(string[] args)
+    {
+        if (args is not (["--profile-avatar-decode"] or ["--profile-avatar-decode", "64" or "128"])) return 64;
+        try
+        {
+            return await RunAsync(Console.OpenStandardInput(), Console.OpenStandardOutput(), CancellationToken.None,
+                args.Length == 1 ? null : args[1] == "64" ? 64 : 128);
+        }
+        catch { return 70; } // Never expose input or native exception details on either output stream.
+    }
+
+    public static async Task<int> RunAsync(Stream input, Stream output, CancellationToken ct, int? thumbnail = null)
     {
         using var body = new MemoryStream();
         var buffer = new byte[8192];
@@ -64,7 +75,15 @@ public static class ProfileAvatarWorker
             image.Read(bytes, settings);
             if (warning) return 65;
             image.AutoOrient();
-            image.Resize(new MagickGeometry(512, 512) { Greater = true });
+            if (thumbnail is 64 or 128)
+            {
+                var side = Math.Min(image.Width, image.Height);
+                image.Crop(side, side, Gravity.Center);
+                image.ResetPage();
+                image.Resize((uint)thumbnail.Value, (uint)thumbnail.Value);
+            }
+            else if (thumbnail is null) image.Resize(new MagickGeometry(512, 512) { Greater = true });
+            else return 65;
             image.Strip();
             image.Settings.SetDefine("png:exclude-chunks", "all");
             var png = WithoutAncillaryMetadata(image.ToByteArray(MagickFormat.Png));

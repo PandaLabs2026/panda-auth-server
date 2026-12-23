@@ -10,8 +10,9 @@ public sealed class ProfileAvatarDecoder : IDisposable
     private readonly SemaphoreSlim admission = new(3, 3);
     private readonly SemaphoreSlim worker = new(1, 1);
 
-    public async Task<byte[]> DecodeAsync(Func<CancellationToken, Task<byte[]>> read, CancellationToken ct)
+    public async Task<byte[]> DecodeAsync(Func<CancellationToken, Task<byte[]>> read, CancellationToken ct, int? thumbnail = null)
     {
+        if (thumbnail is not (null or 64 or 128)) throw new ArgumentOutOfRangeException(nameof(thumbnail));
         if (!await admission.WaitAsync(0, ct)) throw new ProfileOperationException("profile_rate_limited", 429);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(15));
@@ -22,8 +23,12 @@ public sealed class ProfileAvatarDecoder : IDisposable
             await worker.WaitAsync(deadline.Token);
             try
             {
-                using var process = new Process { StartInfo = WorkerStart() };
-                return await RunProcessAsync(process, bytes, deadline.Token);
+                using var process = new Process { StartInfo = WorkerStart(thumbnail) };
+                var png = await RunProcessAsync(process, bytes, deadline.Token);
+                if (thumbnail is { } size && (BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(16)) != size ||
+                    BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(20)) != size))
+                    throw new ProfileOperationException("profile_avatar_unavailable", 503);
+                return png;
             }
             finally { worker.Release(); }
         }
@@ -32,7 +37,7 @@ public sealed class ProfileAvatarDecoder : IDisposable
         finally { admission.Release(); }
     }
 
-    private static ProcessStartInfo WorkerStart()
+    private static ProcessStartInfo WorkerStart(int? thumbnail)
     {
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Process executable unavailable.");
         var start = new ProcessStartInfo(executable)
@@ -43,6 +48,7 @@ public sealed class ProfileAvatarDecoder : IDisposable
         if (string.Equals(Path.GetFileNameWithoutExtension(executable), "dotnet", StringComparison.OrdinalIgnoreCase))
             start.ArgumentList.Add(typeof(ProfileAvatarWorker).Assembly.Location);
         start.ArgumentList.Add("--profile-avatar-decode");
+        if (thumbnail.HasValue) start.ArgumentList.Add(thumbnail.Value == 64 ? "64" : "128");
         // Do not inherit database, mail, signing, or other web-process secrets.
         start.Environment.Clear();
         foreach (var name in new[] { "DOTNET_ROOT", "DOTNET_ROOT_X64", "TMPDIR", "TMP", "TEMP", "SystemRoot" })
