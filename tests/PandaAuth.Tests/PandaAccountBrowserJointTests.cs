@@ -258,6 +258,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = independent.ToString(),
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = independent.ToString(),
             [LoginSessionService.AccountSsoKey] = sharedLogin.ToString(),
+            [LoginSessionService.DeviceDetailsKey] = devices.ToString(),
             [PandaAuthSessionApi.SharedLogoutEnabled] = sharedLogin.ToString(),
             ["Auth:EmailLogin:PublicEnabled"] = (emailOnly && !sharedLogin).ToString(),
             ["Auth:EmailLogin:PlatformEnabled"] = (emailOnly && !sharedLogin).ToString(),

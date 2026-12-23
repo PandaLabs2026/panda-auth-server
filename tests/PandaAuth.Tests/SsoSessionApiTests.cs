@@ -1,3 +1,5 @@
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Security;
@@ -85,6 +87,63 @@ public sealed class SsoSessionApiTests
         await ExerciseDirectory(db);
     }
 
+    [Theory]
+    [InlineData("Windows NT 10 Chrome/1 Edg/2", SessionSystem.Windows, SessionBrowser.Edge)]
+    [InlineData("Linux Android Firefox/1", SessionSystem.Android, SessionBrowser.Firefox)]
+    [InlineData("iPhone Version/1 Safari/2", SessionSystem.IOS, SessionBrowser.Safari)]
+    [InlineData("unknown", null, null)]
+    public void CategoriesAreCoarse(string agent, SessionSystem? system, SessionBrowser? browser)
+    {
+        Assert.Equal((system, browser), BrowserCategories.Read(agent));
+        Assert.Equal((null, (SessionBrowser?)null), BrowserCategories.Read(agent + new string('x', 1025)));
+    }
+
+    [PostgresFact]
+    public async Task SessionDetailsRespectOwnerAndSurviveRollbackAsUnknown()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var owner = new PandaUser();
+        db.Users.Add(owner);
+        await db.SaveChangesAsync();
+        var service = new SessionRevocationService(db, TimeProvider.System);
+        var first = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 600);
+        var sid = Guid.NewGuid().ToString("N");
+        var row = new AccountBrowserSession
+        {
+            UserId = owner.Id, SecurityVersion = AccountSecurityVersion.From(owner),
+            SessionIdHash = SessionRevocationService.HashSessionId(PandaAuthSessionApi.SsoPartition, sid),
+            ExpiresAt = first.AddHours(1), FirstSignedInAt = first, LastValidatedAt = first,
+            SystemCategory = SessionSystem.Windows, BrowserCategory = SessionBrowser.Edge,
+        };
+        await service.RecordAsync(row, default);
+        Task<AccountBrowserSession> Read() => db.AccountBrowserSessions.AsNoTracking()
+            .SingleAsync(x => x.SessionIdHash == row.SessionIdHash);
+        await service.RecordValidationAsync(sid, "other", default);
+        Assert.Equal(first, (await Read()).LastValidatedAt);
+        await service.RecordValidationAsync(sid, owner.Id, default);
+        Assert.True((await Read()).LastValidatedAt > first);
+        await service.RecordAsync(new AccountBrowserSession
+        {
+            UserId = owner.Id, SecurityVersion = row.SecurityVersion, SessionIdHash = row.SessionIdHash,
+            ExpiresAt = row.ExpiresAt, FirstSignedInAt = first.AddMinutes(1), LastValidatedAt = first,
+            SystemCategory = SessionSystem.Linux,
+        }, default);
+        Assert.Equal(first, (await Read()).FirstSignedInAt);
+        Assert.Equal(SessionSystem.Windows, (await Read()).SystemCategory);
+
+        await db.GetService<IMigrator>().MigrateAsync("20261220145911_RecordSessionMfaEvent");
+        await db.Database.MigrateAsync();
+        await service.RecordAsync(row, default);
+        await service.RecordValidationAsync(sid, owner.Id, default);
+        var legacy = await Read();
+        Assert.Null(legacy.FirstSignedInAt);
+        Assert.Null(legacy.LastValidatedAt);
+        Assert.Null(legacy.SystemCategory);
+        Assert.Null(legacy.BrowserCategory);
+    }
+
     [PostgresFact]
     public async Task DirectoryFiltersAndRevokesOnPostgres()
     {
@@ -140,6 +199,7 @@ public sealed class SsoSessionApiTests
         Assert.Equal("no-store", controller.Response.Headers.CacheControl.ToString());
         var entries = Assert.IsType<BrowserSessionEntry[]>(result.Value);
         Assert.Equal(4, entries.Length);
+        Assert.All(entries, entry => Assert.Null(entry.Details));
         Assert.True(entries[0].Current);
         Assert.NotEqual(SessionRevocationService.HashSessionId(partition, other), entries[1].Selector);
         Assert.IsType<NotFoundResult>(await Revoke(entries[0].Selector));

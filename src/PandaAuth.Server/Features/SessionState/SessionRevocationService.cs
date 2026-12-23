@@ -20,9 +20,11 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO panda_account_browser_sessions AS s
                     ("SessionIdHash", "UserId", "SecurityVersion", "PlatformVersion", "ExpiresAt",
-                     "MfaMethod", "MfaVerifiedAt", "MfaEventVersion")
+                     "MfaMethod", "MfaVerifiedAt", "MfaEventVersion",
+                     "FirstSignedInAt", "LastValidatedAt", "SystemCategory", "BrowserCategory")
                 VALUES ({session.SessionIdHash}, {session.UserId}, {session.SecurityVersion}, {session.PlatformVersion}, {session.ExpiresAt},
-                        {session.MfaMethod}, {session.MfaVerifiedAt}, {session.MfaEventVersion})
+                        {session.MfaMethod}, {session.MfaVerifiedAt}, {session.MfaEventVersion},
+                        {session.FirstSignedInAt}, {session.LastValidatedAt}, {(int?)session.SystemCategory}, {(int?)session.BrowserCategory})
                 ON CONFLICT ("SessionIdHash") DO UPDATE
                 SET "ExpiresAt" = GREATEST(s."ExpiresAt", EXCLUDED."ExpiresAt"),
                     "MfaMethod" = COALESCE(EXCLUDED."MfaMethod", s."MfaMethod"),
@@ -46,6 +48,17 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
             }
         }
         await db.SaveChangesAsync(cancellationToken);
+    }
+
+    internal Task RecordValidationAsync(string sid, string userId, CancellationToken cancellationToken)
+    {
+        // Minute precision in the directory. Do not update a legacy row or move its clock backwards.
+        var now = clock.GetUtcNow();
+        var minute = now.AddTicks(-(now.Ticks % TimeSpan.TicksPerMinute));
+        var hash = HashSessionId(PandaAuthSessionApi.SsoPartition, sid);
+        return db.AccountBrowserSessions.Where(s => s.SessionIdHash == hash && s.UserId == userId &&
+                s.FirstSignedInAt != null && s.LastValidatedAt < minute && s.ExpiresAt > now)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(s => s.LastValidatedAt, now), cancellationToken);
     }
 
     public async Task<bool> IsRevokedAsync(string clientId, string sessionId, CancellationToken cancellationToken)
@@ -79,7 +92,11 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
     {
         var selector = HMACSHA256.HashData(Encoding.UTF8.GetBytes(sid), Encoding.UTF8.GetBytes(session.SessionIdHash));
         return new(Convert.ToHexString(selector),
-            session.SessionIdHash == HashSessionId(PandaAuthSessionApi.SsoPartition, sid), session.ExpiresAt);
+            session.SessionIdHash == HashSessionId(PandaAuthSessionApi.SsoPartition, sid), session.ExpiresAt)
+        {
+            Details = session.FirstSignedInAt is { } first && session.LastValidatedAt is { } last
+                ? new(first, last, session.SystemCategory, session.BrowserCategory) : null
+        };
     }
 
     internal async Task<bool?> RevokeOthersAsync(string subject, string sid, string target, CancellationToken cancellationToken)

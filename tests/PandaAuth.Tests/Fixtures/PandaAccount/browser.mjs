@@ -484,6 +484,10 @@ async function deviceSessions() {
   await login(operatorLogin, password);
   await waitFor(() => evaluate('location.pathname === "/me/devices"'), 'device directory');
   await rendered('Current session');
+  await rendered('Last authentication check');
+  await rendered('Linux · Chrome');
+  await evaluate('document.querySelector("details summary").click()');
+  await waitFor(() => evaluate('(() => { const times = [...document.querySelectorAll("time[datetime]")].map(t => Date.parse(t.dateTime)); return times.length >= 2 && times[0] >= times[1]; })()'), 'validated after login');
   const session = () => evaluate('fetch("/me/api/session").then(r => r.status)');
   assert.equal(await session(), 200);
   if (journeyMode === 'devices-menu') {
