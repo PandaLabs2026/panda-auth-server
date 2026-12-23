@@ -9,6 +9,7 @@
 
 # ================= 构建阶段 =================
 # 基础镜像 digest 钉值，原 tag：mcr.microsoft.com/dotnet/sdk:10.0（2026-10-06 解析）
+ARG HOSTED_SECURITY_REPO=panda-auth-me
 FROM mcr.microsoft.com/dotnet/sdk:10.0.405@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS build
 WORKDIR /src
 # Limit SDK processes only. BuildKit serializes the heavy SDK and pnpm steps
@@ -87,17 +88,18 @@ ENV Auth__PasswordWorkLimitEnabled=true \
     DOTNET_TieredCompilation=0
 LABEL cc.pandalabs.auth.runtime-budget="fleet-256m-v1"
 
-# The platform issuer serves the hosted page from its own image. The UI build
-# uses the same reviewed source as the transitional public Me page.
+# The platform issuer serves the hosted page from its own image.
+# Older coordinators still supply Me. The new platform adapter pins Account Web.
 FROM node@sha256:5cbc7caba8c2c0f0bca675d1b61b9f2857e1cf1853c6164ee9dd409501a936e7 AS hosted-security-build
-WORKDIR /src/panda-auth-me/frontend
-COPY panda-auth-me/frontend/package.json panda-auth-me/frontend/pnpm-lock.yaml ./
+ARG HOSTED_SECURITY_REPO
+WORKDIR /src/hosted/frontend
+COPY ${HOSTED_SECURITY_REPO}/frontend/package.json ${HOSTED_SECURITY_REPO}/frontend/pnpm-lock.yaml ./
 RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sharing=locked \
     --mount=type=cache,id=panda-auth-me-pnpm12-store,target=/pnpm/store,sharing=locked \
     --mount=type=cache,id=panda-auth-me-pnpm12-metadata,target=/pnpm/metadata,sharing=locked \
     PNPM_CONFIG_STORE_DIR=/pnpm/store PNPM_CONFIG_CACHE_DIR=/pnpm/metadata \
     npm exec --yes --package=pnpm@12.21.0 -- pnpm install --frozen-lockfile --network-concurrency=8 --child-concurrency=1
-COPY panda-auth-me/frontend/ .
+COPY ${HOSTED_SECURITY_REPO}/frontend/ .
 RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sharing=locked \
     ./node_modules/.bin/tsc --noEmit && RAYON_NUM_THREADS=1 GOMAXPROCS=1 ./node_modules/.bin/vite build --mode hosted-security
 
@@ -106,7 +108,9 @@ RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sh
     dotnet publish panda-auth-server/src/PandaAuth.IdentityWorkspace -c Release -o /identity-workspace --nologo -m:1 --disable-build-servers -p:UseSharedCompilation=false
 
 FROM runtime AS platform-hosted-security
-COPY --from=hosted-security-build /src/panda-auth-me/frontend/dist/hosted-security /app/hosted-security
+ARG HOSTED_SECURITY_REPO
+LABEL cc.pandalabs.auth.hosted-security.repository="${HOSTED_SECURITY_REPO}"
+COPY --from=hosted-security-build /src/hosted/frontend/dist/hosted-security /app/hosted-security
 COPY --from=identity-workspace-build /identity-workspace /app/identity-workspace
 ENV Profile__HostedSecurityBundle=/app/hosted-security
 
