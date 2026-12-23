@@ -7,7 +7,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const [gatewayPort, pin, platformSubject, loginMode, journeyMode] = process.argv.slice(2);
 const emailOnly = loginMode === 'email';
-const registerSecurity = ['public-security', 'public-security-zh', 'public-credentials', 'public-recovery'].includes(journeyMode);
+const totpChange = ['public-totp-password', 'public-totp-email'].includes(journeyMode);
+const registerSecurity = totpChange || ['public-security', 'public-security-zh', 'public-credentials', 'public-recovery'].includes(journeyMode);
 const recoveryPeer = journeyMode === 'recovery-peer';
 const hostedSecurity = recoveryPeer || registerSecurity || journeyMode === 'hosted-security';
 const productJourney = ['exit-account', 'exit-oasis', 'exit-bamboo'].includes(journeyMode);
@@ -334,33 +335,40 @@ try {
             field.dispatchEvent(new Event('input', { bubbles: true }));
           };
           await window.fillFixtureOtp('#totp-code');
+          window.usedEnrollmentCode = document.querySelector('#totp-code').value;
           return true;
         })()`), true);
         await clickLabel(chinese ? '确认 TOTP' : 'Confirm TOTP');
         await rendered(chinese ? '已启用：1 个 TOTP' : 'Enabled: 1 TOTP');
-        await clickLabel(chinese ? '生成新恢复码' : 'Generate new recovery codes');
-        await visible('#grant-totp-code');
-        await fill('#grant-password', password);
-        // A fresh TOTP window is required after enrollment.
-        await sleep(32000 - Date.now() % 30000);
-        await evaluate("window.fillFixtureOtp('#grant-totp-code').then(() => delete window.fillFixtureOtp)");
-        await clickLabel(chinese ? '验证并继续' : 'Verify and continue');
-        await rendered(chinese ? '10 个未用恢复码' : '10 unused recovery code(s)');
-        assert.equal(await evaluate("new Set(Array.from(document.querySelectorAll('div.grid.font-mono > span'), x => x.textContent)).size"), 10);
-        await clickLabel(chinese ? '已保存恢复码' : "I've saved the recovery codes");
-        await waitFor(() => evaluate("document.querySelectorAll('div.grid.font-mono > span').length === 0"), 'codes hidden');
+        if (totpChange) {
+          await changeWithTotp(journeyMode === 'public-totp-email');
+        } else {
+          await clickLabel(chinese ? '生成新恢复码' : 'Generate new recovery codes');
+          await visible('#grant-totp-code');
+          await fill('#grant-password', password);
+          // A fresh TOTP window is required after enrollment.
+          await sleep(32000 - Date.now() % 30000);
+          await evaluate("window.fillFixtureOtp('#grant-totp-code').then(() => delete window.fillFixtureOtp)");
+          await clickLabel(chinese ? '验证并继续' : 'Verify and continue');
+          await rendered(chinese ? '10 个未用恢复码' : '10 unused recovery code(s)');
+          assert.equal(await evaluate("new Set(Array.from(document.querySelectorAll('div.grid.font-mono > span'), x => x.textContent)).size"), 10);
+          await clickLabel(chinese ? '已保存恢复码' : "I've saved the recovery codes");
+          await waitFor(() => evaluate("document.querySelectorAll('div.grid.font-mono > span').length === 0"), 'codes hidden');
+        }
       }
-      await clickLabel(chinese ? '返回账户中心' : 'Return to account center');
-      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === "/me/security" &&
-        fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(expectedSubject)})`),
-        'return to the original account session');
-      await waitFor(() => evaluate("location.hash === ''"), 'return fragment cleared');
-      await waitFor(async () => (await handoff()).length === 0, 'handoff cookie deleted');
-      assert.equal(network.filter(line => line === 'security return 204').length, 1);
-      await rendered(chinese ? '已返回账户中心。' : 'Returned to the account center.');
-      assert.equal(await evaluate('document.documentElement.lang'), chinese ? 'zh-CN' : 'en');
-      assert.equal(await evaluate('location.hash'), '');
-      console.log('Hosted security accepted the live Auth session and returned to the original Account session.');
+      if (!totpChange) {
+        await clickLabel(chinese ? '返回账户中心' : 'Return to account center');
+        await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === "/me/security" &&
+          fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(expectedSubject)})`),
+          'return to the original account session');
+        await waitFor(() => evaluate("location.hash === ''"), 'return fragment cleared');
+        await waitFor(async () => (await handoff()).length === 0, 'handoff cookie deleted');
+        assert.equal(network.filter(line => line === 'security return 204').length, 1);
+        await rendered(chinese ? '已返回账户中心。' : 'Returned to the account center.');
+        assert.equal(await evaluate('document.documentElement.lang'), chinese ? 'zh-CN' : 'en');
+        assert.equal(await evaluate('location.hash'), '');
+        console.log('Hosted security accepted the live Auth session and returned to the original Account session.');
+      }
     } else {
       const catalogue = await evaluate('fetch("/me/api/my-apps").then(r => r.ok && r.json())');
       assert(catalogue?.apps?.some(app => app.id === 'bamboo'), 'Authenticated account catalogue did not include Bamboo');
@@ -371,7 +379,7 @@ try {
       const other = await command('Network.getCookies', { urls: [issuer + '/connect/authorize'] });
       assert(!other.cookies.some(cookie => cookie.name.startsWith('PandaAuth.')));
     }
-    assert(cookies.some(cookie => cookie.name === 'PandaAuth.PublicLogin.v1'));
+    assert.equal(cookies.some(cookie => cookie.name === 'PandaAuth.PublicLogin.v1'), !totpChange);
     assert(!cookies.some(cookie => cookie.name === 'PandaAuth.Login.v2'));
   } else {
     await registerAndSubscribe();
@@ -1075,6 +1083,44 @@ async function recoverPassword(subject) {
     fetch('/me/api/session').then(r => r.ok && r.json()).then(s => s.subject === ${JSON.stringify(subject)})`),
     'same subject after password recovery');
   assert(!network.some(request => request.includes(issuer + '/')), 'Recovery left Account');
+}
+
+async function changeWithTotp(email) {
+  const address = 'account-updated@example.test';
+  await clickLabel(email ? 'Change sign-in email' : 'Change password');
+  await visible('#credential-totp');
+  if (email) await fill('#new-login-email', address);
+  const submitChange = async () => {
+    await fill('#change-email-password', registrationPassword);
+    if (!email) await fill('#new-password', registrationPassword + 'New7');
+    await clickLabel(email ? 'Send verification email' : 'Save new password');
+  };
+  // Bypass HTML validation only, to exercise server-side rejection.
+  await evaluate("document.querySelector('#credential-totp').form.noValidate = true");
+  for (const attempt of ['missing', 'malformed', 'replay']) {
+    if (attempt === 'malformed') await fill('#credential-totp', 'abcdef');
+    if (attempt === 'replay') await fill('#credential-totp', await evaluate('window.usedEnrollmentCode'));
+    await submitChange();
+    await rendered('Enter a fresh code from your authenticator.');
+    assert.equal(await evaluate("document.querySelector('#credential-totp').value === ''"), true);
+    assert.equal(await evaluate('fetch("/me/api/session").then(r => r.status)'), 200);
+  }
+  await sleep(32000 - Date.now() % 30000);
+  await evaluate("window.fillFixtureOtp('#credential-totp').then(() => delete window.fillFixtureOtp)");
+  await submitChange();
+  if (email) {
+    await visible('#login-email-token');
+    const mail = () => evaluate("fetch('/__fixture/mail').then(r => r.json())");
+    const pending = await mail();
+    assert.equal(pending.address, address);
+    await fill('#login-email-token', pending.proof);
+    await clickLabel('Confirm change');
+    await rendered('Your sign-in email was changed. Please sign in again.');
+    assert.equal((await mail()).previous, registrationEmail);
+  } else {
+    await rendered('Your password was changed. Please sign in again.');
+  }
+  assert.equal(await evaluate('fetch("/me/api/session").then(r => r.status)'), 401);
 }
 
 async function credentials(subject) {

@@ -52,6 +52,7 @@ public sealed class ChangePasswordViewModel
     [Required(ErrorMessage = "请输入当前密码。")]
     [DataType(DataType.Password)]
     public string CurrentPassword { get; init; } = string.Empty;
+    public string? TotpCode { get; init; }
 
     [Required(ErrorMessage = "请输入新密码。")]
     [DataType(DataType.Password)]
@@ -78,6 +79,7 @@ public sealed class ChangeEmailViewModel
     [Required]
     [DataType(DataType.Password)]
     public string CurrentPassword { get; init; } = string.Empty;
+    public string? TotpCode { get; init; }
 
     [HiddenInput]
     public string? ReturnUrl { get; init; }

@@ -69,6 +69,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [PostgresTheory]
     [InlineData("public-security")]
     [InlineData("public-security-zh")]
+    [InlineData("public-totp-password")]
+    [InlineData("public-totp-email")]
     [InlineData("public-credentials")]
     [InlineData("public-recovery")]
     public Task AccountSecurityUsesNewPublicRegistration(string journey) =>
@@ -636,6 +638,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             throw;
         }
         await gateway.StopAsync();
+        if (publicJourney == "public-totp-password")
+            Assert.Equal([AccountNotice.AuthenticatorChanged, AccountNotice.PasswordChanged], mail.AccountNotices);
         if (publicJourney == "public-credentials")
             Assert.Equal([AccountNotice.PasswordChanged], mail.AccountNotices);
         if (publicJourney is "public-security" or "public-security-zh")
