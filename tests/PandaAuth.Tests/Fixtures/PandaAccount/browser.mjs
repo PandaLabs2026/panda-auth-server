@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const [gatewayPort, pin, platformSubject, loginMode, journeyMode] = process.argv.slice(2);
 const emailOnly = loginMode === 'email';
-const registerSecurity = ['public-security', 'public-security-zh', 'public-credentials'].includes(journeyMode);
+const registerSecurity = ['public-security', 'public-security-zh', 'public-credentials', 'public-recovery'].includes(journeyMode);
 const hostedSecurity = registerSecurity || journeyMode === 'hosted-security';
 const deviceJourney = ['devices', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
 const chinese = journeyMode === 'public-security-zh';
@@ -271,7 +271,9 @@ try {
         fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
         'PandaAccount session with the original platform subject');
     }
-    if (journeyMode === 'public-credentials') {
+    if (journeyMode === 'public-recovery') {
+      await recoverPassword(expectedSubject);
+    } else if (journeyMode === 'public-credentials') {
       await credentials(expectedSubject);
     } else if (hostedSecurity) {
       await clickLabel(chinese ? '打开安全设置' : 'Open security settings');
@@ -818,6 +820,45 @@ async function identityAdmin(users = '/admin/identity/users') {
       'explicit sign-in after shared logout');
   }
   console.log('Issuer, Account shell, identity action and logout passed in Chromium.');
+}
+
+async function recoverPassword(subject) {
+  // Retain the Account cookie to prove that the old BFF session is revoked by reset.
+  const session = () => evaluate('fetch("/me/api/session").then(r => r.status)');
+  await command('Network.deleteCookies', { name: 'PandaAuth.PublicLogin.v1', url: origin + '/connect/authorize' });
+  await navigate('/me/login?continue=1&returnUrl=%2Fme%2Fsecurity');
+  const link = 'a[href^="/forgot-password?"]';
+  await visible(link);
+  await evaluate(`document.querySelector(${JSON.stringify(link)}).click()`);
+  await visible('input[name=Email]');
+  assert.equal(await evaluate('location.origin + location.pathname'), origin + '/forgot-password');
+  await fill('input[name=Email]', registrationEmail);
+  await submit('input[name=Email]');
+  await visible('input[name=Token]');
+  assert.equal(await evaluate('location.origin + location.pathname'), origin + '/account/public/reset-password');
+  const proof = await evaluate('fetch("/__fixture/mail").then(r => r.json()).then(m => m.proof)');
+  assert(proof, 'Missing password reset proof');
+  const next = registrationPassword + 'Reset9';
+  for (const token of [(proof[0] === 'A' ? 'B' : 'A') + proof.slice(1), proof]) {
+    await fill('input[name=Token]', token);
+    await fill('input[name=NewPassword]', next);
+    await submit('input[name=Token]');
+    if (token !== proof) {
+      await rendered('令牌错误、已使用或已过期。');
+      assert.equal(await session(), 200);
+    }
+  }
+  await visible('input[name=UserName]');
+  assert.equal(await evaluate('location.origin + location.pathname'), origin + '/login');
+  assert.equal(await session(), 401);
+  await login(registrationEmail, registrationPassword);
+  await rendered('邮箱或密码错误。');
+  assert.equal(await session(), 401);
+  await login(registrationEmail, next);
+  await waitFor(() => evaluate(`location.pathname === '/me/security' && !location.hash &&
+    fetch('/me/api/session').then(r => r.ok && r.json()).then(s => s.subject === ${JSON.stringify(subject)})`),
+    'same subject after password recovery');
+  assert(!network.some(request => request.includes(issuer + '/')), 'Recovery left Account');
 }
 
 async function credentials(subject) {
