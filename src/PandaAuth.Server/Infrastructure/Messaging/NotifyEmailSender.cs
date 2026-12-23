@@ -55,6 +55,9 @@ public sealed class NotifyEmailSender : IEmailSender
     public Task SendEmailConfirmationAsync(string email, string token, CancellationToken ct) =>
         SendTemplateAsync(email, "email-confirmation", TokenVariables(token), ct);
 
+    public Task SendCurrentEmailProofAsync(string email, string token, CancellationToken ct) =>
+        SendTemplateAsync(email, "email-change-current", TokenVariables(token), ct, privateContact: true);
+
     public Task SendEmailChangeConfirmationAsync(string email, string token, CancellationToken ct) =>
         SendTemplateAsync(email, "email-change", TokenVariables(token), ct);
 

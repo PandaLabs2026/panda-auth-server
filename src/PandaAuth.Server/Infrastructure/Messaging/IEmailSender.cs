@@ -24,6 +24,12 @@ public interface IEmailSender
         return SendAsync(email, subject, html, ct);
     }
 
+    Task SendCurrentEmailProofAsync(string email, string token, CancellationToken ct)
+    {
+        var (subject, html) = EmailTemplates.CurrentEmailProof(token);
+        return SendAsync(email, subject, html, ct);
+    }
+
     Task SendEmailChangeConfirmationAsync(string email, string token, CancellationToken ct)
     {
         var (subject, html) = EmailTemplates.EmailChange(token);

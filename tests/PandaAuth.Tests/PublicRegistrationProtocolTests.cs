@@ -418,6 +418,15 @@ public sealed class PublicRegistrationProtocolTests
         internal int Notices { get; private set; }
         internal string? Previous { get; private set; }
 
+        internal string? CurrentProof { get; private set; }
+        internal string? CurrentAddress { get; private set; }
+        public Task SendCurrentEmailProofAsync(string email, string token, CancellationToken ct)
+        {
+            CurrentAddress = email;
+            CurrentProof = token;
+            return Task.CompletedTask;
+        }
+
         public Task SendEmailChangeConfirmationAsync(string email, string token, CancellationToken ct)
         {
             Address = email;

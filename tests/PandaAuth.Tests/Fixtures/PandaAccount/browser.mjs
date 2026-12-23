@@ -1164,11 +1164,16 @@ async function credentials(subject) {
   const pending = await mail();
   assert.equal(pending.address, changed);
   assert(pending.proof);
+  assert.equal(pending.currentAddress, registrationEmail);
+  assert(pending.currentProof && pending.currentProof !== pending.proof);
+  await fill('#current-email-token', pending.currentProof);
   await fill('#login-email-token', 'invalid');
   await clickLabel('Confirm change');
   await rendered('The verification token is incorrect, already used, or expired.');
   assert.equal((await mail()).notices, 0);
   assert.equal(await session(), 200);
+  assert(await evaluate("['#login-email-token', '#current-email-token'].every(id => !document.querySelector(id).value)"));
+  await fill('#current-email-token', pending.currentProof);
   await fill('#login-email-token', pending.proof);
   await clickLabel('Confirm change');
   await rendered('Your sign-in email was changed. Please sign in again.');
