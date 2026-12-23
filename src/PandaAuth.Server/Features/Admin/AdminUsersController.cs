@@ -215,6 +215,8 @@ public sealed partial class AdminUsersController(
         if (configuration is null || !configuration.GetValue<bool>("IdentityWorkspace:EmailActivationUsers") ||
             configuration.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly") ||
             configuration.GetValue<bool>("IdentityWorkspace:GrantActionsOnly") ||
+            configuration.GetValue<bool>("IdentityWorkspace:InlineRoles") ||
+            configuration.GetValue<bool>("IdentityWorkspace:SingleAdminMigration") ||
             !tickets.WorkspaceEnabled || !tickets.AdmitWorkspace(HttpContext)) return NotFound();
         if (input?.Email is not { Length: > 0 and <= 254 } || input.DisplayName != null) return BadRequest();
         if (!ApplicationGrantValidation.IdentityTicket(User) || User.FindFirstValue("sub") is not { } actor ||
@@ -577,7 +579,7 @@ public sealed partial class AdminUsersController(
     internal static bool CanChangeGrant(IConfiguration? config, System.Security.Claims.ClaimsPrincipal actor,
         string target, string application, bool enabled, long version)
     {
-        if (config is null) return false;
+        if (config is null || config.GetValue<bool>("IdentityWorkspace:EmailActivationUsers")) return false;
         var migration = config.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly");
         var actions = config.GetValue<bool>("IdentityWorkspace:GrantActionsOnly");
         if (migration == actions) return false;

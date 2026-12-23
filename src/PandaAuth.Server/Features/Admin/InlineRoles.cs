@@ -26,7 +26,7 @@ public sealed partial class AdminUsersController
         Response.Headers.CacheControl = "no-store";
         var services = HttpContext.RequestServices;
         var tickets = services.GetRequiredService<HostedAdminActionTickets>();
-        if (!tickets.WorkspaceEnabled || !tickets.AdmitWorkspace(HttpContext) ||
+        if (!tickets.WorkspaceEnabled || !tickets.AdmitHostedOperations(HttpContext) ||
             services.GetService<ReviewedRole>() is not { } policy) return NotFound();
         if (input is null || input.Operation != MfaOperations.AdminUpdateRoles ||
             tickets.Freeze(User, input) is not { Roles: { } desired } action) return BadRequest();
@@ -51,7 +51,7 @@ public sealed partial class AdminUsersController
         Response.Headers.CacheControl = "no-store";
         var services = HttpContext.RequestServices;
         var tickets = services.GetRequiredService<HostedAdminActionTickets>();
-        if (!tickets.WorkspaceEnabled || !tickets.AdmitWorkspace(HttpContext) ||
+        if (!tickets.WorkspaceEnabled || !tickets.AdmitHostedOperations(HttpContext) ||
             services.GetService<ReviewedRole>() is not { } policy) return NotFound();
         if (input is null || input.OperationId == Guid.Empty || User.FindFirstValue("sub") is not { } actor)
             return BadRequest();
