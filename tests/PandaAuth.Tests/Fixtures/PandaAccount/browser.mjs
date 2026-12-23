@@ -170,9 +170,17 @@ try {
   });
   await command('Network.enable');
   if (hostedSecurity) await command('Page.enable');
-  if (registerSecurity || recoveryPeer) await command('Network.setExtraHTTPHeaders', {
-    headers: { 'Accept-Language': chinese ? 'zh-CN,en;q=0.5' : 'en-US,zh;q=0.5' },
-  });
+  if (registerSecurity || recoveryPeer) {
+    // Use opposite browser and Account preferences only for the language journeys.
+    const explicit = ['public-security', 'public-security-zh', 'recovery-peer'].includes(journeyMode);
+    await command('Network.setExtraHTTPHeaders', {
+      headers: { 'Accept-Language': explicit === chinese ? 'en-US,zh;q=0.5' : 'zh-CN,en;q=0.5' },
+    });
+    if (explicit) await command('Network.setCookie', {
+      name: 'panda.me.lang', value: chinese ? 'zh-CN' : 'en', url: origin + '/me/', path: '/me',
+      secure: true, sameSite: 'Lax',
+    });
+  }
   const localeKey = hostedSecurity || deviceJourney ? 'panda.me.lang' : 'i18n-locale';
   await command('Page.addScriptToEvaluateOnNewDocument', {
     source: `localStorage.setItem(${JSON.stringify(localeKey)}, "${chinese ? 'zh-CN' : 'en'}")`,
@@ -1329,6 +1337,8 @@ async function credentials(subject) {
 
 async function registerAccount(authority) {
   await navigate('/me/login');
+  if (['public-security', 'public-security-zh'].includes(journeyMode))
+    assert.equal(await evaluate('document.documentElement.lang'), chinese ? 'zh-CN' : 'en');
   await submit('form[action="/me/register"]');
   if (registerSecurity) {
     await rendered(chinese ? '发送验证码' : 'Send verification code');
@@ -1348,6 +1358,7 @@ async function registerAccount(authority) {
   assert(network.some(request => request.includes(`${authority}/connect/authorize`)), 'Account login must use the Auth issuer');
   assert(network.some(request => request.includes(`${origin}/me/callback/login/pandaauth`)), 'Account login must return to /me');
   const { cookies: accountCookies } = await command('Network.getCookies', { urls: [origin + '/me/'] });
+  assert(!accountCookies.some(cookie => cookie.name === 'panda.entry.lang'));
   assert(accountCookies.length > 0 && accountCookies.every(cookie => cookie.domain === 'account.pandacloud.cc'),
     'Account session cookies must be host-only');
 
