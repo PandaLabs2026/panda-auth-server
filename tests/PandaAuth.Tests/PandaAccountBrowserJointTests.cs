@@ -219,6 +219,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var mail = new PublicRegistrationProtocolTests.RegistrationMail();
         var clock = new FixtureClock();
         var journey = new ConcurrentQueue<string>();
+        var returnReceipts = new ConcurrentQueue<bool>();
         await using var auth = await SecurityProtocolFixture.CreateAsync(services =>
         {
             if (inline) services.AddSingleton(new ReviewedRole(reader.Id, "reader", "fixture-v1"));
@@ -634,6 +635,19 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             }
             try
             {
+                if (publicJourney == "public-security-zh" && context.Request.Path == "/me/api/security/return")
+                {
+                    // Chromium may filter Set-Cookie from intercepted responses. Keep only the deletion verdict.
+                    context.Response.OnStarting(() =>
+                    {
+                        returnReceipts.Enqueue(context.Response.StatusCode == 204 &&
+                            context.Response.GetTypedHeaders().SetCookie.Any(cookie =>
+                                cookie.Name.Value == "__Host-PandaSecurityHandoff" && cookie.Value.Length == 0 &&
+                                cookie.Path.Value == "/" && cookie.Secure && cookie.HttpOnly &&
+                                cookie.Expires <= DateTimeOffset.UtcNow));
+                        return Task.CompletedTask;
+                    });
+                }
                 await RelayAsync(context, transport, sameOrigin && host == loginHost);
                 journey.Enqueue($"{context.Request.Method} {host}{context.Request.Path} {context.Response.StatusCode}");
             }
@@ -652,6 +666,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             throw;
         }
         await gateway.StopAsync();
+        if (publicJourney == "public-security-zh")
+            Assert.Equal([true, true], returnReceipts); // Lost response, then a fresh handoff.
         if (publicJourney == "public-totp-password")
             Assert.Equal([AccountNotice.AuthenticatorChanged, AccountNotice.PasswordChanged], mail.AccountNotices);
         if (publicJourney is "public-credentials" or "public-rotation" or "public-rotation-lost")
