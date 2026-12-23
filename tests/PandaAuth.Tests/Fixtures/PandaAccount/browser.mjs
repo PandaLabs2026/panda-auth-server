@@ -8,8 +8,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const [gatewayPort, pin, platformSubject, loginMode, journeyMode] = process.argv.slice(2);
 const emailOnly = loginMode === 'email';
 const totpChange = ['public-totp-password', 'public-totp-email'].includes(journeyMode);
-const registerSecurity = totpChange || ['public-security', 'public-security-zh', 'public-credentials', 'public-recovery'].includes(journeyMode);
-const recoveryPeer = journeyMode === 'recovery-peer';
+const registerSecurity = journeyMode === 'public-rotation-lost' || journeyMode === 'public-rotation' || totpChange || ['public-security', 'public-security-zh', 'public-credentials', 'public-recovery'].includes(journeyMode);
+const recoveryPeer = ['recovery-peer', 'rotation-peer'].includes(journeyMode);
 const hostedSecurity = recoveryPeer || registerSecurity || journeyMode === 'hosted-security';
 const productJourney = ['exit-account', 'exit-oasis', 'exit-bamboo'].includes(journeyMode);
 const deviceJourney = ['devices', 'devices-menu', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
@@ -292,7 +292,47 @@ try {
         fetch("/me/api/session").then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
         'PandaAccount session with the original platform subject');
     }
-    if (journeyMode === 'public-recovery') {
+    if (journeyMode === 'public-rotation-lost') {
+      await clickLabel('Open security settings');
+      await clickLabel('Change password');
+      await fill('#change-email-password', registrationPassword);
+      await fill('#new-password', registrationPassword + 'New7');
+      await evaluate(`(() => {
+        const send = window.fetch.bind(window);
+        window.changePosts = 0;
+        window.renewalPosts = 0;
+        window.fetch = async (input, init) => {
+          const path = new URL(input.url ?? input, location.href).pathname;
+          if (path === '/me/security/renew-password') window.renewalPosts++;
+          const response = await send(input, init);
+          if (path.endsWith('/credentials/change-password') && init?.method === 'POST' && response.status === 200) {
+            window.changePosts++;
+            throw new TypeError('Fixture discarded response');
+          }
+          return response;
+        };
+      })()`);
+      await clickLabel('Save new password');
+      await rendered('The password change could not be confirmed. Please sign in again.');
+      assert.equal(await evaluate('fetch("/me/api/session").then(r => r.status)'), 401);
+      assert.equal(await evaluate('window.changePosts === 1 && window.renewalPosts === 0'), true);
+      assert.equal(await evaluate("document.querySelectorAll('input[type=password]').length"), 0);
+    } else if (journeyMode === 'public-rotation') {
+      assert.equal(await evaluate('fetch("/me/api/session").then(r => r.status)'), 200);
+      await runOtherBrowser('rotation-peer', { ...process.env, RECOVERY_SUBJECT: expectedSubject });
+      assert.equal(await evaluate('fetch("/me/api/session").then(r => r.status)'), 401);
+      assert.equal(await evaluate('fetch("/me/api/devices").then(r => r.status)'), 401);
+    } else if (journeyMode === 'rotation-peer') {
+      await clickLabel('Open security settings');
+      await clickLabel('Change password');
+      assert.equal(await evaluate(`fetch('/me/security/renew-password', {
+        method: 'POST', body: new URLSearchParams({state: 'x'.repeat(43)})
+      }).then(r => r.status)`), 400);
+      await fill('#change-email-password', registrationPassword);
+      await fill('#new-password', registrationPassword + 'New7');
+      await clickLabel('Save new password');
+      await verifyRenewal(expectedSubject);
+    } else if (journeyMode === 'public-recovery') {
       assert.equal(await evaluate('fetch("/me/api/session").then(r => r.status)'), 200);
       await runOtherBrowser('recovery-peer', { ...process.env, RECOVERY_SUBJECT: expectedSubject });
       assert.equal(await evaluate('fetch("/me/api/session").then(r => r.status)'), 401);
@@ -342,7 +382,7 @@ try {
         await clickLabel(chinese ? '确认 TOTP' : 'Confirm TOTP');
         await rendered(chinese ? '已启用：1 个 TOTP' : 'Enabled: 1 TOTP');
         if (totpChange) {
-          await changeWithTotp(journeyMode === 'public-totp-email');
+          await changeWithTotp(journeyMode === 'public-totp-email', expectedSubject);
         } else {
           await clickLabel(chinese ? '生成新恢复码' : 'Generate new recovery codes');
           await visible('#grant-totp-code');
@@ -380,7 +420,7 @@ try {
       const other = await command('Network.getCookies', { urls: [issuer + '/connect/authorize'] });
       assert(!other.cookies.some(cookie => cookie.name.startsWith('PandaAuth.')));
     }
-    assert.equal(cookies.some(cookie => cookie.name === 'PandaAuth.PublicLogin.v1'), !totpChange);
+    assert.equal(cookies.some(cookie => cookie.name === 'PandaAuth.PublicLogin.v1'), journeyMode !== 'public-totp-email');
     assert(!cookies.some(cookie => cookie.name === 'PandaAuth.Login.v2'));
   } else {
     await registerAndSubscribe();
@@ -1137,7 +1177,17 @@ async function recoverPassword(subject) {
   assert(!network.some(request => request.includes(issuer + '/')), 'Recovery left Account');
 }
 
-async function changeWithTotp(email) {
+async function verifyRenewal(subject) {
+  await waitFor(() => evaluate(`location.pathname === '/me/security' && !location.hash &&
+    fetch('/me/api/session').then(r => r.ok && r.json()).then(value => value.subject === ${JSON.stringify(subject)})`),
+    'same subject after password session rotation');
+  assert.equal(await evaluate(`fetch('/me/api/devices', { headers: { 'X-Expected-Subject': ${JSON.stringify(subject)} } }).then(r => r.status)`), 200);
+  const {cookies} = await command('Network.getCookies', { urls: [origin + '/me/security', origin + '/connect/authorize'] });
+  assert(!cookies.some(cookie => cookie.name === '__Host-PandaSecurityHandoff'));
+  assert(cookies.some(cookie => cookie.name === 'PandaAuth.PublicLogin.v1' && cookie.session && cookie.secure && cookie.httpOnly));
+}
+
+async function changeWithTotp(email, subject) {
   const address = 'account-updated@example.test';
   await clickLabel(email ? 'Change sign-in email' : 'Change password');
   await visible('#credential-totp');
@@ -1169,10 +1219,10 @@ async function changeWithTotp(email) {
     await clickLabel('Confirm change');
     await rendered('Your sign-in email was changed. Please sign in again.');
     assert.equal((await mail()).previous, registrationEmail);
+    assert.equal(await evaluate('fetch("/me/api/session").then(r => r.status)'), 401);
   } else {
-    await rendered('Your password was changed. Please sign in again.');
+    await verifyRenewal(subject);
   }
-  assert.equal(await evaluate('fetch("/me/api/session").then(r => r.status)'), 401);
 }
 
 async function credentials(subject) {

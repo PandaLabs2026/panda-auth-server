@@ -25,6 +25,40 @@ public sealed class TotpRotationPostgresTests
     private static readonly TestClock Clock = new();
     private static readonly TotpSecretProtector Protector = new(new byte[32], "test-v1");
 
+    [PostgresFact]
+    public async Task RegenerationInvalidatesEveryPreviousRecoveryCodeAndNewCodesAreSingleUse()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var (user, service) = await CreateUserAsync(db);
+        var principal = Principal(user.Id);
+        var enrollment = await service.BeginEnrollmentAsync(user.Id, principal, default);
+        Assert.True(await service.ConfirmEnrollmentAsync(user.Id, principal, enrollment.FactorId, Code(enrollment.Secret), default));
+
+        var first = await service.GenerateRecoveryCodesAsync(user.Id, principal, default);
+        Assert.Equal(10, first.Count);
+        Assert.Equal(10, first.Distinct().Count());
+        Assert.True(await service.ConsumeRecoveryCodeAsync(user.Id, first[0], default));
+        var replacement = await service.GenerateRecoveryCodesAsync(user.Id, principal, default);
+        Assert.Equal(10, replacement.Count);
+        Assert.Equal(20, first.Concat(replacement).Distinct().Count());
+
+        // Verify through a separate request, including the already consumed member of the first batch.
+        await using var next = fixture.Services.CreateAsyncScope();
+        var persisted = next.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var verifier = Service(persisted);
+        foreach (var code in first)
+            Assert.False(await verifier.ConsumeRecoveryCodeAsync(user.Id, code, default));
+        Assert.Equal(10, await persisted.MfaRecoveryCodes.CountAsync(x => x.UserId == user.Id && x.ConsumedAt == null));
+        foreach (var code in replacement)
+        {
+            Assert.True(await verifier.ConsumeRecoveryCodeAsync(user.Id, code, default));
+            Assert.False(await verifier.ConsumeRecoveryCodeAsync(user.Id, code, default));
+        }
+        Assert.False(await verifier.HasRecoveryCodesAsync(user.Id, default));
+    }
+
     [PostgresTheory]
     [InlineData(false)]
     [InlineData(true)]

@@ -541,12 +541,28 @@ public sealed class CredentialController(
             null, HttpContext.Connection.RemoteIpAddress?.ToString(), Request.Headers.UserAgent.ToString(),
             HttpContext.TraceIdentifier), cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        var browserScheme = Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityMfa)
-            ? HostedSecurityHandoff.Current(HttpContext).Scheme
-            : Request.Path.StartsWithSegments("/account/public") ? LoginSessionService.PublicScheme : LoginSessionService.Scheme;
+        var hosted = Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityMfa)
+            ? HostedSecurityHandoff.Current(HttpContext) : null;
+        var browserScheme = hosted?.Scheme ?? (Request.Path.StartsWithSegments("/account/public")
+            ? LoginSessionService.PublicScheme : LoginSessionService.Scheme);
         await signInManager.SignOutAsync(HttpContext, browserScheme);
-        logger.LogInformation("用户自助修改密码 userId={UserId}（已吊销全部令牌并登出）", user.Id);
+        logger.LogInformation("用户自助修改密码 userId={UserId}（已吊销旧凭据）", user.Id);
         if (notices is not null) await notices.SendAsync(user, AccountNotice.PasswordChanged);
+
+        if (CredentialPanelRequest && hosted is not null && hosted.Subject == user.Id &&
+            Request.Headers.Origin.ToString() == "https://account.pandacloud.cc" &&
+            hosted.Location.StartsWith("https://account.pandacloud.cc/me/security#state=", StringComparison.Ordinal) &&
+            HttpContext.RequestServices.GetRequiredService<IConfiguration>().GetValue<bool>("Profile:PasswordSessionRenewal"))
+        {
+            var audience = browserScheme == LoginSessionService.PublicScheme ? AccountAudience.Public : AccountAudience.Platform;
+            var emailLogin = hosted.Ticket.Principal.HasClaim(AccountEmailLogin.Evidence, "true");
+            if (enrolled)
+                await signInManager.SignInWithMfaAsync(HttpContext, user, MfaClaimTypes.Totp, audience, emailLogin);
+            else
+                await signInManager.SignInAsync(HttpContext, user, false, audience, emailLogin);
+            Response.Headers.CacheControl = "no-store";
+            return Ok(new { state = new Uri(hosted.Location).Fragment["#state=".Length..] });
+        }
 
         if (CredentialPanelRequest) return NoContent();
 
