@@ -24,6 +24,39 @@ namespace PandaAuth.Tests;
 
 public sealed partial class PandaAccountBrowserJointTests
 {
+    private sealed class SessionDatabase(string connectionString) : IAsyncDisposable
+    {
+        private const string Prefix = "panda_oasis_session_test_";
+        internal string ConnectionString { get; } = connectionString;
+
+        internal static async Task<SessionDatabase> CreateAsync()
+        {
+            var endpoint = new NpgsqlConnectionStringBuilder(Required("PANDA_AUTH_TEST_POSTGRES"));
+            PostgresTestBoundary.ValidateEndpoint(endpoint, PostgresTestBoundary.SharedMode);
+            if (endpoint.Database != "postgres")
+                throw new InvalidOperationException("Disposable test admin database required.");
+            var name = Prefix + Guid.NewGuid().ToString("N");
+            await using var admin = new NpgsqlConnection(endpoint.ConnectionString);
+            await admin.OpenAsync();
+            await using var create = new NpgsqlCommand($"CREATE DATABASE {name}", admin);
+            await create.ExecuteNonQueryAsync();
+            endpoint.Database = name;
+            endpoint.Pooling = false;
+            return new SessionDatabase(endpoint.ConnectionString);
+        }
+
+        internal async Task VerifySchemaAsync()
+        {
+            await using var connection = new NpgsqlConnection(ConnectionString);
+            await connection.OpenAsync();
+            await using var schema = new NpgsqlCommand("SELECT max(version) FROM schema_version", connection);
+            Assert.True(await schema.ExecuteScalarAsync() is int and > 0, "Missing Oasis PostgreSQL schema");
+        }
+
+        public async ValueTask DisposeAsync() =>
+            await PostgresTestBoundary.DropOwnedDatabaseAsync(ConnectionString, Prefix);
+    }
+
     [PostgresTheory]
     [InlineData(true)]
     [InlineData(false)]
@@ -97,7 +130,7 @@ public sealed partial class PandaAccountBrowserJointTests
         }
 
         internal static async Task<WebApplicationFactory<OasisHost::Program>> SharedHostAsync(
-            SecurityProtocolFixture auth, HttpMessageInvoker transport, Uri billing)
+            SecurityProtocolFixture auth, HttpMessageInvoker transport, Uri billing, string database)
         {
             const string origin = "https://oasis.pandacloud.cc";
             const string client = "oasis-shared-web";
@@ -105,6 +138,8 @@ public sealed partial class PandaAccountBrowserJointTests
                 publicClient: true, logoutUri: new Uri(origin + "/"));
             var settings = new Dictionary<string, string?>
             {
+                ["Oasis:Persistence:Provider"] = "Npgsql",
+                ["Oasis:Persistence:Npgsql:ConnectionString"] = database,
                 ["OASIS_DEPLOYMENT_MODE"] = "Multi",
                 ["Oasis:Auth:Oidc:Issuer"] = Issuer,
                 ["Oasis:Auth:Oidc:ClientId"] = client,

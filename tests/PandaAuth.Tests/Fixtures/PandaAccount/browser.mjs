@@ -24,6 +24,8 @@ const chrome = process.env.PANDA_ACCOUNT_TEST_CHROMIUM;
 assert(chrome && /^\d+$/.test(gatewayPort) && pin, 'Supply isolated Chromium, gateway and certificate pin');
 const fixture = await mkdtemp(join(tmpdir(), 'account-browser-joint-'));
 const browser = spawn(chrome, [
+  // The Sales workbench exposes its sidebar account menu in desktop view.
+  ...(['oasis-first', 'account-oasis'].includes(journeyMode) ? ['--window-size=1366,920'] : []),
   '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run', '--disable-background-networking',
   '--no-proxy-server', '--proxy-server=direct://', `--user-data-dir=${fixture}`, '--remote-debugging-port=0',
   `--host-resolver-rules=MAP auth.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP account.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP oasis.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP * ~NOTFOUND`,
@@ -43,10 +45,11 @@ async function waitFor(probe, detail, attempts = journeyMode === 'organizations'
     await sleep(150);
   }
   let page;
-  try { page = await evaluate('[location.origin, location.pathname, document.title]'); } catch { page = undefined; }
+  try { page = await evaluate('[location.origin, location.pathname, innerWidth, document.title]'); } catch { page = undefined; }
   throw new Error(`Timed out at ${detail}; browser page ${JSON.stringify(page)}`);
 }
 
+let activeTab;
 async function command(method, params = {}) {
   const id = ++sequence;
   return new Promise((resolve, reject) => {
@@ -63,7 +66,7 @@ async function command(method, params = {}) {
       else resolve(item.result);
     }
     socket.addEventListener('message', receive);
-    socket.send(JSON.stringify({ id, method, params }));
+    socket.send(JSON.stringify({ id, method, params, sessionId: activeTab }));
   });
 }
 
@@ -474,6 +477,14 @@ async function sharedOasis(oasisFirst) {
   const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
   await login(operatorLogin, password);
   await session(oasisFirst, true);
+  const originalMenu = oasisFirst ? '[data-slot="sidebar-footer"] button' : 'button.account-avatar';
+  await visible(originalMenu);
+  // Keep the first application mounted while the second signs out.
+  const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
+  const attached = await command('Target.attachToTarget', { targetId, flatten: true });
+  activeTab = attached.sessionId;
+  await command('Network.enable');
+  await command('Page.bringToFront');
   await go(oasisFirst ? accountLogin : oasisLogin);
   await session(!oasisFirst, true);
   assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, 1);
@@ -483,19 +494,25 @@ async function sharedOasis(oasisFirst) {
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`),
       'Me logout return');
     await session(false, false);
-    await go(oasis + '/api/v1/auth/provider');
   } else {
     await rendered('退出未完成');
     await clickLabel('重试退出');
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(oasis)} && location.pathname === '/'`), 'Oasis logout return');
     await session(true, false);
-    await go(origin + '/me/signed-out');
   }
   assert.equal(network.some(x => x.startsWith('GET ' + issuer + '/connect/logout')), false);
+  activeTab = undefined;
+  assert.equal(await evaluate('document.visibilityState'), 'hidden', 'Use a full browser with background tabs');
   await session(oasisFirst, false);
+  await command('Page.bringToFront');
+  await waitFor(() => evaluate(`document.visibilityState === 'visible' &&
+    !document.querySelector(${JSON.stringify(originalMenu)})`), 'revoked tab no longer displays the signed-in menu');
   await go(oasisFirst ? oasisLogin : accountLogin);
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/login'`),
     'explicit login required after logout');
+  await login(operatorLogin, password);
+  await session(oasisFirst, true);
+  await visible(originalMenu);
 }
 
 async function identityAdmin(users = '/admin/identity/users') {

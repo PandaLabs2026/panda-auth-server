@@ -289,8 +289,11 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
 
         using var authTransport = new HttpMessageInvoker(auth.Host.Server.CreateHandler());
 #if ORGANIZATION_JOINT
-        await using var oasis = oasisLogin ? await OrganizationBridge.SharedHostAsync(auth, authTransport, billing) : null;
+        await using var oasisDatabase = oasisLogin ? await SessionDatabase.CreateAsync() : null;
+        await using var oasis = oasisDatabase is null ? null :
+            await OrganizationBridge.SharedHostAsync(auth, authTransport, billing, oasisDatabase.ConnectionString);
         using var oasisTransport = oasis is null ? null : new HttpMessageInvoker(oasis.Server.CreateHandler());
+        if (oasisDatabase is not null) await oasisDatabase.VerifySchemaAsync();
         await using var bridge = organizations ? await OrganizationBridge.StartAsync(auth, authTransport, productSocket!) : null;
 #endif
         await using var web = new WebApplicationFactory<AccountWeb::Program>().WithWebHostBuilder(builder =>
