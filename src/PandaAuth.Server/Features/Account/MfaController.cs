@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.DataProtection;
 using PandaAuth.Server.Infrastructure.Messaging;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Antiforgery;
@@ -162,12 +164,13 @@ public sealed partial class MfaController(
     [HttpPost("user/totp/options")]
     [HttpPost("~" + PandaAuthProfileApi.HostedSecurityMfa + "/totp/options")]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> BeginUserTotp(CancellationToken cancellationToken)
+    public async Task<IActionResult> BeginUserTotp(CancellationToken cancellationToken,
+        [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] BeginTotpRequest? request = null)
     {
         var user = await CurrentAsync();
         if (user is null || mfa is null) return Forbid();
         // 换绑（已有 TOTP）须持 self.totp-enroll 操作授权（TOTP+密码验证）；
-        // 首次绑定无可验证因子，沿用首因子解锁（5 分钟内密码登录）。
+        var first = false;
         if (await mfa.HasVerifiableFactorAsync(user.Id, cancellationToken))
         {
             if (await MfaOperationGrantGate.ConsumeAsync(this, grants, securityEvents, user.Id,
@@ -176,10 +179,24 @@ public sealed partial class MfaController(
                 return denied;
             }
         }
+        else if (Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityMfa))
+        {
+            using var ip = loginRateLimiter.AttemptByIp(HttpContext.Connection.RemoteIpAddress?.ToString());
+            using var account = loginRateLimiter.AttemptByAccount(user.UserName ?? user.Id);
+            if (!ip.IsAcquired || !account.IsAcquired)
+                return StatusCode(StatusCodes.Status429TooManyRequests, new { error = "尝试过于频繁，请稍后再试。" });
+            if (string.IsNullOrEmpty(request?.CurrentPassword)) return BadRequest(new { error = "password_required" });
+            var check = await sessions.CheckPasswordSignInAsync(user, request.CurrentPassword, lockoutOnFailure: true);
+            if (!check.Succeeded || check.User?.SecurityStamp != user.SecurityStamp)
+                return BadRequest(new { error = "password_invalid" });
+            first = true;
+        }
         try
         {
-            var enrollment = await mfa.BeginEnrollmentAsync(user.Id, User, cancellationToken);
-            return Ok(new { factorId = enrollment.FactorId, secret = enrollment.Secret, provisioningUri = enrollment.ProvisioningUri });
+            var enrollment = await mfa.BeginEnrollmentAsync(user.Id, User, cancellationToken, first);
+            var proof = first ? EnrollmentProtector(user, enrollment.FactorId).Protect("first", TimeSpan.FromMinutes(5)) : null;
+            return Ok(new { factorId = enrollment.FactorId, secret = enrollment.Secret,
+                provisioningUri = enrollment.ProvisioningUri, enrollmentProof = proof });
         }
         catch (MfaPolicyException) { return Forbid(); }
         catch (InvalidOperationException exception) { return BadRequest(new { error = exception.Message }); }
@@ -193,8 +210,21 @@ public sealed partial class MfaController(
         var user = await CurrentAsync();
         if (user is null || mfa is null) return Forbid();
         if (request is null) return BadRequest(new { error = "请求体缺失。" });
-        if (!await mfa.ConfirmEnrollmentAsync(user.Id, User, request.FactorId, request.Code, cancellationToken))
-            return BadRequest(new { error = "验证码错误或已过期。" });
+        var first = Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityMfa) &&
+            !await mfa.HasVerifiableFactorAsync(user.Id, cancellationToken);
+        try
+        {
+            if (first)
+            {
+                if (RateGate(user.Id) is { } limited) return limited;
+                if (request.EnrollmentProof is not { Length: > 0 and <= 2048 } proof ||
+                    EnrollmentProtector(user, request.FactorId).Unprotect(proof) != "first")
+                    return Forbid();
+            }
+            if (!await mfa.ConfirmEnrollmentAsync(user.Id, User, request.FactorId, request.Code, cancellationToken, first))
+                return BadRequest(new { error = "验证码错误或已过期。" });
+        }
+        catch (Exception error) when (error is MfaPolicyException or CryptographicException) { return Forbid(); }
         await sessions.MarkMfaAsync(HttpContext, MfaClaimTypes.Totp);
         if (notices is not null) await notices.SendAsync(user, AccountNotice.AuthenticatorChanged);
         await RecordSecurityEventAsync("user.totp_enrolled", user.Id, MfaClaimTypes.Totp, null, cancellationToken);
@@ -368,6 +398,14 @@ public sealed partial class MfaController(
     /// 通过返回 null，被拒返回 429 + 文案。TOTP 六位码可脚本化重试，
     /// 会话劫持场景必须先于业务校验拒绝。
     /// </summary>
+    private ITimeLimitedDataProtector EnrollmentProtector(PandaUser user, Guid factorId)
+    {
+        var browser = HostedSecurityHandoff.Current(HttpContext);
+        return HttpContext.RequestServices.GetRequiredService<IDataProtectionProvider>()
+            .CreateProtector("PandaAuth.FirstTotp.v1", user.Id, browser.Sid, browser.Location,
+                AccountSecurityVersion.From(user), factorId.ToString("N")).ToTimeLimitedDataProtector();
+    }
+
     private IActionResult? RateGate(string userId)
     {
         using var ipLease = loginRateLimiter.AttemptMfaChallengeByIp(

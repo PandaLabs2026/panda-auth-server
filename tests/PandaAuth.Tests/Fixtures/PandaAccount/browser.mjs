@@ -355,6 +355,17 @@ try {
       await rendered(chinese ? '修改密码' : 'Change password');
       if (localSecurity) {
         await clickLabel(chinese ? '开始配置 TOTP' : 'Set up TOTP');
+        await visible('#setup-password');
+        const verifyPassword = chinese ? '验证并显示二维码' : 'Verify and show QR code';
+        assert.equal(await evaluate("document.querySelector('code.break-all') === null"), true);
+        if (journeyMode === 'public-security') {
+          await fill('#setup-password', 'incorrect');
+          await clickLabel(verifyPassword);
+          await rendered('Enter your current password to set up the authenticator.');
+          assert.equal(await evaluate("!document.querySelector('#setup-password').value && !document.querySelector('code.break-all')"), true);
+        }
+        await fill('#setup-password', password);
+        await clickLabel(verifyPassword);
         await visible('#totp-code');
         // Keep this disposable fixture's enrollment material inside its isolated browser.
         assert.equal(await evaluate(`(async () => {
@@ -379,6 +390,27 @@ try {
           window.usedEnrollmentCode = document.querySelector('#totp-code').value;
           return true;
         })()`), true);
+        if (journeyMode === 'public-security') {
+          await evaluate(`(() => {
+            const send = window.fetch.bind(window);
+            window.fetch = async (input, init) => {
+              if (String(input).endsWith('/totp/confirm')) {
+                const body = JSON.parse(init.body);
+                if (!body.enrollmentProof) throw new Error('Missing fixture binding');
+                delete body.enrollmentProof;
+                window.fetch = send;
+                const response = await send(input, {...init, body: JSON.stringify(body)});
+                window.missingBindingStatus = response.status;
+                return response;
+              }
+              return send(input, init);
+            };
+          })()`);
+          await clickLabel('Confirm TOTP');
+          await waitFor(() => evaluate("window.missingBindingStatus === 403"), 'reject confirmation without the enrollment proof');
+          await rendered('Authenticator setup was not authorized. Cancel setup and verify your identity again.');
+          await evaluate("window.fillFixtureOtp('#totp-code')");
+        }
         await clickLabel(chinese ? '确认 TOTP' : 'Confirm TOTP');
         await rendered(chinese ? '已启用：1 个 TOTP' : 'Enabled: 1 TOTP');
         if (totpChange) {

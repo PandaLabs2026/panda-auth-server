@@ -253,6 +253,9 @@ public sealed class MfaServiceTests
             user.Id,
             Principal(user.Id, authenticatedAt: DateTimeOffset.UtcNow.AddMinutes(-1)),
             CancellationToken.None));
+        await Assert.ThrowsAsync<MfaPolicyException>(() => service.BeginEnrollmentAsync(
+            user.Id, Principal(user.Id, authenticatedAt: DateTimeOffset.UtcNow.AddMinutes(-1)),
+            CancellationToken.None, firstPasswordVerified: true));
     }
 
     [Fact]
@@ -314,6 +317,10 @@ public sealed class MfaServiceTests
             user.Id,
             Principal(user.Id, authenticatedAt: DateTimeOffset.UtcNow.AddMinutes(-10)),
             CancellationToken.None));
+        var enrollment = await service.BeginEnrollmentAsync(
+            user.Id, Principal(user.Id, authenticatedAt: DateTimeOffset.UtcNow.AddMinutes(-10)),
+            CancellationToken.None, firstPasswordVerified: true);
+        Assert.NotEqual(Guid.Empty, enrollment.FactorId);
     }
 
     [Fact]
@@ -330,6 +337,9 @@ public sealed class MfaServiceTests
 
         await Assert.ThrowsAsync<MfaPolicyException>(() => service.BeginEnrollmentAsync(
             user.Id, Principal(user.Id, authenticatedAt: DateTimeOffset.UtcNow), CancellationToken.None));
+        await Assert.ThrowsAsync<MfaPolicyException>(() => service.BeginEnrollmentAsync(
+            user.Id, Principal(user.Id, authenticatedAt: DateTimeOffset.UtcNow.AddMinutes(0)),
+            CancellationToken.None, firstPasswordVerified: true));
     }
 
     private static MfaService CreateService(ServiceProvider provider)
