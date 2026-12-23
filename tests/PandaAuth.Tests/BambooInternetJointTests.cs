@@ -48,12 +48,7 @@ public sealed class BambooInternetJointTests
         var meLogout = new Uri("https://account.pandacloud.cc/me/callback/logout/pandaauth");
         const string secret = "synthetic-bamboo-joint-test-registration-secret";
         const string address = "new-bamboo-account@example.test";
-        var bambooDb = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("BAMBOO_INTERNET_TEST_POSTGRES"));
-        var managed = new NpgsqlConnectionStringBuilder(bambooDb.ConnectionString) { Username = "fixture" };
-        if (!(bambooDb.Host == "127.0.0.1" && bambooDb.Port is 43823 or 43824 ||
-              PostgresTestBoundary.IsManagedFixture(managed)) || bambooDb.Database != "bamboo_goal_internet" ||
-            bambooDb.Username != "bamboo_goal_runtime")
-            throw new InvalidOperationException("Set the isolated Bamboo workspace fixture database.");
+        var bambooDb = FixtureDatabase();
 
         var mail = new PublicRegistrationProtocolTests.RegistrationMail();
         await using var auth = await SecurityProtocolFixture.CreateAsync(services =>
@@ -76,54 +71,16 @@ public sealed class BambooInternetJointTests
         });
 
         if (unified) await auth.RegisterClientAsync(me, publicClient: true, logoutUri: meLogout);
-        const string registration = "Auth:PublicWebClientRegistration:";
-        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["Auth:Issuer"] = issuer,
-            ["ConnectionStrings:Migration"] = auth.ConnectionString,
-            [registration + "Enabled"] = "true",
-            [registration + "Kind"] = "product",
-            [registration + "Database"] = new NpgsqlConnectionStringBuilder(auth.ConnectionString).Database,
-            [registration + "ClientId"] = client, [registration + "ClientSecret"] = secret,
-            [registration + "RedirectUri"] = bambooOrigin + "/callback/pandaauth",
-            [registration + "PostLogoutRedirectUri"] = bambooOrigin + "/callback/logout/pandaauth",
-        }).Build();
-        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
-        {
-            EnvironmentName = Environments.Development, DisableDefaults = true,
-        }).Environment;
-        Assert.Equal(0, await PublicWebClientRegistrationCommand.RunAsync(
-            [PublicWebClientRegistrationCommand.Argument], config, environment, TextWriter.Null));
+        await RegisterAsync(auth, client, secret);
 
         var directory = Directory.CreateTempSubdirectory("bamboo-auth-joint-");
         try
         {
             File.WriteAllText(Path.Combine(directory.FullName, "index.html"), "<title>Bamboo joint fixture</title>");
             using var backchannel = AuthClient(false);
-            var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
-            builder.WebHost.UseTestServer();
-            builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["ConnectionStrings:Knowledge"] = bambooDb.ConnectionString,
-                ["Knowledge:Frontend"] = directory.FullName, ["Knowledge:KeyPath"] = directory.FullName,
-                ["Knowledge:ClientId"] = client, ["Knowledge:ClientSecret"] = secret,
-                ["Knowledge:VerifyCurrentInvitationEmail"] = "true",
-                ["Knowledge:AccountSsoEnabled"] = unified.ToString(),
-            });
             var faults = new SessionFaults();
-            builder.Services.PostConfigure<Microsoft.Extensions.Http.HttpClientFactoryOptions>(
-                "BambooInvitationIdentity", options => options.HttpMessageHandlerBuilderActions.Add(
-                    handler => handler.PrimaryHandler = new SessionTransport(auth.Host.Server.CreateHandler(), faults)));
-            builder.Services.PostConfigure<OpenIdConnectOptions>("PandaAuth", options =>
-            {
-                options.Backchannel = backchannel;
-                options.ConfigurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
-                    issuer + ".well-known/openid-configuration", new OpenIdConnectConfigurationRetriever(),
-                    new HttpDocumentRetriever(backchannel));
-            });
-            var factory = typeof(BambooHost::Program).Assembly.GetType("InternetKnowledgeHost", throwOnError: true)!;
-            await using var bamboo = (WebApplication)factory.GetMethod("Build", BindingFlags.NonPublic | BindingFlags.Static)!
-                .Invoke(null, [builder])!;
+            await using var bamboo = BuildHost(auth, bambooDb, client, secret, unified, directory.FullName,
+                directory.FullName, backchannel, faults);
             await bamboo.StartAsync();
             using var owner = BambooClient();
             using var invitee = BambooClient();
@@ -321,6 +278,81 @@ public sealed class BambooInternetJointTests
         {
             BaseAddress = new Uri(cookies && unified ? accountOrigin : issuer), HandleCookies = cookies, AllowAutoRedirect = false,
         });
+    }
+
+    private static NpgsqlConnectionStringBuilder FixtureDatabase()
+    {
+        var bambooDb = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("BAMBOO_INTERNET_TEST_POSTGRES"));
+        var managed = new NpgsqlConnectionStringBuilder(bambooDb.ConnectionString) { Username = "fixture" };
+        if (!(bambooDb.Host == "127.0.0.1" && bambooDb.Port is 43823 or 43824 ||
+              PostgresTestBoundary.IsManagedFixture(managed)) || bambooDb.Database != "bamboo_goal_internet" ||
+            bambooDb.Username != "bamboo_goal_runtime")
+            throw new InvalidOperationException("Set the isolated Bamboo workspace fixture database.");
+
+        return bambooDb;
+    }
+
+    private static async Task RegisterAsync(SecurityProtocolFixture auth, string client, string secret)
+    {
+        const string issuer = "https://auth.pandacloud.cc/";
+        const string bambooOrigin = "https://bamboo.pandacloud.cc";
+        const string registration = "Auth:PublicWebClientRegistration:";
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = issuer,
+            ["ConnectionStrings:Migration"] = auth.ConnectionString,
+            [registration + "Enabled"] = "true",
+            [registration + "Kind"] = "product",
+            [registration + "Database"] = new NpgsqlConnectionStringBuilder(auth.ConnectionString).Database,
+            [registration + "ClientId"] = client, [registration + "ClientSecret"] = secret,
+            [registration + "RedirectUri"] = bambooOrigin + "/callback/pandaauth",
+            [registration + "PostLogoutRedirectUri"] = bambooOrigin + "/callback/logout/pandaauth",
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Development, DisableDefaults = true,
+        }).Environment;
+        Assert.Equal(0, await PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.Argument], config, environment, TextWriter.Null));
+    }
+
+    internal static async Task<WebApplication> BrowserHostAsync(SecurityProtocolFixture auth,
+        string frontend, string keyPath, HttpClient backchannel)
+    {
+        const string client = "bamboo-web";
+        const string secret = "synthetic-bamboo-joint-test-registration-secret";
+        var database = FixtureDatabase();
+        await RegisterAsync(auth, client, secret);
+        return BuildHost(auth, database, client, secret, true, frontend, keyPath, backchannel, new SessionFaults());
+    }
+
+    private static WebApplication BuildHost(SecurityProtocolFixture auth, NpgsqlConnectionStringBuilder bambooDb,
+        string client, string secret, bool unified, string frontend, string keyPath, HttpClient backchannel, SessionFaults faults)
+    {
+        const string issuer = "https://auth.pandacloud.cc/";
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Knowledge"] = bambooDb.ConnectionString,
+            ["Knowledge:Frontend"] = frontend, ["Knowledge:KeyPath"] = keyPath,
+            ["Knowledge:ClientId"] = client, ["Knowledge:ClientSecret"] = secret,
+            ["Knowledge:VerifyCurrentInvitationEmail"] = "true",
+            ["Knowledge:AccountSsoEnabled"] = unified.ToString(),
+        });
+        builder.Services.PostConfigure<Microsoft.Extensions.Http.HttpClientFactoryOptions>(
+            "BambooInvitationIdentity", options => options.HttpMessageHandlerBuilderActions.Add(
+                handler => handler.PrimaryHandler = new SessionTransport(auth.Host.Server.CreateHandler(), faults)));
+        builder.Services.PostConfigure<OpenIdConnectOptions>("PandaAuth", options =>
+        {
+            options.Backchannel = backchannel;
+            options.ConfigurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
+                issuer + ".well-known/openid-configuration", new OpenIdConnectConfigurationRetriever(),
+                new HttpDocumentRetriever(backchannel));
+        });
+        var factory = typeof(BambooHost::Program).Assembly.GetType("InternetKnowledgeHost", throwOnError: true)!;
+        return (WebApplication)factory.GetMethod("Build", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [builder])!;
     }
 
     private sealed class SessionFaults
