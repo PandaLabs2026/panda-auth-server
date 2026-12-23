@@ -8,7 +8,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const [gatewayPort, pin, platformSubject, loginMode, journeyMode] = process.argv.slice(2);
 const emailOnly = loginMode === 'email';
 const registerSecurity = ['public-security', 'public-security-zh', 'public-credentials', 'public-recovery'].includes(journeyMode);
-const hostedSecurity = registerSecurity || journeyMode === 'hosted-security';
+const recoveryPeer = journeyMode === 'recovery-peer';
+const hostedSecurity = recoveryPeer || registerSecurity || journeyMode === 'hosted-security';
 const deviceJourney = ['devices', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
 const chinese = journeyMode === 'public-security-zh';
 const inlineRoles = ['roles-inline', 'roles-expired', 'roles-defer'].includes(journeyMode);
@@ -260,6 +261,14 @@ try {
       assert.notEqual(expectedSubject, platformSubject);
       password = registrationPassword;
       await navigate('/me/security');
+    } else if (recoveryPeer) {
+      expectedSubject = process.env.RECOVERY_SUBJECT;
+      assert(expectedSubject);
+      await navigate('/me/login?continue=1&returnUrl=%2Fme%2Fsecurity');
+      await login(registrationEmail, registrationPassword);
+      await waitFor(() => evaluate(`location.pathname === '/me/security' &&
+        fetch('/me/api/session').then(r => r.ok && r.json()).then(s => s.subject === ${JSON.stringify(expectedSubject)})`),
+        'second browser signed in as the registered subject');
     } else {
       await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=' + encodeURIComponent(destination) });
       await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} &&
@@ -272,6 +281,11 @@ try {
         'PandaAccount session with the original platform subject');
     }
     if (journeyMode === 'public-recovery') {
+      assert.equal(await evaluate('fetch("/me/api/session").then(r => r.status)'), 200);
+      await runOtherBrowser('recovery-peer', { ...process.env, RECOVERY_SUBJECT: expectedSubject });
+      assert.equal(await evaluate('fetch("/me/api/session").then(r => r.status)'), 401);
+      assert.equal(await evaluate('fetch("/me/api/devices").then(r => r.status)'), 401);
+    } else if (recoveryPeer) {
       await recoverPassword(expectedSubject);
     } else if (journeyMode === 'public-credentials') {
       await credentials(expectedSubject);
@@ -364,6 +378,14 @@ try {
   await rm(fixture, { recursive: true, force: true, maxRetries: 4 });
 }
 
+function runOtherBrowser(mode, env = process.env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [...process.argv.slice(1, -1), mode], { stdio: 'inherit', env });
+    child.once('error', reject);
+    child.once('exit', code => code === 0 ? resolve() : reject(new Error(`Other browser failed during ${mode}`)));
+  });
+}
+
 async function deviceSessions() {
   await command('Page.navigate', { url: origin + '/me/login?continue=1&returnUrl=%2Fme%2Fdevices' });
   await waitFor(() => evaluate('location.pathname === "/login"'), 'Account login');
@@ -379,11 +401,6 @@ async function deviceSessions() {
     return;
   }
   // Each child signs in with a fresh Chromium profile. No session cookies are copied.
-  const runOtherBrowser = mode => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [...process.argv.slice(1, -1), mode], { stdio: 'inherit' });
-    child.once('error', reject);
-    child.once('exit', code => code === 0 ? resolve() : reject(new Error(`Other browser failed during ${mode}`)));
-  });
   if (journeyMode === 'devices-all' || journeyMode === 'devices-second') {
     const bulk = journeyMode === 'devices-all';
     await waitFor(() => evaluate(`[...document.querySelectorAll('button')].filter(
