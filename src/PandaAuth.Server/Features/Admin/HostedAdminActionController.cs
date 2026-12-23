@@ -43,7 +43,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
     public async Task<IActionResult> Prepare([FromBody] HostedAdminActionRequest? request, CancellationToken ct)
     {
         Response.Headers.CacheControl = "no-store";
-        if (!tickets.AdmitWorkspace(HttpContext)) return NotFound();
+        if (!tickets.AdmitHostedOperations(HttpContext)) return NotFound();
         if (request is null || tickets.Freeze(User, request) is not { } action) return BadRequest();
         if (action.Operation == MfaOperations.AdminMigrateOwnGrants)
         {
@@ -115,7 +115,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
     public async Task<IActionResult> Redeem([FromBody] HostedAdminRedemption? request, CancellationToken ct)
     {
         Response.Headers.CacheControl = "no-store";
-        if (!tickets.AdmitWorkspace(HttpContext)) return NotFound();
+        if (!tickets.AdmitHostedOperations(HttpContext)) return NotFound();
         if (request is null || tickets.ReadForWorkspace(User, request.Ticket) is not { } action
             || request.ShellSession != action.ShellSession)
             return StatusCode(403);
@@ -144,7 +144,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         [FromServices] ITokenRevoker tokenRevoker, CancellationToken ct)
     {
         Response.Headers.CacheControl = "no-store";
-        if (!tickets.AdmitWorkspace(HttpContext)) return NotFound();
+        if (!tickets.AdmitHostedOperations(HttpContext)) return NotFound();
         if (request is null || tickets.ReadForWorkspace(User, request.Ticket) is not { Operation: MfaOperations.AdminRotateSecret } action
             || action.ShellSession != request.ShellSession || !tickets.ReadRotationGrant(action, request.Rotation, out var grant)
             || !await IsEligibleAdminAsync(action)) return StatusCode(403);

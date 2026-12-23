@@ -409,6 +409,16 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         }) : null;
         using var identityTransport = workspace is null ? null : new HttpMessageInvoker(workspace.Server.CreateHandler());
         cleanupTransport = identityTransport;
+        if (publicJourney == "pending-user")
+        {
+            const string actionsPrefix = "/admin/api/identity/actions/";
+            var routes = workspace!.Services.GetRequiredService<Microsoft.AspNetCore.Routing.EndpointDataSource>().Endpoints
+                .OfType<Microsoft.AspNetCore.Routing.RouteEndpoint>()
+                .Select(endpoint => endpoint.RoutePattern.RawText)
+                .Where(pattern => pattern?.StartsWith(actionsPrefix, StringComparison.Ordinal) == true)
+                .Order(StringComparer.Ordinal);
+            Assert.Equal([actionsPrefix + "csrf", actionsPrefix + "users"], routes);
+        }
         using var key = RSA.Create(2048);
         var certificateRequest = new CertificateRequest("CN=auth.pandacloud.cc", key, HashAlgorithmName.SHA256,
             RSASignaturePadding.Pkcs1);

@@ -214,12 +214,14 @@ if (settings.ActionChannelSecret is not null)
 {
     app.MapGet(api + "/actions/csrf", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
         await actions.CsrfAsync(context, await context.AuthenticateAsync(cookieScheme), csrf));
-    if (!settings.GrantsOnly)
+    if (settings.EmailActivationUsers)
     {
-        if (settings.EmailActivationUsers)
-            app.MapPost(api + "/actions/users", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
-                await actions.CreateUserAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
-                .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(2048));
+        app.MapPost(api + "/actions/users", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
+            await actions.CreateUserAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
+            .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(2048));
+    }
+    else if (!settings.GrantsOnly)
+    {
         if (settings.InlineRoles)
         {
             app.MapPost(api + "/actions/user-roles/preview", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
@@ -244,9 +246,10 @@ if (settings.ActionChannelSecret is not null)
             await actions.PrepareGrantAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
             .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(4096));
     }
-    app.MapPost(api + "/actions/complete", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
-        await actions.CompleteAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
-        .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(1024));
+    if (!settings.EmailActivationUsers)
+        app.MapPost(api + "/actions/complete", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
+            await actions.CompleteAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
+            .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(1024));
 }
 app.MapGet(root + "/healthz", () => Results.Ok());
 app.Run();

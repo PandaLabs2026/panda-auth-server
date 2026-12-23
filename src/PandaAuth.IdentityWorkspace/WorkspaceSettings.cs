@@ -32,9 +32,12 @@ internal sealed record WorkspaceSettings(Uri PublicOrigin, Uri Issuer, Uri Shell
         var single = config.GetValue<bool>("IdentityWorkspace:SingleAdminMigration");
         if (single && (!migration || actionSecret is null)) throw new InvalidOperationException("Single-admin migration needs the migration channel.");
         if (migration && actions) throw new InvalidOperationException("Grant modes are mutually exclusive.");
+        var inlineRoles = config.GetValue<bool>("IdentityWorkspace:InlineRoles");
+        var emailActivationUsers = config.GetValue<bool>("IdentityWorkspace:EmailActivationUsers");
+        if (emailActivationUsers && (actionSecret is null || migration || actions || inlineRoles))
+            throw new InvalidOperationException("Pending-user creation needs a dedicated action mode.");
         return new(origin, issuer, shell, api, shellSecret, clientSecret, keys, actionSecret, migration, actions, single,
-            !migration && !actions && config.GetValue<bool>("IdentityWorkspace:InlineRoles"),
-            !migration && !actions && actionSecret != null && config.GetValue<bool>("IdentityWorkspace:EmailActivationUsers"));
+            !migration && !actions && inlineRoles, emailActivationUsers);
     }
 
     private static Uri Origin(string value, bool loopback = false)

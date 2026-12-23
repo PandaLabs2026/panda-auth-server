@@ -545,6 +545,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   }
   if (journeyMode === 'pending-user') {
     await rendered("新建账号");
+    assert.equal(await evaluate("[...document.querySelectorAll('th')].some(cell => cell.textContent.trim() === '操作')"), false);
     const post = extra => evaluate(`(async () => {
       const csrf = (await (await fetch('/admin/api/identity/actions/csrf')).json()).csrf;
       return (await fetch('/admin/api/identity/actions/users', { method: 'POST',

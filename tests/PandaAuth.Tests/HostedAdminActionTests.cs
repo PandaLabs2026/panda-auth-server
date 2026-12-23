@@ -155,6 +155,22 @@ public sealed class HostedAdminActionTests
         Assert.Null(tickets.Freeze(bearer, request with { Operation = MfaOperations.AdminRotateSecret, Roles = null }));
         Assert.Null(tickets.Read(browser, ticket));
         Assert.Null(tickets.ReadForWorkspace(bearer, ticket));
+
+        config["IdentityWorkspace:GrantMigrationOnly"] = "false";
+        var rotation = request with { Operation = MfaOperations.AdminRotateSecret, Roles = null };
+        Assert.NotNull(tickets.Freeze(bearer, rotation));
+        var context = new DefaultHttpContext();
+        context.Connection.RemoteIpAddress = IPAddress.Loopback;
+        context.Request.Headers["X-Panda-Identity-Workspace"] = Secret;
+        Assert.True(tickets.AdmitHostedOperations(context));
+
+        config["IdentityWorkspace:EmailActivationUsers"] = "true";
+        Assert.True(tickets.AdmitWorkspace(context));
+        Assert.False(tickets.AdmitHostedOperations(context));
+        Assert.Null(tickets.Freeze(bearer, request));
+        Assert.Null(tickets.Freeze(bearer, rotation));
+        Assert.Null(tickets.Read(browser, ticket));
+        Assert.Null(tickets.ReadForWorkspace(bearer, ticket));
     }
 
     [Fact]
