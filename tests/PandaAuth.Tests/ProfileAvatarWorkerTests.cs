@@ -61,6 +61,37 @@ public sealed class ProfileAvatarWorkerTests
         Assert.Equal(512u, BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(20, 4)));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Detailed_square_retains_its_dimensions_inside_the_png_budget(bool transparent)
+    {
+        var pixels = new byte[512 * 512 * (transparent ? 4 : 3)];
+        new Random(92).NextBytes(pixels);
+        if (transparent)
+            for (var i = 3; i < pixels.Length; i += 4)
+                pixels[i] = i < 512 * 64 * 4 ? (byte)0 : (byte)255;
+        using var source = new ImageMagick.MagickImage(pixels,
+            new ImageMagick.PixelReadSettings(512, 512, ImageMagick.StorageType.Char, transparent ? "RGBA" : "RGB"));
+        source.Comment = "SYNTHETIC_PRIVATE_METADATA";
+        var bytes = source.ToByteArray(ImageMagick.MagickFormat.Png);
+        Assert.InRange(bytes.Length, 262145, 2097152);
+        using var output = new MemoryStream();
+        Assert.Equal(0, await ProfileAvatarWorker.RunAsync(new MemoryStream(bytes), output, default));
+        Assert.InRange(output.Length, 1, 262144);
+        Assert.DoesNotContain("SYNTHETIC_PRIVATE_METADATA", System.Text.Encoding.Latin1.GetString(output.ToArray()));
+        using var normalized = new ImageMagick.MagickImage(output.ToArray());
+        Assert.Equal(512u, normalized.Width);
+        Assert.Equal(512u, normalized.Height);
+        Assert.InRange(normalized.TotalColors, 2u, 128u);
+        if (transparent)
+        {
+            using var result = normalized.GetPixels();
+            Assert.Equal(0, result.GetPixel(0, 0).ToColor()!.A);
+            Assert.Equal(255, result.GetPixel(0, 100).ToColor()!.A);
+        }
+    }
+
     [Fact]
     public async Task Metadata_is_removed_and_truncated_images_are_rejected()
     {

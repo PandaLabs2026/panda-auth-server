@@ -24,7 +24,10 @@ paths and all other coders/modules are denied. Ping rejects multiple frames,
 axes above 4096 and more than 4,194,304 pixels before full decode. Warnings fail
 closed. PNG chunk allocations are capped at 256 KiB with at most 16 cached chunks;
 PNG/WebP animation control is rejected before Ping, including single-frame animation. Orientation is applied, then the image is resized without upscaling to
-at most 512 on either axis and encoded as PNG, at most 256 KiB. Metadata is stripped;
+at most 512 on either axis and encoded as PNG, at most 256 KiB. Only if the normalized PNG exceeds that cap, the worker tries one adaptive palette
+of at most 128 colors without dithering. It preserves dimensions and allows PNG
+palette transparency. The same final byte limit and chunk allowlist apply.
+Metadata is stripped;
 only IHDR/PLTE/IDAT/IEND/tRNS chunks from the new encoding survive. The source bytes
 are never stored. MIME labels do not select a decoder.
 
