@@ -10,7 +10,7 @@ const emailOnly = loginMode === 'email';
 const registerSecurity = ['public-security', 'public-security-zh', 'public-credentials', 'public-recovery'].includes(journeyMode);
 const recoveryPeer = journeyMode === 'recovery-peer';
 const hostedSecurity = recoveryPeer || registerSecurity || journeyMode === 'hosted-security';
-const deviceJourney = ['devices', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
+const deviceJourney = ['devices', 'devices-menu', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
 const chinese = journeyMode === 'public-security-zh';
 const inlineRoles = ['roles-inline', 'roles-expired', 'roles-defer'].includes(journeyMode);
 const publicRoles = inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
@@ -160,7 +160,7 @@ try {
   });
   await command('Network.enable');
   if (hostedSecurity) await command('Page.enable');
-  const localeKey = hostedSecurity ? 'panda.me.lang' : 'i18n-locale';
+  const localeKey = hostedSecurity || deviceJourney ? 'panda.me.lang' : 'i18n-locale';
   await command('Page.addScriptToEvaluateOnNewDocument', {
     source: `localStorage.setItem(${JSON.stringify(localeKey)}, "${chinese ? 'zh-CN' : 'en'}")`,
   });
@@ -395,6 +395,19 @@ async function deviceSessions() {
   await rendered('Current session');
   const session = () => evaluate('fetch("/me/api/session").then(r => r.status)');
   assert.equal(await session(), 200);
+  if (journeyMode === 'devices-menu') {
+    await signOutFromMenu(true);
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`),
+      'Account signed-out page');
+    assert.equal(await session(), 401);
+    await navigate('/me/login?continue=1&returnUrl=%2Fme%2Fdevices');
+    await waitFor(() => evaluate('location.pathname === "/login"'), 'explicit login after menu logout');
+    await login(operatorLogin, password);
+    await waitFor(() => evaluate(`location.pathname === '/me/devices' &&
+      fetch('/me/api/session').then(r => r.ok && r.json()).then(s => s.subject === ${JSON.stringify(platformSubject)})`),
+      'same subject after explicit device login');
+    return;
+  }
   if (journeyMode === 'devices-sign-out') {
     await logoutPublic();
     assert.equal(await session(), 401);
@@ -427,6 +440,21 @@ async function deviceSessions() {
   assert.equal(await evaluate('fetch("/me/api/devices").then(r => r.status)'), 401);
 }
 
+async function signOutFromMenu(account) {
+  const trigger = account ? 'button.account-avatar' : '[data-slot="sidebar-footer"] button';
+  await visible(trigger);
+  await evaluate(`document.querySelector(${JSON.stringify(trigger)})
+    .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
+  if (!account) await visible('a[href="https://account.pandacloud.cc/me/profile"][target="_blank"]');
+  await waitFor(() => evaluate(`(() => {
+    const logout = [...document.querySelectorAll('[role="menuitem"]')].find(item =>
+      /退出登录|log out|sign out/i.test(item.textContent));
+    if (!logout) return false;
+    logout.click();
+    return true;
+  })()`), 'account menu logout');
+}
+
 async function sharedOasis(oasisFirst) {
   const oasis = 'https://oasis.pandacloud.cc';
   const accountLogin = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
@@ -450,17 +478,7 @@ async function sharedOasis(oasisFirst) {
   await session(!oasisFirst, true);
   assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, 1);
   assert.equal(network.some(x => x.startsWith('GET ' + issuer + '/connect/authorize')), false);
-  await visible('[data-slot="sidebar-footer"] button');
-  await evaluate(`document.querySelector('[data-slot="sidebar-footer"] button')
-    .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
-  if (!oasisFirst) await visible('a[href="https://account.pandacloud.cc/me/profile"][target="_blank"]');
-  await waitFor(() => evaluate(`(() => {
-    const logout = [...document.querySelectorAll('[role="menuitem"]')].find(item =>
-      /退出登录|log out|sign out/i.test(item.textContent));
-    if (!logout) return false;
-    logout.click();
-    return true;
-  })()`), 'account menu logout');
+  await signOutFromMenu(oasisFirst);
   if (oasisFirst) {
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`),
       'Me logout return');
