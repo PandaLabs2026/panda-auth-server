@@ -119,6 +119,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, roleLoginAtIssuer: loginAtIssuer);
 
     [PostgresFact]
+    public Task CloudRoleSelfAtIssuer() => RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: true, publicJourney: "self-cloud");
+    [PostgresFact]
     public Task IdentityOnlyOperatorGrantsBusinessAccessThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true);
 
@@ -190,7 +192,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             _ => null
         };
         var inline = publicJourney is "roles-inline" or "roles-expired" or "roles-defer";
-        var reader = new PandaRole { Name = "reader" };
+        var selfCloud = publicJourney == "self-cloud";
+        var reader = new PandaRole { Name = selfCloud ? "cloud-admin" : "reader" };
         var drafts = publicJourney == "drafts";
         var provisioningRead = publicJourney == "provisioning-read";
         var release = new BrowserRelease();
@@ -262,6 +265,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             ["Profile:HostedSecurityBundle"] = accountSecurity ? Required("PANDA_AUTH_HOSTED_SECURITY_BUNDLE") : "",
             ["Profile:HostedSecurityClientId"] = hostedSecurity ? Client : "",
             ["Profile:HostedSecurityReturnUri"] = hostedSecurity ? AccountOrigin + "me/security" : "",
+            ["IdentityWorkspace:CloudRoleOnly"] = selfCloud.ToString(),
+            ["IdentityWorkspace:CloudRoleRevision"] = selfCloud ? "test-1" : "",
+            ["IdentityWorkspace:CloudRoleId"] = selfCloud ? reader.Id : "",
+            ["Auth:CloudAdminSubject"] = selfCloud ? OperatorSubject : "",
             ["IdentityWorkspace:ActionChannelSecret"] = identityAdmin ? ActionSecret : "",
         }, userId: OperatorSubject);
         await RegisterClientAsync(auth);
@@ -279,7 +286,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             if (independent)
             {
                 var actor = (await users.FindByIdAsync(OperatorSubject))!;
-                actor.Audience = AccountAudience.Public;
+                actor.Audience = selfCloud ? AccountAudience.Platform : AccountAudience.Public;
                 Assert.True((await users.UpdateAsync(actor)).Succeeded);
                 var store = setup.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
                 Assert.NotNull(await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, true, 0, "bootstrap", default));
@@ -292,7 +299,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 EmailConfirmed = independent || migration, UserName = "browser-role-target",
                 Audience = migration ? AccountAudience.Platform : AccountAudience.Public };
             Assert.True((await users.CreateAsync(target, auth.AdminPassword)).Succeeded);
-            roleTarget = target.Id;
+            roleTarget = selfCloud ? OperatorSubject : target.Id;
             if (single)
             {
                 Assert.True((await users.AddToRoleAsync(target, PandaAuthRoles.Admin)).Succeeded);
@@ -421,6 +428,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseSetting("IdentityWorkspace:ClientSecret", SecurityProtocolFixture.Secret);
             builder.UseSetting("IdentityWorkspace:ShellSecret", ShellSecret);
             builder.UseSetting("IdentityWorkspace:ActionChannelSecret", ActionSecret);
+            builder.UseSetting("IdentityWorkspace:CloudRoleOnly", selfCloud.ToString());
             builder.UseSetting("IdentityWorkspace:GrantMigrationOnly", migration.ToString());
             builder.UseSetting("IdentityWorkspace:SingleAdminMigration", single.ToString());
             builder.UseSetting("IdentityWorkspace:GrantActionsOnly", grantActions.ToString());
@@ -553,7 +561,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             if ((identityAdmin || organizations) && host == loginHost && context.Request.Method == "GET"
                 && context.Request.Path is var otpPath && (otpPath == "/__fixture/login-code" || otpPath == "/__fixture/action-code"))
             {
-                if (otpPath == "/__fixture/action-code") clock.Advance();
+                if (selfCloud || otpPath == "/__fixture/action-code") clock.Advance();
                 await context.Response.WriteAsJsonAsync(new { code = auth.CurrentTotpCode(clock.GetUtcNow()) });
                 return;
             }
@@ -702,7 +710,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     row.TargetId == roleTarget && row.Action == AdminAuditAction.UserUpdateRoles));
                 Assert.Equal(changes, await db.SecurityEvents.CountAsync(e => e.ActorUserId == OperatorSubject &&
                     e.UserId == roleTarget && e.EventType == "user.roles_changed"));
-                Assert.False(await db.UserRoles.AnyAsync(row => row.UserId == roleTarget));
+                if (selfCloud) Assert.Equal(new[] { "admin" }, await (from ur in db.UserRoles join r in db.Roles on ur.RoleId equals r.Id where ur.UserId == roleTarget select r.Name).ToArrayAsync());
+                else Assert.False(await db.UserRoles.AnyAsync(row => row.UserId == roleTarget));
                 var only = Assert.Single(await db.ApplicationGrants.ToListAsync());
                 Assert.Equal(OperatorSubject, only.UserId);
                 Assert.Equal(ApplicationGrant.IdentityAdmin, only.ApplicationKey);
@@ -874,7 +883,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? publicJourney ?? "devices" : oasisFirst.HasValue ? publicJourney ?? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    publicJourney is "pending-user" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
+                    publicJourney is "self-cloud" or "pending-user" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },

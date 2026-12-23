@@ -14,6 +14,8 @@
 
   const headers = { "X-Panda-Admin-Action": ticket };
   const names = {
+    "admin.cloud.self-add": "为本人授予云控制台管理员角色 cloud-admin，提交后需重新登录",
+    "admin.cloud.self-remove": "撤销本人的云控制台管理员角色 cloud-admin，提交后需重新登录",
     "admin.users.migrate-approved-grants": "将本人已有的业务运营和身份管理权限迁移到统一账号",
     "admin.users.set-application-grant": "变更应用授权",
     "admin.users.update-roles": "变更用户角色",

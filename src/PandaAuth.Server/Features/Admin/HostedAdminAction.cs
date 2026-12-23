@@ -14,9 +14,12 @@ public sealed record HostedAdminActionRequest(string Operation, string TargetId,
 
 internal sealed record HostedAdminAction(Guid Id, string Operation, string TargetId,
     string[]? Roles, string Actor, string LoginSession, string ShellSession, string ReturnState, string? GrantVersion = null,
-    AdminApplicationChange? Change = null, string? MigrationDigest = null)
+    AdminApplicationChange? Change = null, string? MigrationDigest = null, CloudRoleSnapshot? Cloud = null)
 {
-    public Dictionary<string, string?>? GrantParameters => Change is not null
+    public Dictionary<string, string?>? GrantParameters => Cloud is not null
+        ? new() { ["action"] = Id.ToString("N"), ["version"] = Cloud.Version, ["revision"] = Cloud.Revision,
+            ["roleId"] = Cloud.RoleId, ["login"] = LoginSession, ["shell"] = ShellSession }
+        : Change is not null
         ? new()
         {
             ["applicationKey"] = Change.ApplicationKey,
@@ -37,6 +40,8 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
 
     internal bool WorkspaceEnabled => ApplicationGrantValidation.IdentityEnabled(configuration, PandaAuthAdminApi.ClientId);
 
+    internal bool CloudMode => AllowedOperation(MfaOperations.CloudSelfAdd);
+
     private bool PendingUsersOnly => configuration.GetValue<bool>("IdentityWorkspace:EmailActivationUsers");
 
     internal bool AdmitHostedOperations(HttpContext context) => !PendingUsersOnly && AdmitWorkspace(context);
@@ -46,6 +51,10 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
         if (PendingUsersOnly) return false;
         var migration = configuration.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly");
         var actions = configuration.GetValue<bool>("IdentityWorkspace:GrantActionsOnly");
+        if (configuration.GetValue<bool>("IdentityWorkspace:CloudRoleOnly"))
+            return HostedCloudRole.IsOperation(operation) && WorkspaceEnabled && !migration && !actions &&
+                !configuration.GetValue<bool>("IdentityWorkspace:SingleAdminMigration");
+        if (HostedCloudRole.IsOperation(operation)) return false;
         if (configuration.GetValue<bool>("IdentityWorkspace:SingleAdminMigration"))
             return migration && !actions && !WorkspaceEnabled && operation == MfaOperations.AdminMigrateOwnGrants;
         if (operation == MfaOperations.AdminMigrateOwnGrants) return false;
@@ -81,7 +90,7 @@ public sealed class HostedAdminActionTickets(IDataProtectionProvider provider, I
         if (!AllowedOperation(request.Operation)) return null;
         if (request.Operation != MfaOperations.AdminSetApplicationGrant && request.Change is not null) return null;
         string[]? roles = null;
-        if (request.Operation == MfaOperations.AdminMigrateOwnGrants)
+        if (request.Operation == MfaOperations.AdminMigrateOwnGrants || HostedCloudRole.IsOperation(request.Operation))
         {
             if (subject != request.TargetId || request.Roles is not null) return null;
         }

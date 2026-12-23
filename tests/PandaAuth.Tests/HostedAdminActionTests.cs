@@ -554,6 +554,124 @@ public sealed class HostedAdminActionTests
         Assert.Equal(1, await db.UserRoles.CountAsync(row => row.UserId == target.Id));
     }
 
+    [PostgresTheory]
+    [InlineData("closed")]
+    [InlineData("other")]
+    [InlineData("add")]
+    [InlineData("remove")]
+    [InlineData("stale")]
+    [InlineData("password")]
+    [InlineData("event")]
+    public async Task DesignatedCloudRole(string scenario)
+    {
+        var clock = new ProtocolClock();
+        var owner = Guid.NewGuid().ToString("N");
+        var cloud = new PandaRole { Name = "cloud-admin" };
+        var callback = new Uri(AccountIdentityCallbackRegistrationCommand.LoginCallback);
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
+        {
+            services.AddSingleton<IStartupFilter>(new LoopbackPeer());
+            services.AddSingleton<TimeProvider>(clock);
+
+        }, new Dictionary<string, string>
+        {
+            ["IdentityWorkspace:CloudRoleOnly"] = (scenario != "closed").ToString(),
+            ["IdentityWorkspace:CloudRoleId"] = cloud.Id,
+            ["IdentityWorkspace:CloudRoleRevision"] = "fixture-1",
+            ["Auth:CloudAdminSubject"] = scenario == "other" ? "another" : owner,
+            ["IdentityWorkspace:ActionChannelSecret"] = Secret,
+            [AccountAdmission.UnifiedConfigurationKey] = "true",
+            ["Auth:EmailLogin:AccountAdminEnabled"] = "true",
+            ["Auth:ApplicationGrants:AdminShell"] = "true",
+            [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = "true",
+            [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = "true",
+            [LoginSessionService.AccountSsoKey] = "true",
+            [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
+        }, userId: owner);
+        await fixture.EnableTotpAsync();
+        await fixture.RegisterClientAsync(PandaAuthAdminApi.ClientId, PandaAuthAdminApi.Scope, PandaAuthAdminApi.Audience, callback);
+        using var setup = fixture.Host.Services.CreateScope();
+        var users = setup.ServiceProvider.GetRequiredService<UserService>();
+        var actor = (await users.FindByIdAsync(fixture.UserId))!;
+        Assert.True((await setup.ServiceProvider.GetRequiredService<RoleService>().CreateAsync(cloud)).Succeeded);
+        if (scenario == "remove") Assert.True((await users.AddToRoleAsync(actor, "cloud-admin")).Succeeded);
+        var store = setup.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
+        Assert.NotNull(await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, true, 0, "bootstrap", default));
+        using var browser = fixture.Browser();
+        var credentials = await fixture.IssueAsync(browser, PandaAuthAdminApi.ClientId, "openid roles " + PandaAuthAdminApi.Scope,
+            callbackUri: callback, userName: "security-admin@example.test");
+        using var workspace = fixture.Browser();
+        workspace.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", credentials.GetProperty("access_token").GetString());
+        workspace.DefaultRequestHeaders.Add("X-Panda-Identity-Workspace", Secret);
+        var shell = new string('A', 64);
+        const string path = "/admin-api/hosted-actions";
+        var op = scenario == "remove" ? MfaOperations.CloudSelfRemove : MfaOperations.CloudSelfAdd;
+        Assert.False(MfaOperations.IsValid(op));
+        var request = new HostedAdminActionRequest(op, owner, null, shell, new string('b', 43));
+        async Task<HttpStatusCode> Prepare(HostedAdminActionRequest input)
+        {
+            using var response = await workspace.PostAsJsonAsync(path, input);
+            return response.StatusCode;
+        }
+        if (scenario == "closed" || scenario == "other")
+        {
+            Assert.Equal(scenario == "closed" ? HttpStatusCode.BadRequest : HttpStatusCode.Forbidden, await Prepare(request));
+            return;
+        }
+        Assert.Equal(HttpStatusCode.BadRequest, await Prepare(request with { TargetId = "other" }));
+        Assert.Equal(HttpStatusCode.BadRequest, await Prepare(request with { Roles = ["admin"] }));
+        Assert.Equal(HttpStatusCode.BadRequest, await Prepare(request with { Operation = MfaOperations.AdminUpdateRoles, Roles = [] }));
+        using var prepared = await workspace.PostAsJsonAsync(path, request);
+        Assert.Equal(HttpStatusCode.OK, prepared.StatusCode);
+        var ticket = (await prepared.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("ticket").GetString()!;
+        browser.DefaultRequestHeaders.Add("X-Panda-Admin-Action", ticket);
+        using var details = await browser.GetAsync("/account/security/admin-action/details");
+        Assert.Equal(HttpStatusCode.OK, details.StatusCode);
+        var view = await details.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(view.GetProperty("passwordRequired").GetBoolean());
+        Assert.Equal(op, view.GetProperty("operation").GetString());
+        browser.DefaultRequestHeaders.Add("RequestVerificationToken", view.GetProperty("csrf").GetString());
+        clock.Advance();
+        using var confirmed = await browser.PostAsJsonAsync("/account/security/admin-action/confirm",
+            new HostedAdminConfirmation(fixture.CurrentTotpCode(clock.GetUtcNow()), scenario == "password" ? "" : fixture.AdminPassword));
+        if (scenario == "password")
+        {
+            Assert.True((int)confirmed.StatusCode is >= 400 and < 500);
+            return;
+        }
+        Assert.Equal(HttpStatusCode.OK, confirmed.StatusCode);
+        var location = new Uri((await confirmed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("location").GetString()!);
+        var fragment = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(location.Fragment.TrimStart('#'));
+        var redemption = new HostedAdminRedemption(ticket, Guid.ParseExact(fragment["confirmation"].ToString(), "N"), shell);
+        async Task<HttpStatusCode> Redeem(HostedAdminRedemption input)
+        {
+            using var response = await workspace.PostAsJsonAsync(path + "/redeem", input);
+            return response.StatusCode;
+        }
+        Assert.Equal(HttpStatusCode.Forbidden, await Redeem(redemption with { ShellSession = new string('B', 64) }));
+        if (scenario == "stale")
+            setup.ServiceProvider.GetRequiredService<IConfiguration>()["IdentityWorkspace:CloudRoleRevision"] = "fixture-2";
+        if (scenario == "event")
+        {
+            await using var changed = fixture.Context();
+            var session = await changed.AccountBrowserSessions.SingleAsync();
+            session.MfaEventVersion++;
+            await changed.SaveChangesAsync();
+        }
+        var applied = scenario is not ("stale" or "event");
+        Assert.Equal(applied ? HttpStatusCode.OK : HttpStatusCode.Conflict, await Redeem(redemption));
+        var retry = await Redeem(redemption);
+        Assert.True(retry is HttpStatusCode.Conflict or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden);
+        await using var check = fixture.Context();
+        Assert.Equal(applied ? 1 : 0, await check.AdminAuditLogs.CountAsync(row =>
+            row.ActorUserId == owner && row.TargetId == owner && row.Action == AdminAuditAction.UserUpdateRoles));
+        Assert.Equal(applied ? 1 : 0, await check.SecurityEvents.CountAsync(row =>
+            row.UserId == owner && row.EventType == "user.roles_changed"));
+        var final = await (from ur in check.UserRoles join r in check.Roles on ur.RoleId equals r.Id
+                           where ur.UserId == owner orderby r.Name select r.Name).ToArrayAsync();
+        Assert.Equal(scenario == "add" ? new[] { "admin", "cloud-admin" } : new[] { "admin" }, final);
+    }
+
     private sealed class LoopbackPeer : IStartupFilter
     {
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>

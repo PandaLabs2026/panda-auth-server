@@ -38,6 +38,23 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
 
     [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme,
         Policy = AdminApiAuthorization.PolicyName)]
+    [HttpGet("~/admin-api/hosted-actions/cloud-role")]
+    public async Task<IActionResult> CloudStatus(CancellationToken ct)
+    {
+        Response.Headers.CacheControl = "no-store";
+        if (!tickets.AdmitHostedOperations(HttpContext)) return NotFound();
+        if (!tickets.CloudMode || !ApplicationGrantValidation.IdentityTicket(User) ||
+            User.FindFirstValue("sub") is not { } owner ||
+            User.FindAll(PandaAuthClaims.SsoSessionId).Select(c => c.Value).ToArray() is not [var login] ||
+            !Guid.TryParseExact(login, "N", out _)) return StatusCode(403);
+        var service = HttpContext.RequestServices.GetRequiredService<HostedCloudRole>();
+        if (await service.CurrentAsync(owner, login, ct) is not { } snapshot) return StatusCode(403);
+        var enabled = snapshot.Original.Contains("cloud-admin");
+        return Ok(new { enabled });
+    }
+
+    [Authorize(AuthenticationSchemes = OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme,
+        Policy = AdminApiAuthorization.PolicyName)]
     [HttpPost("~/admin-api/hosted-actions")]
     [RequestSizeLimit(8192)]
     public async Task<IActionResult> Prepare([FromBody] HostedAdminActionRequest? request, CancellationToken ct)
@@ -50,6 +67,12 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             var migration = HttpContext.RequestServices.GetRequiredService<SingleAdminMigration>();
             if (await migration.ReviewAsync(User, ct) is not { } digest) return StatusCode(403);
             action = action with { MigrationDigest = digest };
+        }
+        if (HostedCloudRole.IsOperation(action.Operation))
+        {
+            var service = HttpContext.RequestServices.GetRequiredService<HostedCloudRole>();
+            if (await service.ReviewAsync(action, ct) is not { } snapshot) return StatusCode(403);
+            action = action with { Cloud = snapshot };
         }
         var id = await challenges.CreateAsync(Prepared, action.Actor, [], TimeSpan.FromMinutes(5), ct);
         return Ok(new { ticket = tickets.Seal(action with { Id = id }) });
@@ -92,6 +115,9 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         var (issued, error) = action.Operation == MfaOperations.AdminMigrateOwnGrants
             ? await HttpContext.RequestServices.GetRequiredService<SingleAdminMigration>()
                 .ConfirmAsync(action, input.TotpCode, input.CurrentPassword ?? "", ct)
+            : action.Cloud is not null && action.GrantVersion is { } version
+            ? await grants.IssueCloudRoleAsync(action.Actor, action.Operation, action.GrantParameters!,
+                input.TotpCode, input.CurrentPassword ?? "", version, ct)
             : await grants.IssueAsync(action.Actor, action.Operation, action.TargetId,
                 action.GrantParameters, input.TotpCode, input.CurrentPassword, ct, action.GrantVersion);
         if (issued is null) return MfaOperationGrantGate.IssueError(error);
@@ -128,6 +154,12 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             var migration = HttpContext.RequestServices.GetRequiredService<SingleAdminMigration>();
             if (!await migration.ApplyAsync(User, grant, action.Id, ct)) return StatusCode(409);
             return Ok(new { actionId = action.Id, action.Operation, action.TargetId, migrated = true });
+        }
+        if (HostedCloudRole.IsOperation(action.Operation))
+        {
+            if (!await HttpContext.RequestServices.GetRequiredService<HostedCloudRole>()
+                .ApplyAsync(User, action, grant, ct)) return StatusCode(409);
+            return Ok(new { actionId = action.Id, action.Operation, action.TargetId, cloudRoleChanged = true });
         }
         return action.Operation == MfaOperations.AdminRotateSecret
             ? Ok(new { rotation = tickets.SealRotationGrant(action, grant), actionId = action.Id, action.Operation, action.TargetId })
@@ -237,6 +269,8 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         if (!browser.Succeeded || browser.Principal is null || tickets.Read(browser.Principal, values[0]) is not { } action
             || !await IsEligibleAdminAsync(action))
             return null;
+        if (HostedCloudRole.IsOperation(action.Operation) && !await HttpContext.RequestServices
+            .GetRequiredService<HostedCloudRole>().MatchesAsync(action, HttpContext.RequestAborted)) return null;
         HttpContext.User = browser.Principal;
         return action;
     }
