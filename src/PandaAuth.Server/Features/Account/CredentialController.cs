@@ -1,3 +1,4 @@
+using PandaAuth.Server.Infrastructure.Security.Mfa;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authorization;
@@ -20,6 +21,7 @@ public sealed class CredentialController(
     UserService userManager,
     LoginSessionService signInManager,
     LoginRateLimiter loginRateLimiter,
+    MfaService mfa,
     AccountVerificationService verification,
     IEmailSender emailSender,
     ITokenRevoker tokenRevoker,
@@ -346,6 +348,8 @@ public sealed class CredentialController(
         if (!user.EmailConfirmed) return CredentialPanelError(model, "email_unconfirmed", "请先确认当前邮箱。");
         var check = await signInManager.CheckPasswordSignInAsync(user, model.CurrentPassword, lockoutOnFailure: true);
         if (!check.Succeeded) return CredentialPanelError(model, "password_invalid", "当前密码不正确。");
+        if (await CheckCredentialFactorAsync(check.User!, model.TotpCode, model, cancellationToken) is { } denied)
+            return denied;
         var outcome = await verification.BeginEmailChangeAsync(check.User!.Id, model.NewEmail, cancellationToken);
         if (!outcome.Succeeded) return CredentialPanelError(model, "email_unavailable", "无法变更邮箱，请检查目标地址。");
         if (CredentialPanelRequest) return NoContent();
@@ -420,6 +424,19 @@ public sealed class CredentialController(
         => Request.Headers.TryGetValue("X-Panda-Account-Subject", out var values)
             && values.Count == 1 && string.Equals(values[0], userId, StringComparison.Ordinal);
 
+    private async Task<IActionResult?> CheckCredentialFactorAsync(
+        PandaUser user, string? code, object model, CancellationToken cancellationToken)
+    {
+        if (!await mfa.HasVerifiableFactorAsync(user.Id, cancellationToken)) return null;
+        using var ip = loginRateLimiter.AttemptMfaChallengeByIp(HttpContext.Connection.RemoteIpAddress?.ToString());
+        using var account = loginRateLimiter.AttemptMfaChallengeByUser(user.Id);
+        if (!ip.IsAcquired || !account.IsAcquired)
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { error = "rate_limited" });
+        if (code is not { Length: 6 } || !await mfa.VerifyAsync(user.Id, code, cancellationToken))
+            return CredentialPanelError(model, "totp_invalid", "请输入验证器中最新的动态码。");
+        return null;
+    }
+
     private IActionResult CredentialPanelError(object model, string code, string? message = null)
     {
         if (CredentialPanelRequest) return BadRequest(new { error = code });
@@ -465,6 +482,7 @@ public sealed class CredentialController(
         model = new ChangePasswordViewModel
         {
             CurrentPassword = model.CurrentPassword,
+            TotpCode = model.TotpCode,
             NewPassword = model.NewPassword,
             ReturnUrl = NormalizeLocalReturnUrl(model.ReturnUrl),
         };
@@ -494,6 +512,8 @@ public sealed class CredentialController(
         user = check.User!;
         if (!user.EmailConfirmed) return CredentialPanelError(model, "email_unconfirmed", "请先确认当前邮箱。");
 
+        if (await CheckCredentialFactorAsync(check.User!, model.TotpCode, model, cancellationToken) is { } denied)
+            return denied;
         // 泄露密码检测：通过当前密码核验后、写入前执行。
         var pwned = await pwnedPasswords.CheckAsync(model.NewPassword, cancellationToken);
         if (pwned.Rejected)

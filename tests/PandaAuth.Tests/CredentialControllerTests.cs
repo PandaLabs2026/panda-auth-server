@@ -76,6 +76,9 @@ public class CredentialControllerTests
         var pwned = new StubPwnedChecker();
         services.AddSingleton(pwned);
         services.AddSingleton<IPwnedPasswordChecker>(pwned);
+        services.AddSingleton(new TotpSecretProtector(TestGrants.TotpKey, "v1"));
+        services.AddScoped<TotpFactorService>();
+        services.AddScoped<MfaService>();
         services.AddScoped<AccountVerificationService>();
         services.AddScoped<SecurityEventWriter>();
         services.AddScoped<SessionSecurityService>();
@@ -86,6 +89,7 @@ public class CredentialControllerTests
             users,
             provider.GetRequiredService<LoginSessionService>(),
             provider.GetRequiredService<LoginRateLimiter>(),
+            provider.GetRequiredService<MfaService>(),
             provider.GetRequiredService<AccountVerificationService>(),
             provider.GetRequiredService<IEmailSender>(),
             provider.GetRequiredService<ITokenRevoker>(),
@@ -627,7 +631,15 @@ public class CredentialControllerTests
         using (var missingCsrf = await browser.SendAsync(PanelRequest(HttpMethod.Post, start, "CurrentPassword", fixture.AdminPassword)))
             Assert.Equal(HttpStatusCode.BadRequest, missingCsrf.StatusCode);
         Assert.Empty(sender.Messages);
-        using (var sent = await browser.SendAsync(PanelRequest(HttpMethod.Post, start, "CurrentPassword", fixture.AdminPassword, csrf)))
+        using (var missingCode = await browser.SendAsync(PanelRequest(HttpMethod.Post, start, "CurrentPassword", fixture.AdminPassword, csrf)))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, missingCode.StatusCode);
+            Assert.Equal("totp_invalid", (await missingCode.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString());
+        }
+        Assert.Empty(sender.Messages);
+        // Login consumed the current step. Use the next accepted step without resetting replay protection.
+        var freshCode = fixture.CurrentTotpCode(DateTimeOffset.UtcNow.AddSeconds(30));
+        using (var sent = await browser.SendAsync(PanelRequest(HttpMethod.Post, start, "CurrentPassword", fixture.AdminPassword, csrf, freshCode)))
             Assert.Equal(HttpStatusCode.NoContent, sent.StatusCode);
         var token = sender.TakeToken();
         using (var missingCsrf = await browser.SendAsync(PanelRequest(HttpMethod.Post, confirm, "Token", token)))
@@ -659,7 +671,7 @@ public class CredentialControllerTests
             Assert.Equal(email, claims.GetProperty("email").GetString());
         }
 
-        HttpRequestMessage PanelRequest(HttpMethod method, string path, string? field = null, string? value = null, string? csrfToken = null)
+        HttpRequestMessage PanelRequest(HttpMethod method, string path, string? field = null, string? value = null, string? csrfToken = null, string? totp = null)
         {
             var request = new HttpRequestMessage(method, path);
             request.Headers.Accept.ParseAdd("application/json");
@@ -667,7 +679,9 @@ public class CredentialControllerTests
             if (field is not null)
             {
                 request.Headers.Add("X-Panda-Account-Subject", fixture.UserId);
-                request.Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["NewEmail"] = email, [field] = value! });
+                var fields = new Dictionary<string, string> { ["NewEmail"] = email, [field] = value! };
+                if (totp is not null) fields["TotpCode"] = totp;
+                request.Content = new FormUrlEncodedContent(fields);
             }
             if (csrfToken is not null) request.Headers.Add("RequestVerificationToken", csrfToken);
             return request;
