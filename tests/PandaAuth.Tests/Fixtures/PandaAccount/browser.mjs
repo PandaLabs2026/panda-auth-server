@@ -36,6 +36,7 @@ const browser = spawn(chrome, [
 let socket;
 let sequence = 0;
 const network = [];
+const deviceWrites = [];
 const issuer = 'https://auth.pandacloud.cc';
 const origin = 'https://account.pandacloud.cc';
 
@@ -157,6 +158,9 @@ try {
     }
     if (item.method === 'Network.requestWillBeSent') {
       const url = new URL(item.params.request.url);
+      if (item.params.request.method === 'POST' && url.origin === origin &&
+          ['/me/api/devices/revoke', '/account/security/mfa/user/devices/revoke-others'].includes(url.pathname))
+        deviceWrites.push(url.pathname);
       if (item.params.type === 'Document') network.push(`${item.params.request.method} ${url.origin}${url.pathname} (${url.pathname.length + url.search.length} characters)`);
     }
     if (item.method === 'Network.loadingFailed' && item.params.type === 'Document')
@@ -433,7 +437,7 @@ async function deviceSessions() {
       await fill('input[name=password]', password);
       await clickLabel('Confirm sign-out');
       await rendered('Signed out of other devices.');
-      assert(!network.some(item => item.startsWith('POST ' + origin + '/me/api/devices/revoke')));
+      assert.deepEqual(deviceWrites, Array(2).fill('/account/security/mfa/user/devices/revoke-others'));
       await evaluate(`[...document.links].find(link => link.textContent.trim() === 'Return to account center' &&
         link.origin === location.origin && link.pathname === '/me/security').click()`);
       await rendered('Returned to the account center.');
@@ -445,6 +449,7 @@ async function deviceSessions() {
     await waitFor(() => evaluate('!document.body.innerText.includes("Sign out this session") && document.body.innerText.includes("Current session")'), 'only current session remains');
     assert.equal(await session(), 200);
     if (bulk) return;
+    assert.deepEqual(deviceWrites, ['/me/api/devices/revoke']);
     await runOtherBrowser('devices-middle');
   } else if (journeyMode === 'devices-middle') {
     await runOtherBrowser('devices-all');
