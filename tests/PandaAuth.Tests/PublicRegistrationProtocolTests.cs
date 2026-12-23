@@ -407,6 +407,14 @@ public sealed class PublicRegistrationProtocolTests
             return Task.CompletedTask;
         }
 
+        internal List<AccountNotice> AccountNotices { get; } = [];
+
+        public Task SendAccountNoticeAsync(string email, AccountNotice notice, Guid deliveryId, CancellationToken ct)
+        {
+            AccountNotices.Add(notice);
+            return Task.CompletedTask;
+        }
+
         internal int Notices { get; private set; }
         internal string? Previous { get; private set; }
 

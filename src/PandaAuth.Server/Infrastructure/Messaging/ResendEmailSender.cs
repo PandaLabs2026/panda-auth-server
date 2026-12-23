@@ -34,6 +34,22 @@ public sealed class ResendEmailSender(
         return $"{head}***{email[at..]}";
     }
 
+    public Task SendAccountNoticeAsync(string email, AccountNotice notice, Guid deliveryId, CancellationToken ct)
+    {
+        var action = notice switch
+        {
+            AccountNotice.PasswordChanged => "登录密码已修改",
+            AccountNotice.AuthenticatorChanged => "验证器设置已更改",
+            AccountNotice.RecoveryCodesGenerated => "已生成新的恢复码",
+            AccountNotice.RecoveryCodeUsed => "已使用恢复码验证身份",
+            AccountNotice.OtherDevicesSignedOut => "已退出其他设备",
+            _ => throw new ArgumentOutOfRangeException(nameof(notice)),
+        };
+        return SendCoreAsync(email, $"Panda Account · {action}",
+            $"<p>{action}。</p><p>如非本人操作，请立即打开 Panda Account，修改密码并检查登录设备。无法登录时请使用忘记密码。</p>",
+            ct, $"auth-notice:{deliveryId:N}");
+    }
+
     public async Task SendPasswordResetNoticeAsync(string email, CancellationToken ct)
     {
         var (subject, html) = EmailTemplates.PasswordResetNotice();

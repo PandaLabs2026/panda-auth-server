@@ -1,3 +1,4 @@
+using PandaAuth.Server.Infrastructure.Messaging;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authorization;
@@ -29,7 +30,8 @@ public sealed partial class MfaController(
     ILogger<MfaController> logger,
     LoginRateLimiter loginRateLimiter,
     MfaService? mfa = null,
-    SecurityEventWriter? securityEvents = null) : Controller
+    SecurityEventWriter? securityEvents = null,
+    AccountSecurityNotices? notices = null) : Controller
 {
     [AllowAnonymous]
     [HttpGet("user/reconfigure")]
@@ -151,6 +153,7 @@ public sealed partial class MfaController(
         try
         {
             var codes = await mfa.GenerateRecoveryCodesAsync(user.Id, User, cancellationToken);
+            if (notices is not null) await notices.SendAsync(user, AccountNotice.RecoveryCodesGenerated);
             return Json(codes);
         }
         catch (MfaPolicyException) { return Forbid(); }
@@ -193,6 +196,7 @@ public sealed partial class MfaController(
         if (!await mfa.ConfirmEnrollmentAsync(user.Id, User, request.FactorId, request.Code, cancellationToken))
             return BadRequest(new { error = "验证码错误或已过期。" });
         await sessions.MarkMfaAsync(HttpContext, MfaClaimTypes.Totp);
+        if (notices is not null) await notices.SendAsync(user, AccountNotice.AuthenticatorChanged);
         await RecordSecurityEventAsync("user.totp_enrolled", user.Id, MfaClaimTypes.Totp, null, cancellationToken);
         return Ok(new { status = "ok" });
     }
@@ -242,6 +246,7 @@ public sealed partial class MfaController(
         try
         {
             await mfa.RevokeFactorAsync(user.Id, request.FactorId, User, cancellationToken);
+            if (isTotp && notices is not null) await notices.SendAsync(user, AccountNotice.AuthenticatorChanged);
             await RecordSecurityEventAsync("user.mfa_factor_revoked", user.Id, null, new { factorId = request.FactorId }, cancellationToken);
             return Ok(new { status = "ok" });
         }
@@ -258,6 +263,7 @@ public sealed partial class MfaController(
         if (request is null) return BadRequest(new { error = "请求体缺失。" });
         if (!await mfa.ConsumeRecoveryCodeAsync(user.Id, request.Code, cancellationToken))
             return BadRequest(new { error = "恢复码无效或已使用。" });
+        if (notices is not null) await notices.SendAsync(user, AccountNotice.RecoveryCodeUsed);
         await sessions.MarkMfaAsync(HttpContext, MfaClaimTypes.RecoveryCode);
         await RecordSecurityEventAsync("user.recovery_code_used", user.Id, MfaClaimTypes.RecoveryCode, null, cancellationToken);
         return Ok(new { status = "ok" });

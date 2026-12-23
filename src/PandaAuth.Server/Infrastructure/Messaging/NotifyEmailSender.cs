@@ -45,6 +45,10 @@ public sealed class NotifyEmailSender : IEmailSender
         }
     }
 
+    public Task SendAccountNoticeAsync(string email, AccountNotice notice, Guid deliveryId, CancellationToken ct)
+        => SendTemplateAsync(email, AccountSecurityNotices.Key(notice), null, ct,
+            $"auth-notice:{deliveryId:N}", privateContact: true);
+
     public Task SendPasswordResetNoticeAsync(string email, CancellationToken ct) =>
         SendTemplateAsync(email, "password-reset-notice", null, ct);
 

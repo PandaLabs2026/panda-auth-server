@@ -6,6 +6,12 @@ namespace PandaAuth.Server.Infrastructure.Messaging;
 /// </summary>
 public sealed class DevEmailSender(ILogger<DevEmailSender> logger) : IEmailSender
 {
+    public Task SendAccountNoticeAsync(string email, AccountNotice notice, Guid deliveryId, CancellationToken ct)
+    {
+        logger.LogInformation("Isolated security notice {Notice}", notice);
+        return Task.CompletedTask;
+    }
+
     public Task SendPasswordResetNoticeAsync(string email, CancellationToken ct)
     {
         logger.LogWarning("[DevEmail] 密码重置通知投递（仅限非生产环境）email={Email}", email);
