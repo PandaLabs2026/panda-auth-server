@@ -34,12 +34,12 @@ public sealed class MfaService(
     private const int RecoveryCodeCount = 10;
 
     public async Task<TotpEnrollment> BeginEnrollmentAsync(
-        string userId, ClaimsPrincipal principal, CancellationToken cancellationToken)
+        string userId, ClaimsPrincipal principal, CancellationToken cancellationToken, bool firstPasswordVerified = false)
     {
         await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
         // Policy must observe a reset that committed while this request waited for the user.
         await AccountSecurityTransaction.LockUserAsync(db, userId, cancellationToken);
-        await RequireEnrollmentPolicyAsync(userId, principal, cancellationToken);
+        await RequireEnrollmentPolicyAsync(userId, principal, cancellationToken, firstPasswordVerified);
         var enrollment = await totpFactors.BeginEnrollmentAsync(userId, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return enrollment;
@@ -64,10 +64,11 @@ public sealed class MfaService(
     }
 
     public async Task<bool> ConfirmEnrollmentAsync(
-        string userId, ClaimsPrincipal principal, Guid factorId, string code, CancellationToken cancellationToken)
+        string userId, ClaimsPrincipal principal, Guid factorId, string code, CancellationToken cancellationToken, bool firstPasswordVerified = false)
     {
         await using var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken);
-        await RequireEnrollmentPolicyAsync(userId, principal, cancellationToken);
+        await AccountSecurityTransaction.LockUserAsync(db, userId, cancellationToken);
+        await RequireEnrollmentPolicyAsync(userId, principal, cancellationToken, firstPasswordVerified);
         var confirmed = await totpFactors.ConfirmAsync(userId, factorId, code, cancellationToken);
         if (!confirmed) return false;
         // TotpFactorService joins this transaction; factor replacement and legacy state
@@ -196,12 +197,21 @@ public sealed class MfaService(
         return totp;
     }
 
-    private async Task RequireEnrollmentPolicyAsync(string userId, ClaimsPrincipal principal, CancellationToken cancellationToken)
+    private async Task RequireEnrollmentPolicyAsync(string userId, ClaimsPrincipal principal, CancellationToken cancellationToken, bool firstPasswordVerified = false)
     {
         var user = await users.FindByIdAsync(userId) ?? throw new MfaPolicyException("User not found.");
         if (!user.EmailConfirmed) throw new MfaPolicyException("Email confirmation is required.");
         if (await TenantTotpPolicyService.IsDisabledForAsync(db, userId, cancellationToken))
             throw new MfaPolicyException("Tenant policy has disabled two-step verification.");
+        if (firstPasswordVerified)
+        {
+            // A binding-only password proof never updates the browser's general authentication time.
+            if (principal.FindFirstValue(ClaimTypes.NameIdentifier) != userId ||
+                await HasVerifiableFactorAsync(userId, cancellationToken) ||
+                await WasResetAfterAuthenticationAsync(userId, principal, cancellationToken))
+                throw new MfaPolicyException("Sign in again before enrollment.");
+            return;
+        }
         await RequireRecentAuthenticationAsync(userId, principal, cancellationToken);
     }
 
