@@ -149,7 +149,23 @@ public sealed class SsoSessionApiTests
         Assert.IsType<NotFoundResult>(await Revoke(entries[1].Selector));
         Assert.True(await service.IsRevokedAsync(partition, other, default));
         Assert.False(await service.IsRevokedAsync(partition, remaining, default));
-        Assert.IsType<NoContentResult>(await Revoke("others"));
+        Assert.IsType<ForbidResult>(await Revoke("others"));
+        var confirmed = entries.Skip(2).Select(entry => entry.Selector).ToArray();
+        Task<bool> Bulk(params string[] selectors) =>
+            service.RevokeConfirmedOthersAsync(owner.Id, current, selectors, default);
+        Assert.False(await Bulk());
+        Assert.False(await Bulk(entries[1].Selector, confirmed[1]));
+        Assert.False(await Bulk(confirmed[0], confirmed[0]));
+        Assert.False(await Bulk(confirmed[0], entries[0].Selector));
+        Assert.False(await service.RevokeConfirmedOthersAsync(owner.Id, outsider, confirmed, default));
+        var late = Add(owner);
+        await db.SaveChangesAsync();
+        Assert.False(await Bulk(confirmed));
+        foreach (var id in new[] { remaining, last, late })
+            Assert.False(await service.IsRevokedAsync(partition, id, default));
+        await service.RevokeAsync(partition, late, default);
+        Assert.True(await Bulk(confirmed[1], confirmed[0]));
+        Assert.False(await Bulk(confirmed));
         Assert.True(await service.IsRevokedAsync(partition, remaining, default));
         Assert.True(await service.IsRevokedAsync(partition, last, default));
         Assert.False(await service.IsRevokedAsync(partition, current, default));
