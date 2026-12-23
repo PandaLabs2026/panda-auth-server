@@ -169,7 +169,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
 
     [PostgresFact]
     public Task AccountDevicesRevokeOnlyTheOtherBrowser() =>
-        RunJointAsync(unified: true, emailOnly: true, devices: true);
+        RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, devices: true);
 
     [PostgresFact]
     public Task BusinessEditorSavesDraftsWithoutPublishing() =>

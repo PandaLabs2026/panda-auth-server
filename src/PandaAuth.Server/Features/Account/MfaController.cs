@@ -20,7 +20,7 @@ namespace PandaAuth.Server.Features.Account;
 /// </summary>
 [Authorize]
 [Route("~/account/mfa")]
-public sealed class MfaController(
+public sealed partial class MfaController(
     UserService users,
     TotpFactorService totpFactors,
     LoginSessionService sessions,

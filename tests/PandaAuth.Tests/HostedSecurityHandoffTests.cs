@@ -1,3 +1,10 @@
+using Microsoft.EntityFrameworkCore;
+using PandaAuth.Server.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Configuration;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.Account;
+using PandaAuth.Server.Features.SessionState;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.DataProtection;
@@ -15,6 +22,102 @@ namespace PandaAuth.Tests;
 
 public sealed class HostedSecurityHandoffTests
 {
+    [PostgresTheory]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, false, "expired")]
+    [InlineData(false, true, false, "changed")]
+    public async Task DeviceConfirmationIsBoundAndSingleUse(bool totp, bool correctPassword, bool correctCode,
+        string? invalidation = null)
+    {
+        await using var fixture = await SecurityProtocolFixture.CreateAsync();
+        if (totp) await fixture.EnableTotpAsync();
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [LoginSessionService.AccountSsoKey] = "true", [AccountAdmission.UnifiedConfigurationKey] = "true",
+            [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
+        }).Build();
+        var sid = Guid.NewGuid().ToString("N");
+        var peer = Guid.NewGuid().ToString("N");
+        var subject = fixture.UserId;
+        const string client = "fixture-account-web";
+        var hosted = new HostedSecurityHandoff(new EphemeralDataProtectionProvider(), Options.Create(new ProfileOptions
+        {
+            HostedSecurityClientId = client, HostedSecurityReturnUri = "https://fixture.example.test/me/security",
+        }));
+        var token = new ClaimsPrincipal(new ClaimsIdentity(
+            [new(OpenIddictConstants.Claims.Subject, subject), new(PandaAuthClaims.SsoSessionId, sid)], "fixture-bearer"));
+        token.SetPresenters(client);
+        var ticket = hosted.Issue(token, new string('a', 43))!.Ticket;
+        var cookies = new BrowserSessions(BrowserSubject(subject, sid), null);
+        await using var provider = new ServiceCollection().AddSingleton<IAuthenticationService>(cookies).BuildServiceProvider();
+        using var setup = fixture.Host.Services.CreateScope();
+        var directory = setup.ServiceProvider.GetRequiredService<SessionRevocationService>();
+        var user = (await setup.ServiceProvider.GetRequiredService<UserService>().FindByIdAsync(subject))!;
+        AccountBrowserSession Entry(string id) => new()
+        {
+            UserId = subject, SecurityVersion = AccountSecurityVersion.From(user),
+            SessionIdHash = SessionRevocationService.HashSessionId(PandaAuthSessionApi.SsoPartition, id),
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(1),
+        };
+        await directory.RecordAsync(Entry(sid), default);
+        await directory.RecordAsync(Entry(peer), default);
+        string[] expected = [SessionRevocationService.Describe(Entry(peer), sid).Selector];
+
+        async Task<IActionResult> Submit(MfaController.DeviceConfirmation body)
+        {
+            using var scope = fixture.Host.Services.CreateScope();
+            var services = scope.ServiceProvider;
+            var context = new DefaultHttpContext { RequestServices = provider };
+            context.Request.Path = PandaAuthProfileApi.HostedSecurityMfa + "/devices/revoke-others";
+            context.Request.Headers[PandaAuthProfileApi.HostedSecurityTicketHeader] = ticket;
+            IActionResult? result = null;
+            await hosted.BindBrowserAsync(context, async request =>
+            {
+                var controller = ActivatorUtilities.CreateInstance<MfaController>(services);
+                controller.ControllerContext = new ControllerContext { HttpContext = request };
+                result = await controller.ConfirmOtherDevices(body, services.GetRequiredService<MfaChallengeStore>(),
+                    services.GetRequiredService<SessionRevocationService>(), config, TimeProvider.System, default);
+            });
+            return result!;
+        }
+
+        var started = Assert.IsType<OkObjectResult>(await Submit(new() { ExpectedOthers = expected }));
+        var data = System.Text.Json.JsonSerializer.SerializeToElement(started.Value);
+        Assert.Equal(totp, data.GetProperty("totpRequired").GetBoolean());
+        var confirm = new MfaController.DeviceConfirmation
+        {
+            ExpectedOthers = expected, ChallengeId = data.GetProperty("challengeId").GetGuid(),
+            CurrentPassword = correctPassword ? fixture.AdminPassword : "wrong",
+            TotpCode = totp && correctCode ? fixture.CurrentTotpCode() : null,
+        };
+        if (invalidation == "expired")
+        {
+            var db = setup.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+            var past = DateTimeOffset.UtcNow.AddMinutes(-1);
+            Assert.Equal(1, await db.MfaChallenges.Where(c => c.Id == confirm.ChallengeId)
+                .ExecuteUpdateAsync(update => update.SetProperty(c => c.ExpiresAt, past)));
+        }
+        var late = Guid.NewGuid().ToString("N");
+        if (invalidation == "changed") await directory.RecordAsync(Entry(late), default);
+        var valid = correctPassword && (!totp || correctCode) && invalidation is null;
+        var result = await Submit(confirm);
+        if (invalidation is not null) Assert.IsType<ConflictResult>(result);
+        else if (valid) Assert.IsType<NoContentResult>(result);
+        else Assert.IsType<ForbidResult>(result);
+        if (invalidation == "changed")
+        {
+            Assert.False(await directory.IsRevokedAsync(PandaAuthSessionApi.SsoPartition, late, default));
+            await directory.RevokeAsync(PandaAuthSessionApi.SsoPartition, late, default);
+        }
+        Assert.IsType<ConflictResult>(await Submit(confirm));
+        Assert.Equal(valid, await directory.IsRevokedAsync(PandaAuthSessionApi.SsoPartition, peer, default));
+        Assert.False(await directory.IsRevokedAsync(PandaAuthSessionApi.SsoPartition, sid, default));
+    }
+
     [Fact]
     public async Task HostedSecurityRequiresTheRegisteredClientAndExactBrowserSession()
     {

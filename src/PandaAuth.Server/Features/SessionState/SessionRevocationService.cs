@@ -84,15 +84,39 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
 
     internal async Task<bool?> RevokeOthersAsync(string subject, string sid, string target, CancellationToken cancellationToken)
     {
+        // A machine request for one device must never expand into a live bulk selection.
+        if (target == PandaAuthSessionApi.AllOtherSessions) return null;
         var live = await LiveSessionsAsync(subject, sid, cancellationToken);
         if (live is null) return null;
-        var hashes = live.Where(s =>
+        var selected = live.SingleOrDefault(s =>
         {
             var entry = Describe(s, sid);
-            return !entry.Current && (target == PandaAuthSessionApi.AllOtherSessions || target == entry.Selector);
-        }).Select(s => s.SessionIdHash).ToArray();
-        if (hashes.Length == 0) return target == PandaAuthSessionApi.AllOtherSessions;
-        await RevokeHashesAsync(PandaAuthSessionApi.SsoPartition, hashes, cancellationToken);
+            return !entry.Current && target == entry.Selector;
+        });
+        if (selected is null) return false;
+        await RevokeHashesAsync(PandaAuthSessionApi.SsoPartition, [selected.SessionIdHash], cancellationToken);
+        return true;
+    }
+
+    // Only for the hosted reauthentication flow. Never trust a caller-supplied wildcard.
+    internal async Task<bool> RevokeConfirmedOthersAsync(string subject, string sid,
+        IReadOnlyCollection<string> expected, CancellationToken ct)
+    {
+        if (expected.Count == 0) return false;
+        var live = await LiveSessionsAsync(subject, sid, ct);
+        if (live is null || live.Count != expected.Count + 1) return false;
+        var selectors = expected.ToHashSet(StringComparer.Ordinal);
+        var hashes = new List<string>(expected.Count);
+        foreach (var session in live)
+        {
+            var entry = Describe(session, sid);
+            if (entry.Current) continue;
+            if (!selectors.Remove(entry.Selector)) return false;
+            hashes.Add(session.SessionIdHash);
+        }
+        if (selectors.Count != 0) return false;
+        // One PostgreSQL write for exactly the matched hashes, even if another login races the write.
+        await RevokeHashesAsync(PandaAuthSessionApi.SsoPartition, hashes.ToArray(), ct);
         return true;
     }
 
