@@ -152,7 +152,7 @@ public sealed class LoginMfaChallengeController(
     /// <summary>断言失败后重绘挑战页；因子可用性按当前实际状态重查，避免把不存在的因子入口展示给用户。</summary>
     private async Task<IActionResult> ChallengeViewAsync(string userId, string? returnUrl, string? message = null)
     {
-        if (message is not null) ModelState.AddModelError(string.Empty, message);
+        if (message is not null) ModelState.AddModelError(string.Empty, new AccountPageText(Request).T(message));
         return View("Index", await ChallengeModelAsync(userId, returnUrl, HttpContext.RequestAborted));
     }
 

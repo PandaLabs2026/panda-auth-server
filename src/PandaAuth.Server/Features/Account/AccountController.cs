@@ -251,7 +251,7 @@ public sealed class AccountController(
 
         IActionResult ViewWithError(string message, int? statusCode = null)
         {
-            ModelState.AddModelError(string.Empty, message);
+            ModelState.AddModelError(string.Empty, new AccountPageText(Request).T(message));
             if (statusCode == StatusCodes.Status429TooManyRequests) Response.Headers["Retry-After"] = "60";
             var result = View(nameof(Login), model);
             result.StatusCode = statusCode;

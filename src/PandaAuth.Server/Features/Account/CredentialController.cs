@@ -442,7 +442,7 @@ public sealed class CredentialController(
     private IActionResult CredentialPanelError(object model, string code, string? message = null)
     {
         if (CredentialPanelRequest) return BadRequest(new { error = code });
-        if (message is not null) ModelState.AddModelError(string.Empty, message);
+        if (message is not null) ModelState.AddModelError(string.Empty, new AccountPageText(Request).T(message));
 
         return model switch
         {
@@ -577,7 +577,7 @@ public sealed class CredentialController(
     /// </summary>
     private IActionResult ViewWithError(object model, string message)
     {
-        ModelState.AddModelError(string.Empty, message);
+        ModelState.AddModelError(string.Empty, new AccountPageText(Request).T(message));
         return View(model);
     }
 
