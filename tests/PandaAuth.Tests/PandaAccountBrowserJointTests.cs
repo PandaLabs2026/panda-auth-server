@@ -154,6 +154,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, migration: true);
 
     [PostgresFact]
+    public Task AccountDevicesMenuLogoutRequiresExplicitLogin() =>
+        RunJointAsync(unified: true, emailOnly: true, devices: true, publicJourney: "devices-menu");
+
+    [PostgresFact]
     public Task AccountDevicesRevokeOnlyTheOtherBrowser() =>
         RunJointAsync(unified: true, emailOnly: true, devices: true);
 
@@ -828,7 +832,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     port.ToString(System.Globalization.CultureInfo.InvariantCulture), certificatePin,
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
-                    devices ? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
+                    devices ? publicJourney ?? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
                     publicJourney is "pending-user" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
