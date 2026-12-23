@@ -122,7 +122,7 @@ public sealed class AccountVerificationService(
     }
 
     public async Task<AccountVerificationResult> BeginEmailChangeAsync(
-        string userId, string newEmail, CancellationToken cancellationToken = default)
+        string userId, string newEmail, CancellationToken cancellationToken = default, bool totpVerified = false)
     {
         var user = await users.FindByIdAsync(userId);
         if (user is null || user.Status != UserStatus.Active)
@@ -140,19 +140,33 @@ public sealed class AccountVerificationService(
                 cancellationToken))
             return AccountVerificationResult.Fail(AccountVerificationError.DuplicateEmail);
 
-        if (await IsEmailIssuanceLimitedAsync(
-                user.Id, AccountVerificationPurpose.EmailChange, normalizedTarget, cancellationToken))
-            return AccountVerificationResult.Success();
+        string token;
+        var currentToken = totpVerified ? null : NewToken();
+        await using (var transaction = await AccountSecurityTransaction.BeginAsync(db, cancellationToken))
+        {
+            await AccountSecurityTransaction.LockUserAsync(db, userId, cancellationToken);
+            if (string.IsNullOrWhiteSpace(user.Email) || normalizedTarget == user.NormalizedEmail ||
+                totpVerified != await HasAuthenticatorAsync(userId, cancellationToken))
+                return AccountVerificationResult.Fail(AccountVerificationError.InvalidTarget);
 
-        var (_, token) = await IssueEmailVerificationAsync(
-            user, AccountVerificationPurpose.EmailChange, newEmail, cancellationToken);
+            // The current mailbox receives a proof even when the requested destination changes.
+            if (await IsEmailIssuanceLimitedAsync(user.Id, AccountVerificationPurpose.EmailChange,
+                    totpVerified ? normalizedTarget : null, cancellationToken))
+                return AccountVerificationResult.Fail(AccountVerificationError.TooManyAttempts);
+
+            (_, token) = await IssueEmailVerificationAsync(
+                user, AccountVerificationPurpose.EmailChange, newEmail, cancellationToken, currentToken);
+            await transaction.CommitAsync(cancellationToken);
+        }
+        if (currentToken is not null)
+            await emailSender.SendCurrentEmailProofAsync(user.Email, currentToken, cancellationToken);
         await emailSender.SendEmailChangeConfirmationAsync(newEmail.Trim(), token, cancellationToken);
         return AccountVerificationResult.Success();
     }
 
     public async Task<AccountVerificationResult> ConsumeEmailChangeAsync(
         string userId, string newEmail, string token, CancellationToken cancellationToken = default,
-        Func<string, CancellationToken, Task>? beforeCommit = null)
+        Func<string, CancellationToken, Task>? beforeCommit = null, string? currentToken = null)
     {
         var user = await users.FindByIdAsync(userId);
         if (user is null || user.Status != UserStatus.Active || !user.EmailConfirmed)
@@ -164,7 +178,9 @@ public sealed class AccountVerificationService(
             return AccountVerificationResult.Fail(AccountVerificationError.InvalidOrExpiredToken);
         var candidate = await FindEmailVerificationAsync(
             user.Id, AccountVerificationPurpose.EmailChange, normalizedTarget, cancellationToken);
-        return await ConsumeEmailChangeProofAsync(user, candidate, newEmail, token, beforeCommit, cancellationToken);
+        var enrolled = await HasAuthenticatorAsync(userId, cancellationToken);
+        var proof = ChangeProof(token, enrolled ? null : currentToken ?? string.Empty);
+        return await ConsumeEmailChangeProofAsync(user, candidate, newEmail, proof, beforeCommit, cancellationToken);
     }
 
     internal async Task<AccountVerificationResult> BeginAssistedEmailRecoveryAsync(
@@ -452,11 +468,19 @@ public sealed class AccountVerificationService(
         return users.ReplacePasswordAsync(user, password);
     }
 
+    private Task<bool> HasAuthenticatorAsync(string userId, CancellationToken cancellationToken) =>
+        db.TotpFactors.AnyAsync(x => x.UserId == userId && x.RevokedAt == null && x.ConfirmedAt != null, cancellationToken);
+
+    // A single stamp-bound record consumes both proofs atomically. Reject pre-upgrade single-mail proofs.
+    internal static string ChangeProof(string token, string? currentToken) =>
+        currentToken is null ? $"totp:{token}" : $"dual:{currentToken.Length}:{currentToken}:{token}";
+
     private async Task<(Guid Id, string Token)> IssueEmailVerificationAsync(
         PandaUser user,
         AccountVerificationPurpose purpose,
         string target,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? currentToken = null)
     {
         var token = NewToken();
         var now = clock.GetUtcNow();
@@ -473,7 +497,8 @@ public sealed class AccountVerificationService(
             Purpose = purpose,
             SubjectId = user.Id,
             NormalizedTarget = normalizedTarget,
-            TokenHash = ProofHash(token, user.SecurityStamp),
+            TokenHash = ProofHash(purpose == AccountVerificationPurpose.EmailChange
+                ? ChangeProof(token, currentToken) : token, user.SecurityStamp),
             CreatedAt = now,
             ExpiresAt = now.AddMinutes(TokenTtlMinutes),
         };
@@ -483,13 +508,13 @@ public sealed class AccountVerificationService(
     }
 
     private async Task<bool> IsEmailIssuanceLimitedAsync(
-        string subjectId, AccountVerificationPurpose purpose, string normalizedTarget,
+        string subjectId, AccountVerificationPurpose purpose, string? normalizedTarget,
         CancellationToken cancellationToken)
     {
         var now = clock.GetUtcNow();
         var query = db.EmailVerifications.Where(item =>
             item.SubjectId == subjectId && item.Purpose == purpose &&
-            item.NormalizedTarget == normalizedTarget);
+            (normalizedTarget == null || item.NormalizedTarget == normalizedTarget));
         return await query.AnyAsync(item => item.CreatedAt > now.AddMinutes(-1), cancellationToken)
             || await query.CountAsync(item => item.CreatedAt > now.AddHours(-1), cancellationToken) >= 5;
     }

@@ -12,7 +12,7 @@ namespace PandaAuth.Tests;
 
 public class AccountVerificationServiceTests
 {
-    private sealed class FakeTimeProvider : TimeProvider
+    internal sealed class FakeTimeProvider : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = DateTimeOffset.Parse("2026-09-21T09:00:00Z");
         public override DateTimeOffset GetUtcNow() => Now;
@@ -398,8 +398,13 @@ public class AccountVerificationServiceTests
 
         Assert.True((await service.BeginEmailChangeAsync(user.Id, "new@example.com")).Succeeded);
         Assert.Equal("user@example.com", (await users.FindByIdAsync(user.Id))!.Email);
+        var current = host.Email.TakeToken();
         var token = host.Email.TakeToken();
-        Assert.True((await service.ConsumeEmailChangeAsync(user.Id, "new@example.com", token)).Succeeded);
+        Assert.NotEqual(current, token);
+        Assert.False((await service.ConsumeEmailChangeAsync(user.Id, "new@example.com", token)).Succeeded);
+        Assert.False((await service.ConsumeEmailChangeAsync(user.Id, "new@example.com", current, currentToken: token)).Succeeded);
+        Assert.Equal("user@example.com", (await users.FindByIdAsync(user.Id))!.Email);
+        Assert.True((await service.ConsumeEmailChangeAsync(user.Id, "new@example.com", token, currentToken: current)).Succeeded);
         Assert.Equal("new@example.com", (await users.FindByIdAsync(user.Id))!.Email);
     }
 
@@ -414,11 +419,14 @@ public class AccountVerificationServiceTests
         await service.BeginPasswordResetAsync("user@example.com");
         var reset = host.Email.TakeToken();
         await service.BeginEmailChangeAsync(user.Id, "new@example.com");
+        var originalProof = host.Email.TakeToken();
         Assert.True((await service.ConsumeEmailChangeAsync(
-            user.Id, "new@example.com", host.Email.TakeToken())).Succeeded);
+            user.Id, "new@example.com", host.Email.TakeToken(), currentToken: originalProof)).Succeeded);
+        host.Time.Now = host.Time.Now.AddMinutes(2);
         await service.BeginEmailChangeAsync(user.Id, "user@example.com");
+        var replacementProof = host.Email.TakeToken();
         Assert.True((await service.ConsumeEmailChangeAsync(
-            user.Id, "user@example.com", host.Email.TakeToken())).Succeeded);
+            user.Id, "user@example.com", host.Email.TakeToken(), currentToken: replacementProof)).Succeeded);
 
         var outcome = await service.ConsumePasswordResetAsync(
             "user@example.com", reset, "NewStrong!Pass456");
@@ -492,10 +500,11 @@ public class AccountVerificationServiceTests
         using var scope = host.Provider.CreateScope();
         var service = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
         await service.BeginEmailChangeAsync(user.Id, "taken@example.com");
+        var current = host.Email.TakeToken();
         var token = host.Email.TakeToken();
         await SeedUserAsync(host.Provider, "taken@example.com");
 
-        var rejected = await service.ConsumeEmailChangeAsync(user.Id, "taken@example.com", token);
+        var rejected = await service.ConsumeEmailChangeAsync(user.Id, "taken@example.com", token, currentToken: current);
         Assert.Equal(AccountVerificationError.DuplicateEmail, rejected.Error);
         await scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>().SaveChangesAsync();
         using var read = host.Provider.CreateScope();
@@ -512,13 +521,19 @@ public class AccountVerificationServiceTests
         using var scope = host.Provider.CreateScope();
         var service = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
         await service.BeginEmailChangeAsync(user.Id, "first@example.com");
+        var firstCurrent = host.Email.TakeToken();
         var first = host.Email.TakeToken();
+        var throttled = await service.BeginEmailChangeAsync(user.Id, "another@example.com");
+        Assert.Equal(AccountVerificationError.TooManyAttempts, throttled.Error);
+        Assert.Empty(host.Email.Messages);
         host.Time.Now = host.Time.Now.AddMinutes(2);
         await service.BeginEmailChangeAsync(user.Id, "second@example.com");
+        var secondCurrent = host.Email.TakeToken();
         var second = host.Email.TakeToken();
 
-        Assert.True((await service.ConsumeEmailChangeAsync(user.Id, "second@example.com", second)).Succeeded);
-        Assert.False((await service.ConsumeEmailChangeAsync(user.Id, "first@example.com", first)).Succeeded);
+        Assert.False((await service.ConsumeEmailChangeAsync(user.Id, "second@example.com", second, currentToken: firstCurrent)).Succeeded);
+        Assert.True((await service.ConsumeEmailChangeAsync(user.Id, "second@example.com", second, currentToken: secondCurrent)).Succeeded);
+        Assert.False((await service.ConsumeEmailChangeAsync(user.Id, "first@example.com", first, currentToken: firstCurrent)).Succeeded);
     }
 
     [Theory]
@@ -543,7 +558,8 @@ public class AccountVerificationServiceTests
         using var scope = host.Provider.CreateScope();
         var service = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
         await service.BeginEmailChangeAsync(user.Id, " new@example.com ");
+        var currentProof = host.Email.TakeToken();
         Assert.True((await service.ConsumeEmailChangeAsync(
-            user.Id, " new@example.com ", host.Email.TakeToken())).Succeeded);
+            user.Id, " new@example.com ", host.Email.TakeToken(), currentToken: currentProof)).Succeeded);
     }
 }

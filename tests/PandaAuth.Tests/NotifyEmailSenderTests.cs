@@ -242,12 +242,13 @@ public sealed class NotifyEmailSenderTests
             await sender.SendEmailChangeConfirmationAsync("person@example.test", "tok-2", CancellationToken.None);
             await sender.SendPasswordResetTokenAsync("person@example.test", "tok-3", CancellationToken.None);
 
-            Assert.Equal(3, captures.Count);
+            await sender.SendCurrentEmailProofAsync("person@example.test", "tok-4", CancellationToken.None);
+            Assert.Equal(4, captures.Count);
             Assert.All(captures, item => Assert.Equal("/v1/messages", item.Path));
             Assert.Equal(
-                new[] { "email-confirmation", "email-change", "password-reset-token" },
+                new[] { "email-confirmation", "email-change", "password-reset-token", "email-change-current" },
                 captures.Select(item => item.Key));
-            Assert.Equal(new[] { "tok-1", "tok-2", "tok-3" }, captures.Select(item => item.Token));
+            Assert.Equal(new[] { "tok-1", "tok-2", "tok-3", "tok-4" }, captures.Select(item => item.Token));
         }
         finally
         {

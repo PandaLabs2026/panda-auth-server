@@ -9,6 +9,12 @@ public static class EmailTemplates
         TokenMessage("确认邮箱", "你正在确认 PandaAuth 账号邮箱。", token)
     );
 
+    public static (string Subject, string Html) CurrentEmailProof(string token) =>
+    (
+        "确认更换 Panda Account 登录邮箱",
+        TokenMessage("验证当前邮箱", "请将令牌填入换邮页面的“当前邮箱验证令牌”。若非本人操作，请勿确认或分享令牌。", token)
+    );
+
     public static (string Subject, string Html) EmailChange(string token) =>
     (
         "确认你的 PandaAuth 新邮箱",

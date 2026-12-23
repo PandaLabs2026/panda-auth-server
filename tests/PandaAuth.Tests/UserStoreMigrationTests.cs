@@ -374,12 +374,14 @@ public class UserStoreMigrationTests
         using var provider = fixture.Services(includeAccountVerification: true);
         var user = await CreateUserAsync(provider, "rollback-email@example.com");
         var token = "rollback-email-token";
+        const string current = "rollback-current";
+        var proof = AccountVerificationService.ChangeProof(token, current);
         setup.EmailVerifications.Add(new EmailVerification
         {
             Purpose = AccountVerificationPurpose.EmailChange,
             SubjectId = user.Id,
             NormalizedTarget = "TAKEN-EMAIL@EXAMPLE.COM",
-            TokenHash = VerificationHasher.TokenHash($"{token}:{user.SecurityStamp}"),
+            TokenHash = VerificationHasher.TokenHash($"{proof}:{user.SecurityStamp}"),
             CreatedAt = DateTimeOffset.UtcNow,
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(AccountVerificationService.TokenTtlMinutes),
         });
@@ -390,7 +392,7 @@ public class UserStoreMigrationTests
         var service = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
 
         var rejected = await service.ConsumeEmailChangeAsync(
-            user.Id, "taken-email@example.com", token);
+            user.Id, "taken-email@example.com", token, currentToken: current);
         Assert.Equal(AccountVerificationError.DuplicateEmail, rejected.Error);
 
         await using (var remove = fixture.Context())
@@ -400,7 +402,7 @@ public class UserStoreMigrationTests
         }
 
         var retried = await service.ConsumeEmailChangeAsync(
-            user.Id, "taken-email@example.com", token);
+            user.Id, "taken-email@example.com", token, currentToken: current);
         Assert.True(retried.Succeeded);
     }
 

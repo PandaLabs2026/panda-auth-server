@@ -358,11 +358,13 @@ public class CredentialControllerTests
             ReturnUrl = "/me",
         }, CancellationToken.None);
         Assert.IsType<RedirectToActionResult>(begin);
+        var current = sender.TakeToken();
         var token = sender.TakeToken();
 
         var consume = await controller.ConfirmEmailChange(new ConfirmEmailChangeViewModel
         {
             NewEmail = "new@example.com",
+            CurrentToken = current,
             Token = token,
             ReturnUrl = "/me",
         }, CancellationToken.None);
@@ -691,14 +693,16 @@ public class CredentialControllerTests
     [PostgresFact]
     public async Task PublicEmailChangeUsesPublicSessionAndPreservesSubject()
     {
+        var current = string.Empty;
         const string oldEmail = "public-current@example.test";
         const string newEmail = "public-new@example.test";
         const string password = "Public!CurrentPassword123";
         const string start = "/account/public/change-email";
         const string confirm = "/account/public/confirm-email-change";
         var sender = new StubEmailSender();
+        var clock = new AccountVerificationServiceTests.FakeTimeProvider { Now = DateTimeOffset.UtcNow };
         await using var fixture = await SecurityProtocolFixture.CreateAsync(
-            services => services.AddSingleton<IEmailSender>(sender),
+            services => services.AddSingleton<IEmailSender>(sender).AddSingleton<TimeProvider>(clock),
             new Dictionary<string, string> { ["Auth:EmailLogin:PublicEnabled"] = "true" });
         using var scope = fixture.Host.Services.CreateScope();
         var users = scope.ServiceProvider.GetRequiredService<UserService>();
@@ -725,6 +729,7 @@ public class CredentialControllerTests
             Assert.Equal(HttpStatusCode.BadRequest, absentCsrf.StatusCode);
         using (var initiated = await browser.SendAsync(Request(HttpMethod.Post, start, "CurrentPassword", password, csrf)))
             Assert.Equal(HttpStatusCode.NoContent, initiated.StatusCode);
+        current = sender.TakeToken();
         var proof = sender.TakeToken();
         Assert.Equal(oldEmail, (await users.FindByIdAsync(account.Id))!.Email);
         using (var wrongSubject = Request(HttpMethod.Post, confirm, "Token", proof, csrf))
@@ -756,6 +761,7 @@ public class CredentialControllerTests
         var form = await profilePage.Content.ReadAsStringAsync();
         Assert.Contains("https://account.pandacloud.cc/me/profile", form);
         const string nextEmail = "changed-again@example.test";
+        clock.Now = clock.Now.AddMinutes(2);
         using var challenge = await fresh.PostAsync(start, PublicRegistrationProtocolTests.Form(
             ("NewEmail", nextEmail), ("CurrentPassword", password), ("TargetSubject", account.Id),
             ("FromProfile", PublicRegistrationProtocolTests.Field(form, "FromProfile")),
@@ -764,7 +770,7 @@ public class CredentialControllerTests
         Assert.Contains("https://account.pandacloud.cc/me/profile", confirmation);
         Assert.Equal(newEmail, (await users.FindByIdAsync(account.Id))!.Email);
         using var done = await fresh.PostAsync(confirm, PublicRegistrationProtocolTests.Form(
-            ("NewEmail", nextEmail), ("Token", sender.TakeToken()), ("TargetSubject", account.Id),
+            ("NewEmail", nextEmail), ("CurrentToken", sender.TakeToken()), ("Token", sender.TakeToken()), ("TargetSubject", account.Id),
             ("FromProfile", PublicRegistrationProtocolTests.Field(confirmation, "FromProfile")),
             ("__RequestVerificationToken", PublicRegistrationProtocolTests.Field(confirmation, "__RequestVerificationToken"))));
         Assert.Contains("returnUrl=%2Fme%2Fprofile", await done.Content.ReadAsStringAsync());
@@ -790,7 +796,9 @@ public class CredentialControllerTests
             if (method == HttpMethod.Post)
             {
                 request.Headers.Add("X-Panda-Account-Subject", account.Id);
-                request.Content = PublicRegistrationProtocolTests.Form(("NewEmail", newEmail), (field!, value!));
+                request.Content = field == "Token"
+                    ? PublicRegistrationProtocolTests.Form(("NewEmail", newEmail), (field, value!), ("CurrentToken", current))
+                    : PublicRegistrationProtocolTests.Form(("NewEmail", newEmail), (field!, value!));
             }
             if (csrf is not null) request.Headers.Add("RequestVerificationToken", csrf);
             return request;
@@ -821,10 +829,11 @@ public class CredentialControllerTests
             CurrentPassword = "Passw0rd!1234",
         }, cancellationToken);
         Assert.IsType<NoContentResult>(begin);
+        var current = sender.TakeToken();
         var token = sender.TakeToken();
         Assert.Equal("panel@example.com", (await users.FindByIdAsync(user.Id))!.Email);
 
-        var verification = new ConfirmEmailChangeViewModel { NewEmail = "new@example.com", Token = token };
+        var verification = new ConfirmEmailChangeViewModel { NewEmail = "new@example.com", CurrentToken = current, Token = token };
         controller.Request.Headers["X-Panda-Account-Subject"] = "other-session";
         var wrongSession = await controller.ConfirmEmailChange(verification, cancellationToken);
         Assert.Equal(409, Assert.IsType<ObjectResult>(wrongSession).StatusCode);

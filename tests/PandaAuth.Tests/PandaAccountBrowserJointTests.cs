@@ -542,7 +542,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 };
             if (host == (publicJourney is not null ? loginHost : "auth.pandacloud.cc") && context.Request.Path == "/__fixture/mail")
             {
-                await context.Response.WriteAsJsonAsync(new { proof = mail.Proof, address = mail.Address, notices = mail.Notices, previous = mail.Previous });
+                await context.Response.WriteAsJsonAsync(new { currentProof = mail.CurrentProof, currentAddress = mail.CurrentAddress, proof = mail.Proof, address = mail.Address, notices = mail.Notices, previous = mail.Previous });
                 return;
             }
             if (host == loginHost && context.Request.Path == "/__fixture/operator")

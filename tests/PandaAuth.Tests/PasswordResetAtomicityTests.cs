@@ -115,7 +115,7 @@ public sealed class PasswordResetAtomicityTests
         {
             var verification = request.ServiceProvider.GetRequiredService<AccountVerificationService>();
             await Assert.ThrowsAsync<InjectedRevocationFailure>(() => verification.ConsumeEmailChangeAsync(
-                fixture.UserId, newEmail, mail.Token!, beforeCommit: (_, _) => throw new InjectedRevocationFailure()));
+                fixture.UserId, newEmail, mail.Token!, currentToken: mail.CurrentToken, beforeCommit: (_, _) => throw new InjectedRevocationFailure()));
         }
 
         await using (var db = fixture.Context())
@@ -128,7 +128,7 @@ public sealed class PasswordResetAtomicityTests
 
         using var retry = fixture.Host.Services.CreateScope();
         var service = retry.ServiceProvider.GetRequiredService<AccountVerificationService>();
-        Assert.True((await service.ConsumeEmailChangeAsync(fixture.UserId, newEmail, mail.Token!)).Succeeded);
+        Assert.True((await service.ConsumeEmailChangeAsync(fixture.UserId, newEmail, mail.Token!, currentToken: mail.CurrentToken)).Succeeded);
         var updated = await retry.ServiceProvider.GetRequiredService<UserService>().FindByIdAsync(fixture.UserId);
         Assert.Equal(newEmail, updated!.Email);
         Assert.NotEqual(originalStamp, updated.SecurityStamp);
@@ -146,6 +146,12 @@ public sealed class PasswordResetAtomicityTests
     {
         public bool FailNotice { get; init; }
         public string? Token { get; private set; }
+        public string? CurrentToken { get; private set; }
+        public Task SendCurrentEmailProofAsync(string email, string token, CancellationToken ct)
+        {
+            CurrentToken = token;
+            return Task.CompletedTask;
+        }
         public Task SendAsync(string email, string subject, string htmlBody, CancellationToken cancellationToken)
         {
             Token = Assert.Single(Regex.Matches(htmlBody, "[A-Za-z0-9_-]{43}").Select(match => match.Value));

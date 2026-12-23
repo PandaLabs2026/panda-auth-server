@@ -90,6 +90,7 @@ public sealed class ChangeEmailViewModel
 
 public sealed class ConfirmEmailChangeViewModel
 {
+    public string? CurrentToken { get; init; }
     public bool FromProfile { get; init; }
 
     [Required]
