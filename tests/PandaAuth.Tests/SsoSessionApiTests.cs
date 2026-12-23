@@ -99,6 +99,54 @@ public sealed class SsoSessionApiTests
     }
 
     [PostgresFact]
+    public async Task CleanupRemovesExpiredDeviceDetailsInBatchesAndKeepsLiveSession()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var owner = new PandaUser();
+        db.Users.Add(owner);
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        AccountBrowserSession Session(int minutes) => new()
+        {
+            UserId = owner.Id, SecurityVersion = AccountSecurityVersion.From(owner),
+            SessionIdHash = SessionRevocationService.HashSessionId(PandaAuthSessionApi.SsoPartition, Guid.NewGuid().ToString("N")),
+            ExpiresAt = now.AddMinutes(minutes), FirstSignedInAt = now.AddDays(-1),
+            LastValidatedAt = now.AddHours(-12), SystemCategory = SessionSystem.Android,
+            BrowserCategory = SessionBrowser.Firefox,
+        };
+        var live = Session(60);
+        db.AccountBrowserSessions.Add(live);
+        db.AccountBrowserSessions.AddRange(Enumerable.Range(-500, 501).Select(Session));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        // Each start runs one real cleanup pass before the hourly wait.
+        async Task RunPass(int remaining)
+        {
+            using var worker = ActivatorUtilities.CreateInstance<SessionRevocationCleanupService>(fixture.Services);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await worker.StartAsync(default);
+            try
+            {
+                while (await db.AccountBrowserSessions.CountAsync(timeout.Token) > remaining)
+                    await Task.Delay(50, timeout.Token);
+            }
+            finally { await worker.StopAsync(default); }
+            Assert.Equal(remaining, await db.AccountBrowserSessions.CountAsync());
+        }
+        await RunPass(2);
+        Assert.True(await db.AccountBrowserSessions.AnyAsync(s => s.ExpiresAt == now));
+        await RunPass(1);
+        var saved = await db.AccountBrowserSessions.SingleAsync();
+        Assert.Equal(live.SessionIdHash, saved.SessionIdHash);
+        Assert.Equal(live.FirstSignedInAt, saved.FirstSignedInAt);
+        Assert.Equal(live.LastValidatedAt, saved.LastValidatedAt);
+        Assert.Equal(live.SystemCategory, saved.SystemCategory);
+        Assert.Equal(live.BrowserCategory, saved.BrowserCategory);
+    }
+
+    [PostgresFact]
     public async Task SessionDetailsRespectOwnerAndSurviveRollbackAsUnknown()
     {
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
