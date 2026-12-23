@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Features.SessionState;
 
 namespace PandaAuth.Tests;
 
@@ -16,6 +17,8 @@ internal sealed class AuthQualityPostgresFixture : IAsyncDisposable
     {
         this.connection = connection;
         var services = new ServiceCollection().AddLogging();
+        services.AddSingleton(TimeProvider.System);
+        services.AddScoped<SessionRevocationService>();
         services.AddDbContext<PandaAuthDbContext>(options =>
         {
             options.UseNpgsql(connection).UseOpenIddict();
