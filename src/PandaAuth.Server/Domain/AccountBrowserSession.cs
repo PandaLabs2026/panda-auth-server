@@ -1,3 +1,5 @@
+using PandaAuth.Shared;
+
 namespace PandaAuth.Server.Domain;
 
 // A row alone never grants access or replaces authentication.
@@ -10,5 +12,9 @@ public sealed class AccountBrowserSession
     public long? MfaVerifiedAt { get; set; }
     public long? MfaEventVersion { get; set; }
     public long? PlatformVersion { get; init; }
+    public DateTimeOffset? FirstSignedInAt { get; init; }
+    public DateTimeOffset? LastValidatedAt { get; set; }
+    public SessionSystem? SystemCategory { get; init; }
+    public SessionBrowser? BrowserCategory { get; init; }
     public DateTimeOffset ExpiresAt { get; set; }
 }

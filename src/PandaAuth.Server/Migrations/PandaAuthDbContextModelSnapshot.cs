@@ -236,7 +236,16 @@ namespace PandaAuth.Server.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<int?>("BrowserCategory")
+                        .HasColumnType("integer");
+
                     b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("FirstSignedInAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("LastValidatedAt")
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<long?>("MfaEventVersion")
@@ -255,6 +264,9 @@ namespace PandaAuth.Server.Migrations
                         .IsRequired()
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
+
+                    b.Property<int?>("SystemCategory")
+                        .HasColumnType("integer");
 
                     b.Property<string>("UserId")
                         .IsRequired()

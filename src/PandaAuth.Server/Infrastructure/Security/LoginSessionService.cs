@@ -215,10 +215,15 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         await context.SignInAsync(scheme, new ClaimsPrincipal(identity), ticket.Properties);
     }
 
+    internal const string DeviceDetailsKey = "Auth:SessionState:DeviceDetailsEnabled";
+
     private static Task RecordSessionAsync(HttpContext context, ClaimsPrincipal principal,
         string scheme, DateTimeOffset expires, bool signedIn = false)
     {
         if (!principal.HasClaim(BaseSession, "true")) return Task.CompletedTask;
+        var capture = signedIn && context.RequestServices.GetService<IConfiguration>()?.GetValue<bool>(DeviceDetailsKey) == true;
+        var categories = capture ? BrowserCategories.Read(context.Request.Headers.UserAgent.ToString()) : default;
+        DateTimeOffset? now = capture ? context.RequestServices.GetRequiredService<TimeProvider>().GetUtcNow() : null;
         var session = new AccountBrowserSession
         {
             SessionIdHash = SessionRevocationService.HashSessionId(PandaAuthSessionApi.SsoPartition,
@@ -227,6 +232,8 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             SecurityVersion = principal.FindFirstValue(PandaAuthClaims.SecurityVersion)!,
             PlatformVersion = scheme == Scheme ? long.Parse(principal.FindFirstValue(
                 AccountAdmission.PlatformAccessVersionClaim)!, System.Globalization.CultureInfo.InvariantCulture) : null,
+            FirstSignedInAt = now, LastValidatedAt = now,
+            SystemCategory = categories.System, BrowserCategory = categories.Browser,
             ExpiresAt = expires
         };
         // Sliding cookie renewal must never replay an older authentication event.
@@ -282,6 +289,10 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
             await context.HttpContext.SignOutAsync(context.Scheme.Name);
             return;
         }
+
+        if (revocations is not null && principal.HasClaim(BaseSession, "true") &&
+            configuration?.GetValue<bool>(DeviceDetailsKey) == true)
+            await revocations.RecordValidationAsync(ids[0].Value, user.Id, context.HttpContext.RequestAborted);
 
         // Mirror the cookie handler's default sliding renewal, only after validation.
         if (principal.HasClaim(BaseSession, "true") && context.Options.SlidingExpiration &&
