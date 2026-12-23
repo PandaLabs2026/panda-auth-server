@@ -66,7 +66,7 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
             await registration.CompleteAsync(transaction.Id, challenge, form.Proof, form.Password, ct) is not { } account)
         {
             ModelState.Clear();
-            ModelState.AddModelError(string.Empty, "无法完成注册。请检查验证码和密码，或返回登录。");
+            ModelState.AddModelError(string.Empty, new AccountPageText(Request).T("无法完成注册。请检查验证码和密码，或返回登录。"));
             return Page(transaction, new PublicRegistrationForm { Intent = form.Intent, Challenge = challenge });
         }
 

@@ -170,6 +170,9 @@ try {
   });
   await command('Network.enable');
   if (hostedSecurity) await command('Page.enable');
+  if (registerSecurity || recoveryPeer) await command('Network.setExtraHTTPHeaders', {
+    headers: { 'Accept-Language': chinese ? 'zh-CN,en;q=0.5' : 'en-US,zh;q=0.5' },
+  });
   const localeKey = hostedSecurity || deviceJourney ? 'panda.me.lang' : 'i18n-locale';
   await command('Page.addScriptToEvaluateOnNewDocument', {
     source: `localStorage.setItem(${JSON.stringify(localeKey)}, "${chinese ? 'zh-CN' : 'en'}")`,
@@ -1181,6 +1184,8 @@ async function recoverPassword(subject) {
   await navigate('/me/login?continue=1&returnUrl=%2Fme%2Fsecurity');
   const link = 'a[href^="/forgot-password?"]';
   await visible(link);
+  assert.equal(await evaluate('document.documentElement.lang'), 'en');
+  await rendered('Forgot password?');
   await evaluate(`document.querySelector(${JSON.stringify(link)}).click()`);
   await visible('input[name=Email]');
   assert.equal(await evaluate('location.origin + location.pathname'), origin + '/forgot-password');
@@ -1188,6 +1193,7 @@ async function recoverPassword(subject) {
   await submit('input[name=Email]');
   await visible('input[name=Token]');
   assert.equal(await evaluate('location.origin + location.pathname'), origin + '/account/public/reset-password');
+  await rendered('Recovery code from your email');
   const proof = await evaluate('fetch("/__fixture/mail").then(r => r.json()).then(m => m.proof)');
   assert(proof, 'Missing password reset proof');
   const next = registrationPassword + 'Reset9';
@@ -1196,7 +1202,7 @@ async function recoverPassword(subject) {
     await fill('input[name=NewPassword]', next);
     await submit('input[name=Token]');
     if (token !== proof) {
-      await rendered('令牌错误、已使用或已过期。');
+      await rendered('The code is invalid, already used or expired.');
       assert.equal(await session(), 200);
     }
   }
@@ -1204,7 +1210,7 @@ async function recoverPassword(subject) {
   assert.equal(await evaluate('location.origin + location.pathname'), origin + '/login');
   assert.equal(await session(), 401);
   await login(registrationEmail, registrationPassword);
-  await rendered('邮箱或密码错误。');
+  await rendered('Incorrect email or password.');
   assert.equal(await session(), 401);
   await login(registrationEmail, next);
   await waitFor(() => evaluate(`location.pathname === '/me/security' && !location.hash &&
@@ -1324,9 +1330,14 @@ async function credentials(subject) {
 async function registerAccount(authority) {
   await navigate('/me/login');
   await submit('form[action="/me/register"]');
+  if (registerSecurity) {
+    await rendered(chinese ? '发送验证码' : 'Send verification code');
+    assert.equal(await evaluate('document.documentElement.lang'), chinese ? 'zh-CN' : 'en');
+  }
   await fill('input[name=Email]', registrationEmail);
   await submit('input[name=Email]');
   await visible('input[name=Proof]');
+  if (registerSecurity) await rendered(chinese ? '邮箱验证码' : 'Email verification code');
   const proof = await evaluate('fetch("/__fixture/mail").then(response => response.json()).then(value => value.proof)');
   assert(proof, 'Synthetic mail sink did not receive a registration confirmation');
   await fill('input[name=Proof]', proof);

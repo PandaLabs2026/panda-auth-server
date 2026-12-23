@@ -1,11 +1,12 @@
 @{
     // Presentation only. The issuer, login audience and callback come from the authorization transaction.
+    var copy = ViewData["EntryText"] as AccountPageText;
     var accountPage = BrowserLogin.IsAccount(Context.Request);
     var accountBrand = accountPage || ViewData["AccountConfirmation"] is true;
     var publicName = accountBrand ? "Panda Account" : ViewData["PublicIdentityName"] as string;
 }
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="@(copy?.Language ?? "zh-CN")">
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -76,7 +77,7 @@
                 <strong>@publicName</strong>
             }
         </div>
-        <h1 id="identity-title" tabindex="-1">@ViewData["Title"]</h1>
+        <h1 id="identity-title" tabindex="-1">@(copy is not null && ViewData["Title"] is string title ? copy.T(title) : ViewData["Title"])</h1>
         @RenderBody()
         @if (publicName is null)
         {

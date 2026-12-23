@@ -1,3 +1,4 @@
+using PandaAuth.Server.Features.Account;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -74,17 +75,6 @@ public sealed class NotifyEmailSender : IEmailSender
         SendTemplateAsync(email, "profile-contact-verification", TokenVariables(token), ct,
             $"auth-profile-contact:{deliveryId:N}", privateContact: true);
 
-    // Account sends the active UI language. Do not forward raw request values to Notify.
-    private string TemplateLocale()
-    {
-        var languages = _context?.HttpContext?.Request.GetTypedHeaders().AcceptLanguage;
-        var preferred = languages?.Where(item => item.Quality is null or > 0)
-            .OrderByDescending(item => item.Quality ?? 1)
-            .Select(item => item.Value.ToString().Split('-')[0].ToLowerInvariant())
-            .FirstOrDefault(language => language is "en" or "zh");
-        return preferred == "en" ? "en" : "zh-CN";
-    }
-
     private Task SendTemplateAsync(
         string email,
         string templateKey,
@@ -96,7 +86,7 @@ public sealed class NotifyEmailSender : IEmailSender
             tenantId = _options.NotifyTenantId,
             product = "panda-auth",
             templateKey,
-            locale = TemplateLocale(),
+            locale = AccountPageText.PreferredLocale(_context?.HttpContext?.Request),
             to = email,
             variables = variables ?? new Dictionary<string, string>(StringComparer.Ordinal),
             idempotencyKey = deliveryKey ?? BuildIdempotencyKey(email, templateKey, ""),

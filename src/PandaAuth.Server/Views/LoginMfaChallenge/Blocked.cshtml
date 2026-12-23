@@ -1,10 +1,12 @@
 @model PandaAuth.Server.Features.Account.LoginMfaChallengeViewModel
 @{
+    var copy = new AccountPageText(Context.Request);
+    ViewData["EntryText"] = copy;
     ViewData["Title"] = "安全验证";
 }
 
 <div id="login-mfa-challenge">
-    <p class="error" role="alert" tabindex="-1" autofocus>无法完成安全验证：账号没有任何可用的验证方式（Passkey 已退役，且无未使用的恢复码）。</p>
-    <p class="footnote">请联系管理员重置两步验证，重置后重新登录并绑定 TOTP 验证器。</p>
-    <p class="footnote"><a href="@BrowserLogin.PathFor(Context.Request)">返回登录</a></p>
+    <p class="error" role="alert" tabindex="-1" autofocus>@copy.T("无法完成安全验证：账号没有任何可用的验证方式（Passkey 已退役，且无未使用的恢复码）。")</p>
+    <p class="footnote">@copy.T("请联系管理员重置两步验证，重置后重新登录并绑定 TOTP 验证器。")</p>
+    <p class="footnote"><a href="@BrowserLogin.PathFor(Context.Request)">@copy.T("返回登录")</a></p>
 </div>
