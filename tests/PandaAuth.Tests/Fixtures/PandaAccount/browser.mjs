@@ -426,6 +426,22 @@ async function deviceSessions() {
       button => button.textContent.trim() === 'Sign out this session').length === ${bulk ? 2 : 1}`), 'other devices listed');
     await clickLabel(bulk ? 'Sign out other devices' : 'Sign out this session');
     await clickLabel('Confirm sign-out');
+    if (bulk) {
+      await visible('input[name=password]');
+      assert.equal(await evaluate('location.origin + location.pathname'), origin + '/me/hosted-security');
+      assert.equal(await evaluate('location.hash'), '');
+      await fill('input[name=password]', password);
+      await clickLabel('Confirm sign-out');
+      await rendered('Signed out of other devices.');
+      assert(!network.some(item => item.startsWith('POST ' + origin + '/me/api/devices/revoke')));
+      await evaluate(`[...document.links].find(link => link.textContent.trim() === 'Return to account center' &&
+        link.origin === location.origin && link.pathname === '/me/security').click()`);
+      await rendered('Returned to the account center.');
+      assert.equal(await evaluate('location.hash'), '');
+      const { cookies } = await command('Network.getCookies', { urls: [origin + '/'] });
+      assert(!cookies.some(cookie => cookie.name === '__Host-PandaSecurityHandoff'));
+      await navigate('/me/devices');
+    }
     await waitFor(() => evaluate('!document.body.innerText.includes("Sign out this session") && document.body.innerText.includes("Current session")'), 'only current session remains');
     assert.equal(await session(), 200);
     if (bulk) return;

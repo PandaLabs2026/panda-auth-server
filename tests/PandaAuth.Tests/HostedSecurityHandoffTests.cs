@@ -1,3 +1,5 @@
+using Microsoft.EntityFrameworkCore;
+using PandaAuth.Server.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using PandaAuth.Server.Domain;
@@ -26,7 +28,10 @@ public sealed class HostedSecurityHandoffTests
     [InlineData(false, false, false)]
     [InlineData(true, true, false)]
     [InlineData(true, false, true)]
-    public async Task DeviceConfirmationIsBoundAndSingleUse(bool totp, bool correctPassword, bool correctCode)
+    [InlineData(false, true, false, "expired")]
+    [InlineData(false, true, false, "changed")]
+    public async Task DeviceConfirmationIsBoundAndSingleUse(bool totp, bool correctPassword, bool correctCode,
+        string? invalidation = null)
     {
         await using var fixture = await SecurityProtocolFixture.CreateAsync();
         if (totp) await fixture.EnableTotpAsync();
@@ -89,10 +94,25 @@ public sealed class HostedSecurityHandoffTests
             CurrentPassword = correctPassword ? fixture.AdminPassword : "wrong",
             TotpCode = totp && correctCode ? fixture.CurrentTotpCode() : null,
         };
-        var valid = correctPassword && (!totp || correctCode);
+        if (invalidation == "expired")
+        {
+            var db = setup.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+            var past = DateTimeOffset.UtcNow.AddMinutes(-1);
+            Assert.Equal(1, await db.MfaChallenges.Where(c => c.Id == confirm.ChallengeId)
+                .ExecuteUpdateAsync(update => update.SetProperty(c => c.ExpiresAt, past)));
+        }
+        var late = Guid.NewGuid().ToString("N");
+        if (invalidation == "changed") await directory.RecordAsync(Entry(late), default);
+        var valid = correctPassword && (!totp || correctCode) && invalidation is null;
         var result = await Submit(confirm);
-        if (valid) Assert.IsType<NoContentResult>(result);
+        if (invalidation is not null) Assert.IsType<ConflictResult>(result);
+        else if (valid) Assert.IsType<NoContentResult>(result);
         else Assert.IsType<ForbidResult>(result);
+        if (invalidation == "changed")
+        {
+            Assert.False(await directory.IsRevokedAsync(PandaAuthSessionApi.SsoPartition, late, default));
+            await directory.RevokeAsync(PandaAuthSessionApi.SsoPartition, late, default);
+        }
         Assert.IsType<ConflictResult>(await Submit(confirm));
         Assert.Equal(valid, await directory.IsRevokedAsync(PandaAuthSessionApi.SsoPartition, peer, default));
         Assert.False(await directory.IsRevokedAsync(PandaAuthSessionApi.SsoPartition, sid, default));
