@@ -22,8 +22,20 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     public async Task<IResult> CsrfAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
     {
         var binding = await ActiveAsync(context, identity);
+        if (settings.CloudRoleOnly)
+        {
+            if (binding.Binding is null) return Results.StatusCode(binding.Status);
+            using var response = await SendAsync(context, HttpMethod.Get, PreparePath + "/cloud-role", identity);
+            if (response.StatusCode != HttpStatusCode.OK) return BackendStatus(response);
+            var status = await ReadAsync<CloudStatus>(response.Content, context.RequestAborted);
+            if (status?.Enabled is not bool assigned) return Results.StatusCode(503);
+            var confirmed = await ActiveAsync(context, identity);
+            if (confirmed.Binding != binding.Binding) return Results.StatusCode(403);
+            return Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken,
+                settings.CloudRoleOnly, cloudAssigned = assigned });
+        }
         return binding.Binding is null ? Results.StatusCode(binding.Status)
-            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly, settings.GrantActionsOnly, settings.SingleAdminMigration, settings.InlineRoles, settings.EmailActivationUsers });
+            : Results.Ok(new { csrf = csrf.GetAndStoreTokens(context).RequestToken, settings.GrantMigrationOnly, settings.GrantActionsOnly, settings.SingleAdminMigration, settings.InlineRoles, settings.EmailActivationUsers, settings.CloudRoleOnly });
     }
 
     public async Task<IResult> CreateUserAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
@@ -96,6 +108,22 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
             new { operationId, ShellSession = binding.Session });
         return response.StatusCode == HttpStatusCode.OK
             ? Results.Ok(new { auditReference = operationId }) : BackendStatus(response);
+    }
+
+    private const string CloudAdd = "admin.cloud.self-add";
+    private const string CloudRemove = "admin.cloud.self-remove";
+
+    public async Task<IResult> PrepareCloudRoleAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
+    {
+        if (!settings.CloudRoleOnly || !await ValidPostAsync(context, csrf)) return Results.StatusCode(403);
+        var current = await ActiveAsync(context, identity);
+        if (current.Binding is not { } binding) return Results.StatusCode(current.Status);
+        var command = await ReadAsync<JsonElement>(context.Request, context.RequestAborted);
+        if (command.ValueKind != JsonValueKind.Object || command.EnumerateObject().Count() != 1 ||
+            !command.TryGetProperty("enabled", out var enabled) ||
+            enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return Results.BadRequest();
+        return await BeginAsync(context, identity, binding, enabled.GetBoolean() ? CloudAdd : CloudRemove,
+            binding.Subject, null);
     }
 
     public async Task<IResult> PrepareGrantAsync(HttpContext context, AuthenticateResult identity, IAntiforgery csrf)
@@ -178,6 +206,8 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
             || prepared is null || prepared.State != state)
             return Results.Conflict();
 
+        var cloud = prepared.Operation is CloudAdd or CloudRemove;
+        if (settings.CloudRoleOnly != cloud || cloud && prepared.TargetId != binding.Subject) return Results.StatusCode(403);
         if (settings.GrantsOnly != (prepared.Operation is SetGrant or MigrateOwn) ||
             settings.SingleAdminMigration != (prepared.Operation == MigrateOwn) ||
             prepared.Operation == MigrateOwn && prepared.TargetId != binding.Subject) return Results.StatusCode(403);
@@ -188,6 +218,16 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         if (redeemed is null || redeemed.ActionId == Guid.Empty || redeemed.Operation != prepared.Operation
             || redeemed.TargetId != prepared.TargetId)
             return Results.StatusCode(503);
+
+        // This operation has already committed and revoked the caller. Return only its receipt.
+        // There is no follow-up write, credential or new authorization in this branch.
+        if (cloud)
+        {
+            if (!redeemed.CloudRoleChanged || redeemed.GrantId != Guid.Empty || redeemed.Roles is not null ||
+                redeemed.Change is not null || redeemed.Rotation is not null || redeemed.Migrated)
+                return Results.StatusCode(503);
+            return Results.Ok(new { auditReference = redeemed.ActionId, cloudRoleChanged = true });
+        }
 
         var confirmed = await ActiveAsync(context, identity);
         if (confirmed.Binding is null) return Results.StatusCode(confirmed.Status);
@@ -248,7 +288,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         if (body is not null) request.Content = JsonContent.Create(body);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", identity.Properties!.GetTokenValue("access_token"));
         if (grant is { } grantId) request.Headers.Add("X-Panda-Mfa-Grant", grantId.ToString("N"));
-        else if (method == HttpMethod.Post) request.Headers.Add("X-Panda-Identity-Workspace", settings.ActionChannelSecret!);
+        else if (method == HttpMethod.Post || path == PreparePath + "/cloud-role") request.Headers.Add("X-Panda-Identity-Workspace", settings.ActionChannelSecret!);
         try
         {
             using var client = clients.CreateClient("auth-admin");
@@ -281,6 +321,7 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     private static bool IsUrlCharacter(char value) => char.IsAsciiLetterOrDigit(value) || value is '-' or '_';
     internal static (Type, string) PendingKey(string instance) => (typeof(HostedIdentityActions), instance);
     private static bool ValidTarget(string target) => target.Length is > 0 and <= 450 && target.All(IsUrlCharacter);
+    private sealed record CloudStatus(bool? Enabled);
     private sealed record RoleDetail(string Id, string[] Roles);
     private sealed record RoleChange(string TargetId, string[] Roles, bool DeferHosted = false);
     private sealed record RotationRequest(string TargetId);
@@ -289,5 +330,5 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     private sealed record Pending(string State, string Ticket, string Operation, string TargetId, string[]? Roles, AdminApplicationChange? Change);
     private sealed record Prepared(string Ticket);
     private sealed record ConfirmationReturn(string State, Guid Confirmation);
-    private sealed record Redeemed(Guid GrantId, Guid ActionId, string Operation, string TargetId, string[]? Roles, string? Rotation, AdminApplicationChange? Change, bool Migrated = false);
+    private sealed record Redeemed(Guid GrantId, Guid ActionId, string Operation, string TargetId, string[]? Roles, string? Rotation, AdminApplicationChange? Change, bool Migrated = false, bool CloudRoleChanged = false);
 }

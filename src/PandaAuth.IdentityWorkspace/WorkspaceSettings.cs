@@ -2,7 +2,7 @@ namespace PandaAuth.IdentityWorkspace;
 
 internal sealed record WorkspaceSettings(Uri PublicOrigin, Uri Issuer, Uri ShellOrigin, Uri AuthApiOrigin,
     string ShellSecret, string ClientSecret, string KeyDirectory, string? ActionChannelSecret, bool GrantMigrationOnly = false,
-    bool GrantActionsOnly = false, bool SingleAdminMigration = false, bool InlineRoles = false, bool EmailActivationUsers = false)
+    bool GrantActionsOnly = false, bool SingleAdminMigration = false, bool InlineRoles = false, bool EmailActivationUsers = false, bool CloudRoleOnly = false)
 {
     internal bool GrantsOnly => GrantMigrationOnly || GrantActionsOnly;
 
@@ -36,8 +36,11 @@ internal sealed record WorkspaceSettings(Uri PublicOrigin, Uri Issuer, Uri Shell
         var emailActivationUsers = config.GetValue<bool>("IdentityWorkspace:EmailActivationUsers");
         if (emailActivationUsers && (actionSecret is null || migration || actions || inlineRoles))
             throw new InvalidOperationException("Pending-user creation needs a dedicated action mode.");
+        var cloud = config.GetValue<bool>("IdentityWorkspace:CloudRoleOnly");
+        if (cloud && (actionSecret is null || migration || actions || single || inlineRoles || emailActivationUsers))
+            throw new InvalidOperationException("Cloud self role changes require a dedicated action mode.");
         return new(origin, issuer, shell, api, shellSecret, clientSecret, keys, actionSecret, migration, actions, single,
-            !migration && !actions && inlineRoles, emailActivationUsers);
+            !migration && !actions && inlineRoles, emailActivationUsers, cloud);
     }
 
     private static Uri Origin(string value, bool loopback = false)

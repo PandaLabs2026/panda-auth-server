@@ -14,6 +14,8 @@ public static class MfaOperations
     // ---- 管理域（Admin API）----
     public const string AdminUpdateTenantApplicationAdmin = "admin.tenant.update-application-admin";
     public const string AdminUpdateTenantTotp = "admin.tenant.update-totp";
+    internal const string CloudSelfAdd = "admin.cloud.self-add";
+    internal const string CloudSelfRemove = "admin.cloud.self-remove";
     internal const string AdminMigrateOwnGrants = "admin.users.migrate-approved-grants";
     public const string AdminSetApplicationGrant = "admin.users.set-application-grant";
     public const string AdminSetPlatformAccess = "admin.users.set-platform-access";
@@ -46,7 +48,7 @@ public static class MfaOperations
     /// <summary>特敏感操作：权限提升与自身 MFA/恢复方式变更，签发时须再核验操作者当前密码。</summary>
     private static readonly HashSet<string> PasswordRequiredOperations =
     [
-        AdminRecoverEmail, AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminSetPlatformAccess, AdminSetApplicationGrant, AdminMigrateOwnGrants, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
+        AdminRecoverEmail, AdminUpdateTenantTotp, AdminUpdateTenantApplicationAdmin, AdminSetPlatformAccess, AdminSetApplicationGrant, AdminMigrateOwnGrants, CloudSelfAdd, CloudSelfRemove, AdminUpdateRoles, AdminAddUserClaim, AdminRemoveUserClaim, AdminAddRoleClaim, AdminRemoveRoleClaim,
         SelfTotpEnroll, SelfRevokeFactor, SelfRecoveryCodes,
     ];
 
@@ -122,6 +124,15 @@ public sealed class MfaOperationGrantService(
 
         return await IssueCoreAsync(operatorId, operation, targetId, parameters, totpCode, currentPassword,
             cancellationToken, applicationVersion);
+    }
+
+    internal Task<(MfaGrantIssued? Issued, MfaGrantIssueError Error)> IssueCloudRoleAsync(
+        string owner, string operation, IReadOnlyDictionary<string, string?> parameters, string totpCode,
+        string password, string version, CancellationToken ct)
+    {
+        if (operation is not (MfaOperations.CloudSelfAdd or MfaOperations.CloudSelfRemove))
+            throw new ArgumentOutOfRangeException(nameof(operation));
+        return IssueCoreAsync(owner, operation, owner, parameters, totpCode, password, ct, version);
     }
 
     internal Task<(MfaGrantIssued? Issued, MfaGrantIssueError Error)> IssueMigrationAsync(

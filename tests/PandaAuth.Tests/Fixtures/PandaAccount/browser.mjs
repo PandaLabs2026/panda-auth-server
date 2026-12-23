@@ -15,7 +15,8 @@ const productJourney = ['exit-account', 'exit-oasis', 'exit-bamboo'].includes(jo
 const deviceJourney = ['devices', 'devices-menu', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
 const chinese = journeyMode === 'public-security-zh';
 const inlineRoles = ['roles-inline', 'roles-expired', 'roles-defer'].includes(journeyMode);
-const publicRoles = inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
+const selfCloud = journeyMode === 'self-cloud';
+const publicRoles = selfCloud || inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
 const orderRead = ['orders-identity', 'orders-business'].includes(journeyMode);
 const dualAdmission = orderRead || ['dual-identity', 'dual-business'].includes(journeyMode);
 const identityJourney = dualAdmission || publicRoles || ['pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
@@ -734,7 +735,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   const made = journeyMode === 'made-grant';
   const identityGrant = journeyMode === 'identity-grant';
   const grantLabel = identityGrant ? '授予身份管理' : single ? '核对并迁移本人权限' : made ? '授予PandaMade 管理台' : cloud ? '授予云控制台' : '授予业务运营';
-  const loginOrigin = emailOnly && journeyMode !== 'roles-issuer' ? origin : issuer;
+  const loginOrigin = emailOnly && !selfCloud && journeyMode !== 'roles-issuer' ? origin : issuer;
   const personalFirst = journeyMode === 'personal-first';
   const switchAccount = emailOnly && journeyMode === 'identity-admin';
   const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
@@ -875,44 +876,52 @@ async function identityAdmin(users = '/admin/identity/users') {
     for (const attempt of attempts) {
       const adding = attempt !== 'remove';
       const target = `[...document.querySelectorAll('tr')].find(x => x.innerText.includes('browser-role-target@example.test'))`;
-      await waitFor(() => evaluate(`(() => {
-        const button = [...(${target}?.querySelectorAll('button') ?? [])].find(x => x.textContent === '变更角色');
-        if (!button) return false;
-        button.click(); return true;
-      })()`), 'open public account roles');
-      await visible('input[type=checkbox]');
-      const reader = `[...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'reader')?.querySelector('input')`;
-      assert.equal(await evaluate(`${reader}?.checked`), !adding);
-      await evaluate(`${reader}.click()`);
-      if (journeyMode === 'roles-defer') {
-        await evaluate(`[...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'admin').querySelector('input').click()`);
-        await clickLabel('核对角色变更');
-        await rendered('此操作需要在 auth.pandacloud.cc');
-        assert.equal(await evaluate('location.origin'), origin);
-        assert.equal(await evaluate("document.body.innerText.includes('确认角色变更')"), false);
-        if (attempt === 'cancel') {
-          await clickLabel('取消');
-          await waitFor(() => evaluate("!document.querySelector('#role-editor-title')"), 'cancel hosted preview');
-          continue;
-        }
-      } else if (inlineRoles) {
-        await clickLabel('核对角色变更');
-        if (attempt === 'expired') {
-          await rendered('验证后请重新选择角色');
+      if (selfCloud) {
+        const label = adding ? '核对授予本人云控制台角色' : '核对撤销本人云控制台角色';
+        await rendered(label);
+        assert.equal(await evaluate("document.body.innerText.includes('变更角色')"), false);
+        assert.equal(await evaluate("fetch('/admin/api/identity/actions/user-roles', {method:'POST'}).then(r => r.status)"), 404);
+        await clickLabel(label);
+      } else {
+        await waitFor(() => evaluate(`(() => {
+          const button = [...(${target}?.querySelectorAll('button') ?? [])].find(x => x.textContent === '变更角色');
+          if (!button) return false;
+          button.click(); return true;
+        })()`), 'open public account roles');
+        await visible('input[type=checkbox]');
+        const reader = `[...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'reader')?.querySelector('input')`;
+        assert.equal(await evaluate(`${reader}?.checked`), !adding);
+        await evaluate(`${reader}.click()`);
+        if (journeyMode === 'roles-defer') {
+          await evaluate(`[...document.querySelectorAll('label')].find(x => x.textContent.trim() === 'admin').querySelector('input').click()`);
+          await clickLabel('核对角色变更');
+          await rendered('此操作需要在 auth.pandacloud.cc');
+          assert.equal(await evaluate('location.origin'), origin);
           assert.equal(await evaluate("document.body.innerText.includes('确认角色变更')"), false);
-          await reauthenticate();
-          assert.equal(await evaluate("!!document.querySelector('#role-editor-title')"), false);
+          if (attempt === 'cancel') {
+            await clickLabel('取消');
+            await waitFor(() => evaluate("!document.querySelector('#role-editor-title')"), 'cancel hosted preview');
+            continue;
+          }
+        } else if (inlineRoles) {
+          await clickLabel('核对角色变更');
+          if (attempt === 'expired') {
+            await rendered('验证后请重新选择角色');
+            assert.equal(await evaluate("document.body.innerText.includes('确认角色变更')"), false);
+            await reauthenticate();
+            assert.equal(await evaluate("!!document.querySelector('#role-editor-title')"), false);
+            continue;
+          }
+          await rendered(adding ? '授予角色：reader' : '撤销角色：reader');
+          assert.equal(await evaluate('location.origin'), origin);
+          await clickLabel('确认角色变更');
+          await waitFor(() => evaluate(`!document.querySelector('#role-editor-title') &&
+            ${target}?.innerText.includes('reader') === ${adding}`), 'inline membership readback');
+          assert.equal(await evaluate('location.origin'), origin);
           continue;
         }
-        await rendered(adding ? '授予角色：reader' : '撤销角色：reader');
-        assert.equal(await evaluate('location.origin'), origin);
-        await clickLabel('确认角色变更');
-        await waitFor(() => evaluate(`!document.querySelector('#role-editor-title') &&
-          ${target}?.innerText.includes('reader') === ${adding}`), 'inline membership readback');
-        assert.equal(await evaluate('location.origin'), origin);
-        continue;
+        await clickLabel('前往安全确认');
       }
-      await clickLabel('前往安全确认');
       await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
         location.pathname === '/account/security/admin-action' && !location.hash`), 'independent role confirmation');
       assert.equal(await evaluate("document.title"), "Panda Account | Panda Labs");
@@ -923,22 +932,65 @@ async function identityAdmin(users = '/admin/identity/users') {
         assert.equal(await evaluate("document.querySelector('#action-confirm').hidden"), true);
         return;
       }
-      await rendered('变更用户角色');
-      await rendered('目标账号 ID');
+      if (selfCloud) {
+        await rendered(adding ? '为本人授予云控制台管理员角色' : '撤销本人的云控制台管理员角色');
+      } else {
+        await rendered('变更用户角色');
+        await rendered('目标账号 ID');
+      }
       await rendered('当前密码和认证器验证码');
-      assert.equal(await evaluate("document.querySelector('#action-return').href"), 'https://account.pandacloud.cc/admin/identity/users');
+      if (!selfCloud) assert.equal(await evaluate("document.querySelector('#action-return').href"), 'https://account.pandacloud.cc/admin/identity/users');
       assert.equal(await evaluate("document.querySelector('#action-details').hidden"), false);
-      assert.equal(await evaluate("document.querySelector('#action-roles').textContent"), adding ? 'reader' : '移除全部角色');
+      if (!selfCloud) assert.equal(await evaluate("document.querySelector('#action-roles').textContent"), adding ? 'reader' : '移除全部角色');
       assert.equal(await evaluate("document.querySelector('#action-password').required"), true);
       await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
       await fill('#action-password', password);
       await submit('#action-totp');
-      await rendered('角色变更已提交。');
+      await rendered(selfCloud ? '本人云控制台角色已变更，请重新登录。' : '角色变更已提交。');
       assert.equal(await evaluate('location.hash'), '');
       await command('Page.navigate', { url: origin + users });
+      if (selfCloud) {
+        await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
+          location.pathname === '/account/login'`), 'previous session rejected after role change');
+        await login(operatorLogin, password);
+        await visible('input[name=Code]');
+        await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
+        await submit('input[name=Code]');
+        await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
+          location.pathname === ${JSON.stringify(users)}`), 'fresh shell after role change');
+        await waitFor(() => evaluate(`(() => {
+          if (document.body.innerText.includes('browser-role-target@example.test')) return true;
+          const link = [...document.querySelectorAll('a')].find(x => x.textContent.trim() === '继续身份验证');
+          if (!link) return false;
+          link.click(); return true;
+        })()`), 'authorize fresh workspace');
+      }
       await rendered('browser-role-target@example.test');
-      assert.equal(await evaluate(`${target}.innerText.includes('reader')`), adding);
-      assert.equal(await evaluate(`${target}.innerText.includes('无授权')`), true);
+      if (selfCloud) await rendered(adding ? '核对撤销本人云控制台角色' : '核对授予本人云控制台角色');
+      else assert.equal(await evaluate(`${target}.innerText.includes('reader')`), adding);
+      if (!selfCloud) assert.equal(await evaluate(`${target}.innerText.includes('无授权')`), true);
+    }
+    if (selfCloud) {
+      await command("Page.navigate", { url: personal });
+      await personalReady();
+      assert.equal(network.filter(x => x.startsWith("POST " + issuer + "/account/login/email")).length, 3);
+      assert.equal(network.some(x => x.startsWith("POST " + origin + "/login")), false);
+      for (const path of ["/admin/api/session", "/admin/api/identity/users", "/me/api/session"])
+        assert.equal(await evaluate(`fetch("${path}").then(r => r.status)`), 200, path);
+      await evaluate(`(async () => {
+        const session = await fetch('/admin/api/session').then(r => r.json());
+        const form = document.createElement('form'); form.method = 'post'; form.action = '/admin/logout';
+        const input = document.createElement('input'); input.type = 'hidden'; input.name = session.csrfName; input.value = session.csrfToken;
+        form.append(input); document.body.append(form); form.submit();
+      })()`);
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/admin/login'`), 'shared logout return');
+
+      for (const path of ['/admin/api/session','/admin/api/identity/users','/me/api/session'])
+        assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 401, path);
+      await command('Page.navigate', { url: personal });
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
+        location.pathname === '/account/login' && !!document.querySelector('input[name=Password]')`),
+        'issuer requires a new login after exit');
     }
     return;
   }
@@ -1361,7 +1413,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && journeyMode !== 'roles-issuer' && (identityJourney || deviceJourney || productJourney || hostedSecurity ||
+  const accountLogin = emailOnly && !selfCloud && journeyMode !== 'roles-issuer' && (identityJourney || deviceJourney || productJourney || hostedSecurity ||
     ['oasis-first', 'account-oasis'].includes(journeyMode));
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);

@@ -214,7 +214,13 @@ if (settings.ActionChannelSecret is not null)
 {
     app.MapGet(api + "/actions/csrf", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
         await actions.CsrfAsync(context, await context.AuthenticateAsync(cookieScheme), csrf));
-    if (settings.EmailActivationUsers)
+    if (settings.CloudRoleOnly)
+    {
+        app.MapPost(api + "/actions/cloud-role", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
+            await actions.PrepareCloudRoleAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
+            .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(128));
+    }
+    else if (settings.EmailActivationUsers)
     {
         app.MapPost(api + "/actions/users", async (HttpContext context, HostedIdentityActions actions, IAntiforgery csrf) =>
             await actions.CreateUserAsync(context, await context.AuthenticateAsync(cookieScheme), csrf))
