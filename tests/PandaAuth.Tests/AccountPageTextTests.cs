@@ -24,4 +24,20 @@ public sealed class AccountPageTextTests
         Assert.Equal(title, copy.T("登录"));
         Assert.Equal("Panda Account", copy.T("Panda Account"));
     }
+
+    [Theory]
+    [InlineData("account.pandacloud.cc", "navigate", "zh-CN", "zh-CN")]
+    [InlineData("account.pandacloud.cc", "navigate", "invalid", "en")]
+    [InlineData("account.pandacloud.cc", "cors", "zh-CN", "en")]
+    [InlineData("auth.pandacloud.cc", "navigate", "zh-CN", "en")]
+    public void Only_account_navigations_use_the_form_hint(string host, string mode, string hint, string expected)
+    {
+        var request = new DefaultHttpContext().Request;
+        request.Scheme = "https";
+        request.Host = new HostString(host);
+        request.Headers.AcceptLanguage = "en-US";
+        request.Headers["Sec-Fetch-Mode"] = mode;
+        request.Headers.Cookie = "panda.entry.lang=" + hint;
+        Assert.Equal(expected, AccountPageText.PreferredLocale(request));
+    }
 }

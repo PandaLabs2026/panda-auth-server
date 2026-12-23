@@ -5,6 +5,12 @@ internal sealed class AccountPageText(HttpRequest request)
     // Account sends the active UI language. Do not forward raw request values to Notify.
     internal static string PreferredLocale(HttpRequest? request)
     {
+        // Only full-page Account forms use the presentation hint. API writes send
+        // the active UI language explicitly, even after a switch in another tab.
+        if (request is not null && BrowserLogin.IsAccount(request) &&
+            request.Headers["Sec-Fetch-Mode"] == "navigate" &&
+            request.Cookies["panda.entry.lang"] is "en" or "zh-CN")
+            return request.Cookies["panda.entry.lang"]!;
         var languages = request?.GetTypedHeaders().AcceptLanguage;
         var preferred = languages?.Where(item => item.Quality is null or > 0)
             .OrderByDescending(item => item.Quality ?? 1)
