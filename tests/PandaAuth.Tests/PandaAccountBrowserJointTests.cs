@@ -5,6 +5,7 @@ extern alias IdentityWorkspace;
 using System.Diagnostics;
 using System.Collections.Concurrent;
 using System.Net;
+using Microsoft.AspNetCore.TestHost;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -153,6 +154,15 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task LegacyOperatorMigratesOnlyApprovedGrantThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, migration: true);
 
+#if PRODUCT_SESSION_JOINT
+    [PostgresTheory]
+    [InlineData("exit-account")]
+    [InlineData("exit-oasis")]
+    [InlineData("exit-bamboo")]
+    public Task SharedProductSessionLogout(string journey) =>
+        RunJointAsync(true, true, oasisFirst: false, publicJourney: journey);
+#endif
+
     [PostgresFact]
     public Task AccountDevicesMenuLogoutRequiresExplicitLogin() =>
         RunJointAsync(unified: true, emailOnly: true, devices: true, publicJourney: "devices-menu");
@@ -183,6 +193,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var provisioningRead = publicJourney == "provisioning-read";
         var release = new BrowserRelease();
         var oasisLogin = oasisFirst.HasValue;
+        var products = publicJourney is "exit-account" or "exit-oasis" or "exit-bamboo";
         var independent = identityAdmin && emailOnly && !migration;
         var candidate = Guid.NewGuid().ToString("N");
         var accountSecurity = hostedSecurity && emailOnly;
@@ -231,6 +242,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             [$"Auth:ApplicationGrants:Migration:{ApplicationGrant.AccountAdmin}"] = single ? OperatorSubject : migration ? candidate : "",
             [$"Auth:ApplicationGrants:Migration:{ApplicationGrant.IdentityAdmin}"] = single ? OperatorSubject : "",
             ["Auth:EmailLogin:AccountWebEnabled"] = sharedLogin.ToString(),
+            ["Auth:EmailLogin:BambooWebEnabled"] = products.ToString(),
+            ["Profile:CurrentVerifiedEmailClients"] = products ? "bamboo-web" : null!,
             ["Auth:EmailLogin:OasisSharedWebEnabled"] = oasisLogin.ToString(),
             ["Auth:ApplicationGrants:AdminShell"] = independent.ToString(),
             ["Auth:ApplicationGrants:Operators"] = grantActions || migration ? OperatorSubject : "",
@@ -289,6 +302,17 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
 
         using var authTransport = new HttpMessageInvoker(auth.Host.Server.CreateHandler());
 #if ORGANIZATION_JOINT
+#if PRODUCT_SESSION_JOINT
+        using var bambooKeys = products ? new FixtureDirectory() : null;
+        using var bambooChannel = products ? auth.Host.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri(Issuer), HandleCookies = false, AllowAutoRedirect = false,
+        }) : null;
+        await using var bamboo = products ? await BambooInternetJointTests.BrowserHostAsync(auth,
+            Required("PANDA_BAMBOO_INTERNET_DIST"), bambooKeys!.Path, bambooChannel!) : null;
+        if (bamboo is not null) await bamboo.StartAsync();
+        using var bambooTransport = bamboo is null ? null : new HttpMessageInvoker(bamboo.GetTestServer().CreateHandler());
+#endif
         await using var oasisDatabase = oasisLogin ? await SessionDatabase.CreateAsync() : null;
         await using var oasis = oasisDatabase is null ? null :
             await OrganizationBridge.SharedHostAsync(auth, authTransport, billing, oasisDatabase.ConnectionString);
@@ -433,6 +457,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var names = new SubjectAlternativeNameBuilder();
         names.AddDnsName("auth.pandacloud.cc");
         names.AddDnsName("account.pandacloud.cc");
+        if (products) names.AddDnsName("bamboo.pandacloud.cc");
         if (oasisLogin) names.AddDnsName("oasis.pandacloud.cc");
         certificateRequest.CertificateExtensions.Add(names.Build());
         using var certificate = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
@@ -576,6 +601,9 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     || context.Request.Path.StartsWithSegments("/connect")) => authTransport,
 #if ORGANIZATION_JOINT
                 "oasis.pandacloud.cc" => oasisTransport,
+#if PRODUCT_SESSION_JOINT
+                "bamboo.pandacloud.cc" => bambooTransport,
+#endif
 #endif
                 "account.pandacloud.cc" when context.Request.Path.StartsWithSegments("/me") => webTransport,
                 "account.pandacloud.cc" when identityAdmin && (context.Request.Path.StartsWithSegments("/admin/api/identity")
@@ -835,7 +863,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     port.ToString(System.Globalization.CultureInfo.InvariantCulture), certificatePin,
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
-                    devices ? publicJourney ?? "devices" : oasisFirst.HasValue ? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
+                    devices ? publicJourney ?? "devices" : oasisFirst.HasValue ? publicJourney ?? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
                     publicJourney is "pending-user" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),

@@ -10,6 +10,7 @@ const emailOnly = loginMode === 'email';
 const registerSecurity = ['public-security', 'public-security-zh', 'public-credentials', 'public-recovery'].includes(journeyMode);
 const recoveryPeer = journeyMode === 'recovery-peer';
 const hostedSecurity = recoveryPeer || registerSecurity || journeyMode === 'hosted-security';
+const productJourney = ['exit-account', 'exit-oasis', 'exit-bamboo'].includes(journeyMode);
 const deviceJourney = ['devices', 'devices-menu', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
 const chinese = journeyMode === 'public-security-zh';
 const inlineRoles = ['roles-inline', 'roles-expired', 'roles-defer'].includes(journeyMode);
@@ -25,10 +26,10 @@ assert(chrome && /^\d+$/.test(gatewayPort) && pin, 'Supply isolated Chromium, ga
 const fixture = await mkdtemp(join(tmpdir(), 'account-browser-joint-'));
 const browser = spawn(chrome, [
   // The Sales workbench exposes its sidebar account menu in desktop view.
-  ...(['oasis-first', 'account-oasis'].includes(journeyMode) ? ['--window-size=1366,920'] : []),
+  ...(productJourney || ['oasis-first', 'account-oasis'].includes(journeyMode) ? ['--window-size=1366,920'] : []),
   '--headless', '--no-sandbox', '--disable-gpu', '--no-first-run', '--disable-background-networking',
   '--no-proxy-server', '--proxy-server=direct://', `--user-data-dir=${fixture}`, '--remote-debugging-port=0',
-  `--host-resolver-rules=MAP auth.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP account.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP oasis.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP * ~NOTFOUND`,
+  `--host-resolver-rules=MAP auth.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP account.pandacloud.cc 127.0.0.1:${gatewayPort}, MAP oasis.pandacloud.cc 127.0.0.1:${gatewayPort}, ${productJourney ? 'MAP bamboo.pandacloud.cc 127.0.0.1:' + gatewayPort + ', ' : ''}MAP * ~NOTFOUND`,
   `--ignore-certificate-errors-spki-list=${pin}`, 'about:blank',
 ], { stdio: 'ignore', env: Object.fromEntries(Object.entries(process.env)
   .filter(([name]) => !/^(?:https?_proxy|all_proxy|no_proxy)$/i.test(name))) });
@@ -167,7 +168,9 @@ try {
   await command('Page.addScriptToEvaluateOnNewDocument', {
     source: `localStorage.setItem(${JSON.stringify(localeKey)}, "${chinese ? 'zh-CN' : 'en'}")`,
   });
-  if (deviceJourney) {
+  if (productJourney) {
+    await sharedProducts(journeyMode.slice(5));
+  } else if (deviceJourney) {
     await deviceSessions();
   } else if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
     await sharedOasis(journeyMode === 'oasis-first');
@@ -456,6 +459,96 @@ async function signOutFromMenu(account) {
     logout.click();
     return true;
   })()`), 'account menu logout');
+}
+
+async function sharedProducts(exit) {
+  const products = {
+    account: [origin, '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity', '/me/api/session', 'button.account-avatar'],
+    oasis: ['https://oasis.pandacloud.cc', '/api/v1/auth/oidc/challenge', '/api/v1/auth/me', '[data-slot="sidebar-footer"] button'],
+    bamboo: ['https://bamboo.pandacloud.cc', '/account/login', '/api/internet/session', '[data-slot="sidebar-footer"] button'],
+  };
+  const tabs = new Map([['account', undefined]]);
+  const go = name => command('Page.navigate', { url: products[name][0] + products[name][1] });
+  const select = async name => {
+    activeTab = tabs.get(name);
+    await command('Page.bringToFront');
+  };
+  const verify = async (name, active) => {
+    const [base, , path] = products[name];
+    const test = !active ? 'r.status === 401' : name === 'oasis' ? 'r.ok' :
+      'r.ok && r.json().then(x => x.subject === ' + JSON.stringify(platformSubject) + ')';
+    await waitFor(() => evaluate(`location.origin === ${JSON.stringify(base)} &&
+      fetch(${JSON.stringify(path)}, {cache: 'no-store'}).then(r => ${test})`), name + (active ? ' authenticated' : ' revoked'));
+  };
+  await go('account');
+  await waitFor(() => evaluate('location.pathname === "/login"'), 'explicit Account login');
+  const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
+  await login(operatorLogin, password);
+  await verify('account', true);
+  await visible(products.account[3]);
+  for (const name of ['oasis', 'bamboo']) {
+    const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
+    const attached = await command('Target.attachToTarget', { targetId, flatten: true });
+    tabs.set(name, attached.sessionId);
+    await select(name);
+    await command('Network.enable');
+    await go(name);
+    await verify(name, true);
+    if (name === 'bamboo') {
+      const needsOpening = await evaluate('fetch("/api/internet/session").then(r => r.json()).then(x => x.needsOpening)');
+      if (needsOpening) await clickLabel('开通工作区');
+    }
+    await visible(products[name][3]);
+  }
+  assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, 1);
+  await select(exit);
+  await visible(products[exit][3]);
+  if (exit === 'bamboo') {
+    await command('Page.navigate', { url: products.bamboo[0] + '/' });
+    await rendered('选择工作区');
+    await clickLabel('退出');
+    await visible('a[href="/account/login"]');
+  } else {
+    await signOutFromMenu(exit === 'account');
+    if (exit === 'oasis') {
+      await rendered('退出未完成');
+      await clickLabel('重试退出');
+    }
+    const destination = products[exit][0] + (exit === 'account' ? '/me/signed-out' : '/');
+    await waitFor(() => evaluate(`location.origin + location.pathname === ${JSON.stringify(destination)}`), 'logout return');
+  }
+  await verify(exit, false);
+  for (const name of tabs.keys()) {
+    if (name === exit) continue;
+    activeTab = tabs.get(name);
+    assert.equal(await evaluate('document.visibilityState'), 'hidden');
+    await verify(name, false);
+    await select(name);
+    await waitFor(() => evaluate(`document.visibilityState === 'visible' &&
+      !document.querySelector(${JSON.stringify(products[name][3])})`), name + ' protected menu removed');
+  }
+  assert(!network.some(x => x.startsWith('GET ' + issuer + '/connect/')));
+  await select('account');
+  await go('account');
+  await waitFor(() => evaluate('location.pathname === "/login"'), 'explicit login after product logout');
+  await login(operatorLogin, password);
+  await verify('account', true);
+  for (const name of ['oasis', 'bamboo']) {
+    await select(name);
+    if (name === 'oasis' && exit === 'oasis') {
+      await visible('a.marketing-nav-login[href="/login"]');
+      await evaluate('document.querySelector("a.marketing-nav-login").click()');
+    } else {
+      await go(name);
+    }
+    await verify(name, true);
+    await waitFor(() => evaluate(`!!document.querySelector(${JSON.stringify(products[name][3])}) ||
+      document.body.innerText.includes('退出结果未获确认')`), name + ' workbench after sign-in');
+    assert.equal(await evaluate("document.body.innerText.includes('退出结果未获确认')"), false,
+      name + ' still shows pending logout after successful sign-in');
+    await visible(products[name][3]);
+  }
+  assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, 2);
 }
 
 async function sharedOasis(oasisFirst) {
@@ -1096,7 +1189,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && journeyMode !== 'roles-issuer' && (identityJourney || deviceJourney || hostedSecurity ||
+  const accountLogin = emailOnly && journeyMode !== 'roles-issuer' && (identityJourney || deviceJourney || productJourney || hostedSecurity ||
     ['oasis-first', 'account-oasis'].includes(journeyMode));
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);

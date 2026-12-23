@@ -58,6 +58,9 @@
   <ItemGroup Condition="'$(PandaAccountBrowserJoint)' != 'true'">
     <Compile Remove="PandaAccountBrowserJointTests.cs" />
   </ItemGroup>
+  <PropertyGroup Condition="'$(BambooInternetJoint)' == 'true' and '$(OrganizationJoint)' == 'true'">
+    <DefineConstants>$(DefineConstants);PRODUCT_SESSION_JOINT</DefineConstants>
+  </PropertyGroup>
   <PropertyGroup Condition="'$(OrganizationJoint)' == 'true'">
     <DefineConstants>$(DefineConstants);ORGANIZATION_JOINT</DefineConstants>
   </PropertyGroup>
