@@ -68,6 +68,15 @@ public static class ProfileAvatarWorker
             image.Strip();
             image.Settings.SetDefine("png:exclude-chunks", "all");
             var png = WithoutAncillaryMetadata(image.ToByteArray(MagickFormat.Png));
+            // Only reduce the palette when the lossless crop exceeds the storage budget.
+            if (!warning && png.Length > 262144)
+            {
+                ct.ThrowIfCancellationRequested();
+                image.Quantize(new QuantizeSettings { Colors = 128, DitherMethod = DitherMethod.No });
+                // A palette may need tRNS. The same chunk allowlist still strips ancillary metadata.
+                image.Settings.SetDefine("png:exclude-chunks", "date,time");
+                png = WithoutAncillaryMetadata(image.ToByteArray(MagickFormat.Png));
+            }
             if (warning || png.Length is < 1 or > 262144 || image.Width > 512 || image.Height > 512) return 65;
             ct.ThrowIfCancellationRequested();
             await output.WriteAsync(png, ct);
