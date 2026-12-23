@@ -1,3 +1,4 @@
+using PandaAuth.Server.Infrastructure.Messaging;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using PandaAuth.Server.Domain;
@@ -22,7 +23,8 @@ public sealed class LoginMfaChallengeController(
     LoginSessionService sessions,
     LoginMfaChallengeService challenges,
     LoginRateLimiter loginRateLimiter,
-    SecurityEventWriter? securityEvents = null) : Controller
+    SecurityEventWriter? securityEvents = null,
+    AccountSecurityNotices? notices = null) : Controller
 {
     [HttpGet]
     public async Task<IActionResult> Index(string? returnUrl, CancellationToken cancellationToken)
@@ -99,6 +101,7 @@ public sealed class LoginMfaChallengeController(
             await RecordSecurityEventAsync("login.mfa_challenge_failed", user.Id, MfaClaimTypes.RecoveryCode, cancellationToken);
             return await ChallengeViewAsync(user.Id, returnUrl, "恢复码无效或已使用。");
         }
+        if (notices is not null) await notices.SendAsync(user, AccountNotice.RecoveryCodeUsed);
         await CompleteChallengeAsync(user, challenge, MfaClaimTypes.RecoveryCode, cancellationToken);
         return BrowserLogin.Complete(this, returnUrl);
     }

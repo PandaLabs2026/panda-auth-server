@@ -26,7 +26,8 @@ public sealed class CredentialController(
     SecurityEventWriter securityEvents,
     SessionSecurityService sessionSecurity,
     IPwnedPasswordChecker pwnedPasswords,
-    ILogger<CredentialController> logger) : Controller
+    ILogger<CredentialController> logger,
+    AccountSecurityNotices? notices = null) : Controller
 {
     /// <summary>忘记密码：存在与否都走同一签发路径、回同一句话。</summary>
     [HttpGet("forgot-password")]
@@ -163,7 +164,7 @@ public sealed class CredentialController(
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            logger.LogError(exception, "密码重置通知发送失败 email={Email}", email);
+            logger.LogError("密码重置通知发送失败");
         }
 
         TempData["Notice"] = "密码已重置，请使用新密码登录。";
@@ -400,7 +401,7 @@ public sealed class CredentialController(
             try { await emailSender.SendEmailChangeNoticeAsync(oldEmail, cancellationToken); }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
-                logger.LogError(exception, "旧邮箱变更通知发送失败 userId={UserId}", user.Id);
+                logger.LogError("旧邮箱变更通知发送失败");
             }
         }
         if (CredentialPanelRequest) return NoContent();
@@ -522,6 +523,7 @@ public sealed class CredentialController(
             : Request.Path.StartsWithSegments("/account/public") ? LoginSessionService.PublicScheme : LoginSessionService.Scheme;
         await signInManager.SignOutAsync(HttpContext, browserScheme);
         logger.LogInformation("用户自助修改密码 userId={UserId}（已吊销全部令牌并登出）", user.Id);
+        if (notices is not null) await notices.SendAsync(user, AccountNotice.PasswordChanged);
 
         if (CredentialPanelRequest) return NoContent();
 

@@ -1,3 +1,9 @@
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.Options;
+using OpenIddict.Abstractions;
+using PandaAuth.Server.Features.Profile;
+using PandaAuth.Shared;
+using PandaAuth.Server.Infrastructure.Messaging;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Http;
@@ -33,7 +39,10 @@ public class MfaControllerTests
         await SeedConfirmedTotpAsync(db, user.Id, secret);
         await db.SaveChangesAsync();
         var (context, principal) = await TestGrants.SignedInContextAsync(provider, user, MfaClaimTypes.Totp);
-        var controller = CreateUserMfaController(provider, context, principal);
+        var sink = new PublicRegistrationProtocolTests.RegistrationMail();
+        var notices = new AccountSecurityNotices(sink,
+            provider.GetRequiredService<ILoggerFactory>().CreateLogger<AccountSecurityNotices>());
+        var controller = CreateUserMfaController(provider, context, principal, notices);
 
         var status = Assert.IsType<JsonResult>(await controller.UserStatus(CancellationToken.None));
         var value = Assert.IsType<MfaStatus>(status.Value);
@@ -47,7 +56,30 @@ public class MfaControllerTests
         context.Request.Headers[MfaOperationGrantGate.GrantHeader] = issued!.GrantId.ToString();
 
         var generated = Assert.IsType<JsonResult>(await controller.GenerateUserRecoveryCodes(CancellationToken.None));
-        Assert.Equal(10, ((IReadOnlyList<string>)generated.Value!).Count);
+        var codes = (IReadOnlyList<string>)generated.Value!;
+        Assert.Equal(10, codes.Count);
+        Assert.Equal([AccountNotice.RecoveryCodesGenerated], sink.AccountNotices);
+        using var recoveryScope = provider.CreateScope();
+        context.RequestServices = recoveryScope.ServiceProvider;
+        var hosted = new HostedSecurityHandoff(new EphemeralDataProtectionProvider(), Options.Create(new ProfileOptions
+        {
+            HostedSecurityClientId = "test-web", HostedSecurityReturnUri = "https://fixture.example.test/me/security",
+        }));
+        var token = new ClaimsPrincipal(new ClaimsIdentity(
+        [
+            new(OpenIddictConstants.Claims.Subject, user.Id),
+            new(PandaAuthClaims.SsoSessionId, principal.FindFirstValue(PandaAuthClaims.SsoSessionId)!),
+        ], "fixture-bearer"));
+        token.SetPresenters("test-web");
+        context.Request.Path = PandaAuthProfileApi.HostedSecurityMfa + "/recovery-codes/consume";
+        context.Request.Headers[PandaAuthProfileApi.HostedSecurityTicketHeader] = hosted.Issue(token, new string('a', 43))!.Ticket;
+        await hosted.BindBrowserAsync(context, async _ =>
+        {
+            var use = new ConsumeRecoveryCodeRequest { Code = codes[0] };
+            Assert.IsType<OkObjectResult>(await controller.ConsumeUserRecoveryCode(use, default));
+            Assert.IsType<BadRequestObjectResult>(await controller.ConsumeUserRecoveryCode(use, default));
+        });
+        Assert.Equal([AccountNotice.RecoveryCodesGenerated, AccountNotice.RecoveryCodeUsed], sink.AccountNotices);
     }
 
     [Fact]
@@ -302,7 +334,7 @@ public class MfaControllerTests
     }
 
     private static MfaController CreateUserMfaController(
-        ServiceProvider provider, HttpContext context, ClaimsPrincipal principal)
+        ServiceProvider provider, HttpContext context, ClaimsPrincipal principal, AccountSecurityNotices? notices = null)
     {
         var db = provider.GetRequiredService<PandaAuthDbContext>();
         var totp = new TotpFactorService(db, new TotpSecretProtector(TestGrants.TotpKey, "v1"), TimeProvider.System);
@@ -316,7 +348,7 @@ public class MfaControllerTests
             provider.GetRequiredService<LoginRateLimiter>(),
             new MfaService(db, provider.GetRequiredService<UserService>(), totp,
                 provider.GetRequiredService<LoginSessionService>(), TimeProvider.System),
-            provider.GetRequiredService<SecurityEventWriter>())
+            provider.GetRequiredService<SecurityEventWriter>(), notices)
         {
             ControllerContext = new ControllerContext { HttpContext = context },
         };

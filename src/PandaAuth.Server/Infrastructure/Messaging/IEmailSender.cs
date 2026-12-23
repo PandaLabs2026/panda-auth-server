@@ -6,6 +6,9 @@ namespace PandaAuth.Server.Infrastructure.Messaging;
 /// </summary>
 public interface IEmailSender
 {
+    Task SendAccountNoticeAsync(string email, AccountNotice notice, Guid deliveryId, CancellationToken ct)
+        => throw new NotSupportedException("Account security notices are not configured.");
+
     Task SendAsync(string email, string subject, string htmlBody, CancellationToken ct);
 
     // Must explicitly support the separate template and durable delivery identity.

@@ -636,6 +636,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             throw;
         }
         await gateway.StopAsync();
+        if (publicJourney == "public-credentials")
+            Assert.Equal([AccountNotice.PasswordChanged], mail.AccountNotices);
+        if (publicJourney is "public-security" or "public-security-zh")
+            Assert.Equal([AccountNotice.AuthenticatorChanged, AccountNotice.RecoveryCodesGenerated], mail.AccountNotices);
+        if (devices && publicJourney is null)
+            Assert.Equal([AccountNotice.OtherDevicesSignedOut], mail.AccountNotices);
         if (personalFirst)
         {
             Assert.Equal(5, callbackSizes.Count);

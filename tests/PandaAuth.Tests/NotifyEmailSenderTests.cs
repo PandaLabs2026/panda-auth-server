@@ -293,6 +293,68 @@ public sealed class NotifyEmailSenderTests
         }
     }
 
+    [Theory]
+    [InlineData(AccountNotice.PasswordChanged, "password-change-notice")]
+    [InlineData(AccountNotice.AuthenticatorChanged, "authenticator-change-notice")]
+    [InlineData(AccountNotice.RecoveryCodesGenerated, "recovery-codes-generated-notice")]
+    [InlineData(AccountNotice.RecoveryCodeUsed, "recovery-code-used-notice")]
+    [InlineData(AccountNotice.OtherDevicesSignedOut, "other-devices-signed-out-notice")]
+    public async Task Security_notices_bind_one_delivery_to_both_transports(AccountNotice notice, string key)
+    {
+        var attempts = new List<JsonElement>();
+        using var handler = new StubHandler(request =>
+        {
+            Assert.Equal("/v1/messages", request.RequestUri!.AbsolutePath);
+            attempts.Add(JsonSerializer.Deserialize<JsonElement>(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult()));
+            return new HttpResponseMessage(attempts.Count == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.Accepted);
+        });
+        using var http = new HttpClient(handler);
+        var sender = new NotifyEmailSender(http, Options.Create(new EmailOptions
+        {
+            NotifyUrls = "https://first.example,https://second.example", NotifyTenantId = "t0000",
+            NotifyClientCertificateFile = "test-client",
+        }), NullLogger<NotifyEmailSender>.Instance);
+        var service = new AccountSecurityNotices(sender, NullLogger<AccountSecurityNotices>.Instance);
+        var user = new PandaAuth.Server.Domain.PandaUser { Email = "fixture@example.test" };
+        await service.SendAsync(user, notice);
+        Assert.Empty(attempts);
+        user.EmailConfirmed = true;
+        await service.SendAsync(user, notice);
+        Assert.Equal(2, attempts.Count);
+        var delivery = attempts[0].GetProperty("idempotencyKey").GetString();
+        Assert.Matches("^auth-notice:[a-f0-9]{32}$", delivery);
+        Assert.All(attempts, payload =>
+        {
+            Assert.Equal(key, payload.GetProperty("templateKey").GetString());
+            Assert.Equal("panda-auth", payload.GetProperty("product").GetString());
+            Assert.Equal(user.Email, payload.GetProperty("to").GetString());
+            Assert.Empty(payload.GetProperty("variables").EnumerateObject());
+            Assert.Equal(delivery, payload.GetProperty("idempotencyKey").GetString());
+        });
+    }
+
+    [Fact]
+    public async Task Transport_failure_does_not_repeat_or_roll_back_a_completed_action()
+    {
+        var calls = 0;
+        using var handler = new StubHandler(_ =>
+        {
+            calls++;
+            return new HttpResponseMessage(HttpStatusCode.BadRequest);
+        });
+        using var http = new HttpClient(handler);
+        var sender = new NotifyEmailSender(http, Options.Create(new EmailOptions
+        {
+            NotifyUrl = "https://notify.example", NotifyTenantId = "t0000", NotifyClientCertificateFile = "test-client",
+        }), NullLogger<NotifyEmailSender>.Instance);
+        var service = new AccountSecurityNotices(sender, NullLogger<AccountSecurityNotices>.Instance);
+        await service.SendAsync(new PandaAuth.Server.Domain.PandaUser
+        {
+            Email = "member@example.test", EmailConfirmed = true,
+        }, AccountNotice.PasswordChanged);
+        Assert.Equal(1, calls);
+    }
+
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>

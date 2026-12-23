@@ -1,3 +1,4 @@
+using PandaAuth.Server.Infrastructure.Messaging;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
@@ -76,6 +77,7 @@ public sealed partial class MfaController
             return Forbid();
         if (clock.GetUtcNow() >= challenge.ExpiresAt ||
             !await directory.RevokeConfirmedOthersAsync(user.Id, browser.Sid, others, ct)) return Conflict();
+        if (notices is not null) await notices.SendAsync(user, AccountNotice.OtherDevicesSignedOut);
         return NoContent();
     }
 }
