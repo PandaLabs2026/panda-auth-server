@@ -22,9 +22,12 @@ public sealed class NotifyEmailSender : IEmailSender
     private readonly ILogger<NotifyEmailSender> _logger;
     private readonly string? _token;
     private readonly string[] _urls;
+    private readonly IHttpContextAccessor? _context;
 
-    public NotifyEmailSender(HttpClient http, IOptions<EmailOptions> options, ILogger<NotifyEmailSender> logger)
+    public NotifyEmailSender(HttpClient http, IOptions<EmailOptions> options, ILogger<NotifyEmailSender> logger,
+        IHttpContextAccessor? context = null)
     {
+        _context = context;
         _http = http;
         _options = options.Value;
         _logger = logger;
@@ -71,6 +74,17 @@ public sealed class NotifyEmailSender : IEmailSender
         SendTemplateAsync(email, "profile-contact-verification", TokenVariables(token), ct,
             $"auth-profile-contact:{deliveryId:N}", privateContact: true);
 
+    // Account sends the active UI language. Do not forward raw request values to Notify.
+    private string TemplateLocale()
+    {
+        var languages = _context?.HttpContext?.Request.GetTypedHeaders().AcceptLanguage;
+        var preferred = languages?.Where(item => item.Quality is null or > 0)
+            .OrderByDescending(item => item.Quality ?? 1)
+            .Select(item => item.Value.ToString().Split('-')[0].ToLowerInvariant())
+            .FirstOrDefault(language => language is "en" or "zh");
+        return preferred == "en" ? "en" : "zh-CN";
+    }
+
     private Task SendTemplateAsync(
         string email,
         string templateKey,
@@ -82,7 +96,7 @@ public sealed class NotifyEmailSender : IEmailSender
             tenantId = _options.NotifyTenantId,
             product = "panda-auth",
             templateKey,
-            locale = "zh-CN",
+            locale = TemplateLocale(),
             to = email,
             variables = variables ?? new Dictionary<string, string>(StringComparer.Ordinal),
             idempotencyKey = deliveryKey ?? BuildIdempotencyKey(email, templateKey, ""),

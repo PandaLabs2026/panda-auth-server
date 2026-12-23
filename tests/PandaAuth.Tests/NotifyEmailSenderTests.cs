@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http;
 using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -295,6 +296,41 @@ public sealed class NotifyEmailSenderTests
     }
 
     [Theory]
+    [InlineData("en", "en")]
+    [InlineData("zh-CN", "zh-CN")]
+    [InlineData("zh;q=0.2,en-GB;q=0.9", "en")]
+    [InlineData("fr, en;q=0", "zh-CN")]
+    [InlineData("unknown", "zh-CN")]
+    [InlineData("", "zh-CN")]
+    public async Task Credential_templates_use_only_supported_languages(string languages, string expected)
+    {
+        var locales = new List<string>();
+        using var handler = new StubHandler(request =>
+        {
+            var payload = JsonSerializer.Deserialize<JsonElement>(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            locales.Add(payload.GetProperty("locale").GetString()!);
+            return new HttpResponseMessage(HttpStatusCode.Accepted);
+        });
+        using var http = new HttpClient(handler);
+        var context = new DefaultHttpContext();
+        context.Request.Headers.AcceptLanguage = languages;
+        var sender = new NotifyEmailSender(http, Options.Create(new EmailOptions
+        {
+            NotifyUrls = "https://example.test", NotifyTenantId = "t0000", NotifyClientCertificateFile = "test-client",
+        }), NullLogger<NotifyEmailSender>.Instance, new HttpContextAccessor { HttpContext = context });
+        const string email = "fixture@example.test";
+        await sender.SendEmailConfirmationAsync(email, "fixture", default);
+        await sender.SendCurrentEmailProofAsync(email, "fixture", default);
+        await sender.SendEmailChangeConfirmationAsync(email, "fixture", default);
+        await sender.SendEmailChangeNoticeAsync(email, default);
+        await sender.SendPasswordResetTokenAsync(email, "fixture", default);
+        await sender.SendPasswordResetNoticeAsync(email, default);
+        await sender.SendProfileContactVerificationAsync(email, "fixture", Guid.NewGuid(), default);
+        Assert.Equal(7, locales.Count);
+        Assert.All(locales, locale => Assert.Equal(expected, locale));
+    }
+
+    [Theory]
     [InlineData(AccountNotice.PasswordChanged, "password-change-notice")]
     [InlineData(AccountNotice.AuthenticatorChanged, "authenticator-change-notice")]
     [InlineData(AccountNotice.RecoveryCodesGenerated, "recovery-codes-generated-notice")]
@@ -310,11 +346,13 @@ public sealed class NotifyEmailSenderTests
             return new HttpResponseMessage(attempts.Count == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.Accepted);
         });
         using var http = new HttpClient(handler);
+        var context = new DefaultHttpContext();
+        context.Request.Headers.AcceptLanguage = "en";
         var sender = new NotifyEmailSender(http, Options.Create(new EmailOptions
         {
             NotifyUrls = "https://first.example,https://second.example", NotifyTenantId = "t0000",
             NotifyClientCertificateFile = "test-client",
-        }), NullLogger<NotifyEmailSender>.Instance);
+        }), NullLogger<NotifyEmailSender>.Instance, new HttpContextAccessor { HttpContext = context });
         var service = new AccountSecurityNotices(sender, NullLogger<AccountSecurityNotices>.Instance);
         var user = new PandaAuth.Server.Domain.PandaUser { Email = "fixture@example.test" };
         await service.SendAsync(user, notice);
@@ -326,6 +364,7 @@ public sealed class NotifyEmailSenderTests
         Assert.Matches("^auth-notice:[a-f0-9]{32}$", delivery);
         Assert.All(attempts, payload =>
         {
+            Assert.Equal("en", payload.GetProperty("locale").GetString());
             Assert.Equal(key, payload.GetProperty("templateKey").GetString());
             Assert.Equal("panda-auth", payload.GetProperty("product").GetString());
             Assert.Equal(user.Email, payload.GetProperty("to").GetString());
