@@ -118,31 +118,43 @@ async function rendered(text) {
 
 // Lose just the return confirmation, then exercise real history navigation.
 // Record counts only. Tickets, request bodies and cookie values stay out of diagnostics.
-async function interruptedReturn(subject) {
+async function interruptedReturn(subject, requestStage) {
+  const open = chinese ? '打开安全设置' : 'Open security settings';
+  const success = chinese ? '已返回账户中心。' : 'Returned to the account center.';
+  const succeeded = `document.body.innerText.includes(${JSON.stringify(success)})`;
+  let responseStatus;
   let attempts = 0;
   let paused;
   function observe(event) {
     const item = JSON.parse(event.data);
-    if (item.method === 'Fetch.requestPaused') paused = item.params.requestId;
+    if (item.method === 'Fetch.requestPaused') {
+      paused = item.params.requestId;
+      responseStatus = item.params.responseStatusCode;
+    }
     if (item.method === 'Network.requestWillBeSent' &&
         item.params.request.url === origin + '/me/api/security/return') attempts++;
   }
   const connection = offline => command('Network.emulateNetworkConditions', {
     offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1,
   });
-  await clickLabel('Open security settings');
-  await rendered('Change password');
+  await clickLabel(open);
+  await rendered(chinese ? '修改密码' : 'Change password');
   socket.addEventListener('message', observe);
   try {
-    await command('Fetch.enable', { patterns: [{ urlPattern: origin + '/me/api/security/return', requestStage: 'Request' }] });
+    await command('Fetch.enable', { patterns: [{ urlPattern: origin + '/me/api/security/return', requestStage }] });
     try {
-      await clickLabel('Return to account center');
+      await clickLabel(chinese ? '返回账户中心' : 'Return to account center');
       await waitFor(() => paused, 'return confirmation request');
+      if (requestStage === 'Response') {
+        assert.equal(responseStatus, 204, 'Account accepted the return before the response was lost');
+      } else {
+        assert.equal(responseStatus, undefined);
+      }
       await connection(true);
       await command('Fetch.failRequest', { requestId: paused, errorReason: 'InternetDisconnected' });
-      await rendered('The security settings handoff could not be completed.');
+      await rendered(chinese ? '未能完成安全设置交接，请重新打开。' : 'The security settings handoff could not be completed.');
       assert.equal(await evaluate("location.pathname === '/me/security' && !location.hash && !navigator.onLine"), true);
-      assert.equal(await evaluate("document.body.innerText.includes('Returned to the account center.')"), false);
+      assert.equal(await evaluate(succeeded), false);
     } finally {
       await command('Fetch.disable');
       await connection(false);
@@ -150,13 +162,13 @@ async function interruptedReturn(subject) {
     await waitFor(() => evaluate("navigator.onLine && fetch('/me/api/session').then(r => r.ok && r.json()).then(s => s.subject)")
       .then(value => value === subject), 'original session after reconnect');
     await evaluate('history.back()');
-    await rendered('This security session has expired.');
+    await rendered(chinese ? '安全设置会话已失效。' : 'This security session has expired.');
     assert.equal(await evaluate("location.pathname === '/me/hosted-security' && !location.hash && !document.querySelector('input')"), true);
     const back = 'a[href="/me/security"]';
     assert.equal(await evaluate(`!!document.querySelector('${back}')`), true, 'expired handoff needs a safe return link');
     await evaluate(`document.querySelector('${back}').click()`);
-    await rendered('Open security settings');
-    assert.equal(await evaluate("location.pathname === '/me/security' && !location.hash && !document.body.innerText.includes('Returned to the account center.')"), true);
+    await rendered(open);
+    assert.equal(await evaluate(`location.pathname === '/me/security' && !location.hash && !${succeeded}`), true);
     assert.equal(attempts, 1, 'reconnect or history must not repeat the return');
   } finally {
     socket.removeEventListener('message', observe);
@@ -400,7 +412,8 @@ try {
     } else if (journeyMode === 'public-credentials') {
       await credentials(expectedSubject);
     } else if (hostedSecurity) {
-      if (journeyMode === 'public-security') await interruptedReturn(expectedSubject);
+      if (journeyMode === 'public-security') await interruptedReturn(expectedSubject, 'Request');
+      if (journeyMode === 'public-security-zh') await interruptedReturn(expectedSubject, 'Response');
       await clickLabel(chinese ? '打开安全设置' : 'Open security settings');
       await waitFor(() => evaluate(`location.origin === ${JSON.stringify(loginOrigin)} &&
         location.pathname === ${JSON.stringify(localSecurity ? '/me/hosted-security' : '/public/me/hosted-security')} && location.hash === ""`), 'issuer-hosted security page');
