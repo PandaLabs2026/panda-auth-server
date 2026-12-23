@@ -548,12 +548,19 @@ async function sharedProducts(exit) {
       await signOutFromMenu(exit === 'account');
       if (exit === 'oasis') {
         await rendered('退出未完成');
+        assert.equal(await evaluate("sessionStorage.getItem('oasis-sales-workbench.logout-pending')"), '1');
         await clickLabel('重试退出');
       }
       const destination = products[exit][0] + (exit === 'account' ? '/me/signed-out' : '/');
       await waitFor(() => evaluate(`location.origin + location.pathname === ${JSON.stringify(destination)}`), 'logout return');
     }
     await verify(exit, false);
+    if (exit === 'oasis') {
+      await waitFor(() => evaluate(`sessionStorage.getItem('oasis-sales-workbench.signed-out') === '1' &&
+        !sessionStorage.getItem('oasis-sales-workbench.logout-pending')`), 'confirmed Sales sign-out');
+      assert.equal(await evaluate(`fetch('/', { cache: 'no-store' }).then(r => r.text())
+        .then(html => html.includes('/marketing/confirmed-logout.js'))`), false);
+    }
     for (const name of tabs.keys()) {
       if (name === exit) continue;
       activeTab = tabs.get(name);
@@ -574,7 +581,13 @@ async function sharedProducts(exit) {
     await select(name);
     if (name === 'oasis' && exit === 'oasis') {
       await visible('a.marketing-nav-login[href="/login"]');
-      await evaluate('document.querySelector("a.marketing-nav-login").click()');
+      assert.equal(await evaluate("sessionStorage.getItem('oasis-sales-workbench.signed-out')"), '1');
+      const point = await evaluate(`(() => {
+        const rect = document.querySelector('a.marketing-nav-login').getBoundingClientRect();
+        return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};
+      })()`);
+      for (const type of ['mousePressed', 'mouseReleased'])
+        await command('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
     } else {
       await go(name);
     }
