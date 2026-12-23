@@ -173,6 +173,25 @@ public sealed class SelfProfileProtocolTests
         Assert.Equal("no-store", image.Headers.CacheControl?.ToString());
         Assert.Equal(profile.Revision, image.Headers.ETag!.ToString());
         Assert.Equal("nosniff", image.Headers.GetValues("X-Content-Type-Options").Single());
+        if (source == "max-Png")
+        {
+            foreach (var side in new[] { 64, 128 })
+            {
+                using var read = new HttpRequestMessage(HttpMethod.Get, PandaAuthProfileApi.Avatar);
+                read.Headers.Add("X-Avatar-Size", side.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                using var thumbnail = await browser.SendAsync(read);
+                Assert.Equal(HttpStatusCode.OK, thumbnail.StatusCode);
+                Assert.Equal(profile.Revision, thumbnail.Headers.ETag!.ToString());
+                Assert.True(thumbnail.Headers.CacheControl?.NoStore);
+                var png = await thumbnail.Content.ReadAsByteArrayAsync();
+                Assert.Equal(side, System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(16)));
+                Assert.Equal(side, System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(20)));
+            }
+            using var invalid = new HttpRequestMessage(HttpMethod.Get, PandaAuthProfileApi.Avatar);
+            invalid.Headers.Add("X-Avatar-Size", new[] { "64", "128" });
+            using var rejected = await browser.SendAsync(invalid);
+            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        }
         using var delete = new HttpRequestMessage(HttpMethod.Delete, PandaAuthProfileApi.Avatar);
         delete.Headers.TryAddWithoutValidation("If-Match", profile.Revision);
         using var removed = await browser.SendAsync(delete);

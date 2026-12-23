@@ -77,14 +77,20 @@ public sealed class SelfProfileController(SelfProfileService profiles, SecurityE
     }
 
     [HttpGet("~" + PandaAuthProfileApi.Avatar), Authorize(Policy = ProfileAccess.ReadPolicy)]
-    public async Task<IActionResult> ReadAvatar([FromServices] ProfileAvatarService avatars, CancellationToken ct)
+    public async Task<IActionResult> ReadAvatar([FromServices] ProfileAvatarService avatars, [FromServices] ProfileAvatarDecoder decoder, CancellationToken ct)
     {
         try
         {
+            var size = Request.Headers["X-Avatar-Size"];
+            if (size.Count > 1 || size.Count == 1 && size[0] is not ("64" or "128"))
+                return Error("profile_request_invalid", 400);
             var result = await avatars.ReadAsync(ProfileAccess.ActorId(User)!, ct);
+            var bytes = result.Avatar.Bytes;
+            if (size.Count == 1)
+                bytes = await decoder.DecodeAsync(_ => Task.FromResult(result.Avatar.Bytes), ct, size[0] == "64" ? 64 : 128);
             Response.Headers.ETag = result.Revision;
             Response.Headers["X-Content-Type-Options"] = "nosniff";
-            return File(result.Avatar.Bytes, PandaAuth.Server.Domain.ProfileAvatar.MediaType);
+            return File(bytes, PandaAuth.Server.Domain.ProfileAvatar.MediaType);
         }
         catch (ProfileOperationException e) { return Error(e.Code, e.StatusCode); }
     }

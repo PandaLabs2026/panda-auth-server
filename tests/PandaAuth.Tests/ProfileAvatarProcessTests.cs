@@ -39,6 +39,18 @@ public sealed class ProfileAvatarProcessTests
         Assert.True(result.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }));
     }
 
+    [Theory]
+    [InlineData(64)]
+    [InlineData(128)]
+    public async Task Real_worker_produces_exact_square_thumbnail_from_legacy_rectangle(int size)
+    {
+        using var decoder = new ProfileAvatarDecoder();
+        var thumb = await decoder.DecodeAsync(ct => File.ReadAllBytesAsync(
+            Path.Combine(AppContext.BaseDirectory, "Fixtures", "ProfileAvatar", "seed.png"), ct), default, size);
+        Assert.Equal(size, System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(thumb.AsSpan(16)));
+        Assert.Equal(size, System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(thumb.AsSpan(20)));
+    }
+
     [Fact]
     public async Task Real_worker_rejects_malformed_input_and_releases_capacity_for_next_decode()
     {
