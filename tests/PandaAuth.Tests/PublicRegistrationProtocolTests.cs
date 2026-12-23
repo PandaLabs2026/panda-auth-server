@@ -401,7 +401,9 @@ public sealed class PublicRegistrationProtocolTests
         public Task SendAsync(string email, string subject, string htmlBody, CancellationToken ct)
         {
             Address = email;
-            Proof = Regex.Match(htmlBody, "<strong>([A-Za-z0-9_-]{32})</strong>").Groups[1].Value;
+            Proof = subject == EmailTemplates.PasswordReset(string.Empty).Subject
+                ? Regex.Match(htmlBody, "<p[^>]*>([A-Za-z0-9_-]{43})</p>").Groups[1].Value
+                : Regex.Match(htmlBody, "<strong>([A-Za-z0-9_-]{32})</strong>").Groups[1].Value;
             return Task.CompletedTask;
         }
 

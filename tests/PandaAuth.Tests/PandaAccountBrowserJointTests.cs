@@ -69,6 +69,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [InlineData("public-security")]
     [InlineData("public-security-zh")]
     [InlineData("public-credentials")]
+    [InlineData("public-recovery")]
     public Task AccountSecurityUsesNewPublicRegistration(string journey) =>
         RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, publicJourney: journey);
 
@@ -489,6 +490,14 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 return;
             }
             var loginHost = sameOrigin ? "account.pandacloud.cc" : "auth.pandacloud.cc";
+            // Mirror panda_account_recovery. Only the GET alias rewrites to the public flow.
+            if (accountSecurity && host == loginHost)
+            {
+                if (context.Request.Path.Value is "/login" or "/account/reset-password" or "/account/public/reset-password")
+                    context.Request.Headers["X-Panda-Recovery-Page"] = "enabled";
+                if (HttpMethods.IsGet(context.Request.Method) && context.Request.Path == "/forgot-password")
+                    context.Request.Path = "/account/public/forgot-password";
+            }
             if (sameOrigin && host == loginHost && context.Request.Path == "/login")
                 context.Request.Path = context.Request.Query["flow"].ToString() switch
                 {
