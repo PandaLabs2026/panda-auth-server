@@ -461,6 +461,24 @@ async function signOutFromMenu(account) {
   })()`), 'account menu logout');
 }
 
+async function withIndependentProfile(logout) {
+  const peer = spawn(process.execPath, process.argv.slice(1), { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+  const done = new Promise((resolve, reject) => {
+    peer.once('error', reject);
+    peer.once('exit', resolve);
+  });
+  try {
+    const ready = new Promise(resolve => peer.once('message', resolve));
+    assert.equal(await Promise.race([ready, done]), 'ready');
+    await logout();
+    peer.send('verify');
+    assert.equal(await done, 0, 'Independent profile must retain access to all three products');
+  } finally {
+    if (peer.connected) peer.disconnect();
+    await done;
+  }
+}
+
 async function sharedProducts(exit) {
   const products = {
     account: [origin, '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity', '/me/api/session', 'button.account-avatar'],
@@ -501,33 +519,52 @@ async function sharedProducts(exit) {
     await visible(products[name][3]);
   }
   assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, 1);
-  await select(exit);
-  await visible(products[exit][3]);
-  if (exit === 'bamboo') {
-    await command('Page.navigate', { url: products.bamboo[0] + '/' });
-    await rendered('选择工作区');
-    await clickLabel('退出');
-    await visible('a[href="/account/login"]');
-  } else {
-    await signOutFromMenu(exit === 'account');
-    if (exit === 'oasis') {
-      await rendered('退出未完成');
-      await clickLabel('重试退出');
+  if (process.send) {
+    // A fresh profile has its own cookies. IPC carries only synchronization signals.
+    const check = new Promise(resolve => {
+      process.once('message', resolve);
+      process.once('disconnect', () => resolve('cancel'));
+    });
+    process.send('ready');
+    assert.equal(await check, 'verify');
+    for (const name of tabs.keys()) {
+      await select(name);
+      await verify(name, true);
+      await visible(products[name][3]);
     }
-    const destination = products[exit][0] + (exit === 'account' ? '/me/signed-out' : '/');
-    await waitFor(() => evaluate(`location.origin + location.pathname === ${JSON.stringify(destination)}`), 'logout return');
+    assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/login')).length, 1);
+    process.disconnect();
+    return;
   }
-  await verify(exit, false);
-  for (const name of tabs.keys()) {
-    if (name === exit) continue;
-    activeTab = tabs.get(name);
-    assert.equal(await evaluate('document.visibilityState'), 'hidden');
-    await verify(name, false);
-    await select(name);
-    await waitFor(() => evaluate(`document.visibilityState === 'visible' &&
-      !document.querySelector(${JSON.stringify(products[name][3])})`), name + ' protected menu removed');
-  }
-  assert(!network.some(x => x.startsWith('GET ' + issuer + '/connect/')));
+  await withIndependentProfile(async () => {
+    await select(exit);
+    await visible(products[exit][3]);
+    if (exit === 'bamboo') {
+      await command('Page.navigate', { url: products.bamboo[0] + '/' });
+      await rendered('选择工作区');
+      await clickLabel('退出');
+      await visible('a[href="/account/login"]');
+    } else {
+      await signOutFromMenu(exit === 'account');
+      if (exit === 'oasis') {
+        await rendered('退出未完成');
+        await clickLabel('重试退出');
+      }
+      const destination = products[exit][0] + (exit === 'account' ? '/me/signed-out' : '/');
+      await waitFor(() => evaluate(`location.origin + location.pathname === ${JSON.stringify(destination)}`), 'logout return');
+    }
+    await verify(exit, false);
+    for (const name of tabs.keys()) {
+      if (name === exit) continue;
+      activeTab = tabs.get(name);
+      assert.equal(await evaluate('document.visibilityState'), 'hidden');
+      await verify(name, false);
+      await select(name);
+      await waitFor(() => evaluate(`document.visibilityState === 'visible' &&
+        !document.querySelector(${JSON.stringify(products[name][3])})`), name + ' protected menu removed');
+    }
+    assert(!network.some(x => x.startsWith('GET ' + issuer + '/connect/')));
+  });
   await select('account');
   await go('account');
   await waitFor(() => evaluate('location.pathname === "/login"'), 'explicit login after product logout');
