@@ -310,7 +310,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             ["IdentityWorkspace:CloudRoleId"] = selfCloud ? reader.Id : "",
             ["Auth:CloudAdminSubject"] = selfCloud ? OperatorSubject : "",
             ["IdentityWorkspace:ActionChannelSecret"] = identityAdmin ? ActionSecret : "",
-        }, userId: OperatorSubject);
+        }, userId: OperatorSubject, ownedSalesBrowser: joint is not null);
         await RegisterClientAsync(auth);
         if (salesDecision)
         {
