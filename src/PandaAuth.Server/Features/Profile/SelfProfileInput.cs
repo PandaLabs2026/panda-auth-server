@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Net.Mail;
 using System.Text;
 using System.Text.Json;
@@ -36,7 +37,8 @@ public static partial class SelfProfileInput
                 {
                     case "displayName":
                         if (property.Value.ValueKind != JsonValueKind.String) throw InvalidRequest();
-                        displayName = NormalizeDisplayName(property.Value.GetString()!);
+                        displayName = property.Value.GetString()!.Trim();
+                        ValidateScalars(displayName, 1, MaxJsonBytes);
                         break;
                     case "biography":
                         if (property.Value.ValueKind == JsonValueKind.Null) break;
@@ -59,6 +61,34 @@ public static partial class SelfProfileInput
         var normalized = value.Trim();
         ValidateScalars(normalized, 1, 80);
         return normalized;
+    }
+
+    internal static string NormalizePublicDisplayName(string value)
+    {
+        const string code = "profile_display_name_invalid";
+        var name = value.Trim();
+        var remaining = name.AsSpan();
+        var visible = false;
+        while (!remaining.IsEmpty)
+        {
+            if (Rune.DecodeFromUtf16(remaining, out var rune, out var consumed) != OperationStatus.Done)
+                throw new ProfileInputException(code, 422);
+
+            var category = Rune.GetUnicodeCategory(rune);
+            // Join controls support legitimate scripts and emoji sequences.
+            if (category is UnicodeCategory.Control or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator
+                || category == UnicodeCategory.Format && rune.Value is not (0x200C or 0x200D)
+                || rune.Value is 0x034F or 0x115F or 0x1160 or 0x2800 or 0x3164 or 0xFFA0)
+                throw new ProfileInputException(code, 422);
+
+            visible |= category is not (UnicodeCategory.Format or UnicodeCategory.SpaceSeparator
+                or UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark);
+            remaining = remaining[consumed..];
+        }
+
+        if (!visible || new StringInfo(name).LengthInTextElements > 40)
+            throw new ProfileInputException(code, 422);
+        return name;
     }
 
     public static string NormalizeContactAddress(string address)

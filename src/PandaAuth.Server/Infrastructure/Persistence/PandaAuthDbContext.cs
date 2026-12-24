@@ -150,7 +150,6 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.HasKey(x => x.UserId);
             entity.Property(x => x.UserId).HasMaxLength(450);
             entity.HasOne<PandaUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
-            entity.Property(x => x.DisplayName).HasMaxLength(80);
             entity.Property(x => x.Biography).HasMaxLength(1000);
             entity.Property(x => x.ContactEmail).HasMaxLength(256);
             entity.Property(x => x.Revision).HasMaxLength(32).IsConcurrencyToken();

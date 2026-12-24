@@ -1,5 +1,8 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Profile;
 using PandaAuth.Server.Infrastructure.Persistence;
@@ -102,17 +105,20 @@ public sealed class SelfProfileServiceTests
             SelfProfileInput.ParsePatch("{\"displayName\":\"rejected\"}"), "profile-test"))).StatusCode);
         Assert.Empty(await db.UserProfiles.ToListAsync());
     }
-    [PostgresFact]
-    public async Task Unicode_scalar_limits_roundtrip_without_utf16_parameter_truncation()
+    [PostgresTheory]
+    [InlineData(AccountAudience.Platform, 80, "🐼")]
+    [InlineData(AccountAudience.Public, 40, "👩‍💻")]
+    public async Task Unicode_names_roundtrip_without_truncation(AccountAudience audience, int length, string character)
     {
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
         string id;
-        var name = string.Concat(Enumerable.Repeat("🐼", 80));
+        var name = string.Concat(Enumerable.Repeat(character, length));
         var biography = string.Concat(Enumerable.Repeat("🐼", 1000));
         await using (var scope = fixture.Services.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
-            var user = new PandaUser(); db.Users.Add(user); await db.SaveChangesAsync(); id = user.Id;
+            var user = new PandaUser { Audience = audience };
+            db.Users.Add(user); await db.SaveChangesAsync(); id = user.Id;
             var patch = SelfProfileInput.ParsePatch(System.Text.Json.JsonSerializer.Serialize(new { displayName = name, biography }));
             var first = await Service(db).PatchAsync(id, "\"0\"", patch, "unicode-profile");
             await Service(db).PatchAsync(id, first.Revision, patch, "unicode-profile");
@@ -121,5 +127,37 @@ public sealed class SelfProfileServiceTests
         var saved = await Service(check.ServiceProvider.GetRequiredService<PandaAuthDbContext>()).ReadAsync(id);
         Assert.Equal(name, saved.DisplayName);
         Assert.Equal(biography, saved.Biography);
+    }
+
+    [PostgresFact]
+    public async Task Display_name_migration_preserves_existing_names_and_refuses_lossy_downgrade()
+    {
+        const string previous = "20261224001618_PublicAccountNumbers";
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync(migrate: false);
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync(previous);
+        var user = new PandaUser { Audience = AccountAudience.Public };
+        var original = new string('x', 80);
+        db.Users.Add(user);
+        db.UserProfiles.Add(SelfProfileService.NewNamedProfile(user.Id, original, DateTimeOffset.UtcNow));
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        await migrator.MigrateAsync();
+        var service = Service(db);
+        var current = await service.ReadAsync(user.Id);
+        Assert.Equal(original, current.DisplayName);
+        await migrator.MigrateAsync(previous);
+        Assert.Equal(original, (await service.ReadAsync(user.Id)).DisplayName);
+        await migrator.MigrateAsync();
+
+        var name = string.Concat(Enumerable.Repeat("👩‍💻", 40));
+        await service.PatchAsync(user.Id, current.Revision,
+            new ProfileTextPatch(true, name, false, null), "display-name-upgrade");
+        var error = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(previous));
+        Assert.Equal(PostgresErrorCodes.StringDataRightTruncation, error.SqlState);
+        Assert.Equal(name, (await service.ReadAsync(user.Id)).DisplayName);
     }
 }
