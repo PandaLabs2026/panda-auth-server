@@ -10,31 +10,31 @@ namespace PandaAuth.Server.Features.Account;
 public sealed partial class MfaController
 {
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    public sealed record SalesAdministratorConfirmation(
-        [property: JsonRequired] SalesAdministratorDecision Decision,
+    public sealed record HostedOperationConfirmation(
+        [property: JsonRequired] HostedOperationContext Operation,
         [property: JsonRequired] string CurrentPassword,
         [property: JsonRequired] string TotpCode);
 
-    [HttpPost("~" + SalesAdministratorDecisionApi.HostedProof)]
+    [HttpPost("~" + HostedOperationProofApi.Issue)]
     [ValidateAntiForgeryToken]
     [RequestSizeLimit(2048)]
-    public async Task<IActionResult> AuthorizeSalesAdministratorDecision([FromBody] SalesAdministratorConfirmation? input,
-        [FromServices] SalesAdministratorProof proofs, [FromServices] IConfiguration config, CancellationToken ct)
+    public async Task<IActionResult> AuthorizeHostedOperation([FromBody] HostedOperationConfirmation? input,
+        [FromServices] HostedOperationProof proofs, [FromServices] IConfiguration config, CancellationToken ct)
     {
-        if (!config.GetValue<bool>(SalesAdministratorProof.EnabledKey)) return NotFound();
+        if (!config.GetValue<bool>(HostedOperationProof.EnabledKey)) return NotFound();
         var browser = HostedSecurityHandoff.Current(HttpContext);
         if (browser?.Scheme != LoginSessionService.PublicScheme || await CurrentAsync() is not
             { Audience: AccountAudience.Public, Status: PandaAuth.Shared.UserStatus.Active, TwoFactorEnabled: true, EmailConfirmed: true } user ||
             user.Id != browser.Subject || user.EmailActivationPending) return Forbid();
-        if (input?.Decision is not { } decision || !decision.IsValid() ||
+        if (input?.Operation is not { } operation || !operation.IsValid() ||
             string.IsNullOrEmpty(input.CurrentPassword) || input.TotpCode is not { Length: 6 } ||
             !input.TotpCode.All(char.IsAsciiDigit) ||
-            !Uri.TryCreate(browser.Location, UriKind.Absolute, out var target) || target.Fragment != "#state=" + decision.State)
+            !Uri.TryCreate(browser.Location, UriKind.Absolute, out var target) || target.Fragment != "#state=" + operation.State)
             return BadRequest();
         if (RateGate(user.Id) is { } limited) return limited;
         if (!await users.CheckPasswordAsync(user, input.CurrentPassword) ||
             !await totpFactors.VerifyAsync(user.Id, input.TotpCode, ct)) return Forbid();
-        var proof = await proofs.IssueAsync(user, browser.Sid, decision, ct);
-        return proof is { } id ? Ok(new SalesAdministratorDecisionProof(id)) : Forbid();
+        var proof = await proofs.IssueAsync(user, browser.Sid, operation, ct);
+        return proof is { } id ? Ok(new HostedOperationGrant(id)) : Forbid();
     }
 }

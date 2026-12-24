@@ -286,7 +286,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             ["Profile:HostedSecurityBundle"] = accountSecurity ? Required("PANDA_AUTH_HOSTED_SECURITY_BUNDLE") : "",
             ["Profile:HostedSecurityClientId"] = hostedSecurity ? Client : "",
             ["Profile:HostedSecurityReturnUri"] = hostedSecurity ? AccountOrigin + "me/security" : "",
-            [SalesAdministratorProof.EnabledKey] = salesDecision.ToString(),
+            [HostedOperationProof.EnabledKey] = salesDecision.ToString(),
             ["IdentityWorkspace:CloudRoleOnly"] = selfCloud.ToString(),
             ["IdentityWorkspace:CloudRoleRevision"] = selfCloud ? "test-1" : "",
             ["IdentityWorkspace:CloudRoleId"] = selfCloud ? reader.Id : "",
@@ -708,7 +708,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         {
             await using var db = auth.Context();
             Assert.Single(await db.MfaChallenges.Where(row => row.SubjectId == OperatorSubject &&
-                row.Purpose == "self.sales-administrator.decide" && row.ConsumedAt != null).ToListAsync());
+                row.Purpose == HostedOperationProof.Purpose && row.ConsumedAt != null).ToListAsync());
         }
         if (publicJourney == "public-security-zh")
             Assert.Equal([true, true], returnReceipts); // Lost response, then a fresh handoff.
