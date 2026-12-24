@@ -8,7 +8,6 @@ public sealed class UserProfile
     public required string UserId { get; set; }
     public string? DisplayName { get; set; }
     public string? Biography { get; set; }
-    public string? Language { get; set; }
     public string? ContactEmail { get; set; }
     public ProfileContactEmailState ContactEmailState { get; set; }
     // Stored without HTTP quotes; the API exposes this as a strong ETag.

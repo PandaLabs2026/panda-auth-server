@@ -11,6 +11,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     public DbSet<PublicRegistrationChallenge> PublicRegistrationChallenges => Set<PublicRegistrationChallenge>();
     public DbSet<PublicAccountNumber> PublicAccountNumbers => Set<PublicAccountNumber>();
     public DbSet<UserProfile> UserProfiles => Set<UserProfile>();
+    public DbSet<PublicAccountPreferences> PublicAccountPreferences => Set<PublicAccountPreferences>();
     public DbSet<ProfileOrganizationVisibility> ProfileOrganizationVisibilities => Set<ProfileOrganizationVisibility>();
     public DbSet<ProfileAvatar> ProfileAvatars => Set<ProfileAvatar>();
     public DbSet<ProfileContactChallenge> ProfileContactChallenges => Set<ProfileContactChallenge>();
@@ -140,19 +141,27 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.HasIndex(x => x.Number).IsUnique();
             entity.HasOne<PandaUser>().WithOne().HasForeignKey<PublicAccountNumber>(x => x.UserId);
         });
+        builder.Entity<PublicAccountPreferences>(entity =>
+        {
+            entity.ToTable("panda_public_account_preferences", table =>
+                table.HasCheckConstraint("CK_public_account_preferences_language", "\"Language\" IN ('zh-CN', 'en')"));
+            entity.HasKey(x => x.UserId);
+            entity.Property(x => x.UserId).HasMaxLength(450);
+            entity.Property(x => x.Language).HasMaxLength(5);
+            entity.HasOne<PandaUser>().WithOne().HasForeignKey<PublicAccountPreferences>(x => x.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
         builder.Entity<UserProfile>(entity =>
         {
             entity.ToTable("panda_user_profiles", table =>
             {
                 table.HasCheckConstraint("CK_profile_revision", "\"Revision\" ~ '^[a-f0-9]{32}$'");
-                table.HasCheckConstraint("CK_profile_language", "\"Language\" IN ('zh-CN', 'en')");
                 table.HasCheckConstraint("CK_profile_contact_state", "(\"ContactEmailState\" = 0 AND \"ContactEmail\" IS NULL) OR (\"ContactEmailState\" IN (1, 2) AND \"ContactEmail\" IS NOT NULL)");
             });
             entity.HasKey(x => x.UserId);
             entity.Property(x => x.UserId).HasMaxLength(450);
             entity.HasOne<PandaUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
             entity.Property(x => x.Biography).HasMaxLength(1000);
-            entity.Property(x => x.Language).HasMaxLength(5);
             entity.Property(x => x.ContactEmail).HasMaxLength(256);
             entity.Property(x => x.Revision).HasMaxLength(32).IsConcurrencyToken();
         });

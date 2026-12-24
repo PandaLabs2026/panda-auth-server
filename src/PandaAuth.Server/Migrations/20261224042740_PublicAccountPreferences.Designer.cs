@@ -12,8 +12,8 @@ using PandaAuth.Server.Infrastructure.Persistence;
 namespace PandaAuth.Server.Migrations
 {
     [DbContext(typeof(PandaAuthDbContext))]
-    [Migration("20261224034456_PublicProfileLanguage")]
-    partial class PublicProfileLanguage
+    [Migration("20261224042740_PublicAccountPreferences")]
+    partial class PublicAccountPreferences
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -1130,6 +1130,25 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("panda_public_account_numbers", (string)null);
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.PublicAccountPreferences", b =>
+                {
+                    b.Property<string>("UserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.Property<string>("Language")
+                        .IsRequired()
+                        .HasMaxLength(5)
+                        .HasColumnType("character varying(5)");
+
+                    b.HasKey("UserId");
+
+                    b.ToTable("panda_public_account_preferences", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_public_account_preferences_language", "\"Language\" IN ('zh-CN', 'en')");
+                        });
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.PublicRegistrationChallenge", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1396,10 +1415,6 @@ namespace PandaAuth.Server.Migrations
                     b.Property<string>("DisplayName")
                         .HasColumnType("text");
 
-                    b.Property<string>("Language")
-                        .HasMaxLength(5)
-                        .HasColumnType("character varying(5)");
-
                     b.Property<string>("Revision")
                         .IsConcurrencyToken()
                         .IsRequired()
@@ -1414,8 +1429,6 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("panda_user_profiles", null, t =>
                         {
                             t.HasCheckConstraint("CK_profile_contact_state", "(\"ContactEmailState\" = 0 AND \"ContactEmail\" IS NULL) OR (\"ContactEmailState\" IN (1, 2) AND \"ContactEmail\" IS NOT NULL)");
-
-                            t.HasCheckConstraint("CK_profile_language", "\"Language\" IN ('zh-CN', 'en')");
 
                             t.HasCheckConstraint("CK_profile_revision", "\"Revision\" ~ '^[a-f0-9]{32}$'");
                         });
@@ -1596,6 +1609,15 @@ namespace PandaAuth.Server.Migrations
                     b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
                         .WithOne()
                         .HasForeignKey("PandaAuth.Server.Domain.PublicAccountNumber", "UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.PublicAccountPreferences", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
+                        .WithOne()
+                        .HasForeignKey("PandaAuth.Server.Domain.PublicAccountPreferences", "UserId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

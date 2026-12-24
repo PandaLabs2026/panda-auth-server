@@ -34,6 +34,8 @@ public sealed class SelfProfileServiceTests
         await service.WriteLanguageAsync(user.Id, "en", default);
         var profile = await service.ReadAsync(user.Id);
         Assert.Null(profile.DisplayName);
+        Assert.Equal("\"0\"", profile.Revision);
+        Assert.Empty(await db.UserProfiles.ToListAsync());
 
         await using var second = fixture.Services.CreateAsyncScope();
         var secondService = Service(second.ServiceProvider.GetRequiredService<PandaAuthDbContext>());
