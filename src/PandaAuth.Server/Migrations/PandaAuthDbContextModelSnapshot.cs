@@ -1393,6 +1393,10 @@ namespace PandaAuth.Server.Migrations
                     b.Property<string>("DisplayName")
                         .HasColumnType("text");
 
+                    b.Property<string>("Language")
+                        .HasMaxLength(5)
+                        .HasColumnType("character varying(5)");
+
                     b.Property<string>("Revision")
                         .IsConcurrencyToken()
                         .IsRequired()
@@ -1407,6 +1411,8 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("panda_user_profiles", null, t =>
                         {
                             t.HasCheckConstraint("CK_profile_contact_state", "(\"ContactEmailState\" = 0 AND \"ContactEmail\" IS NULL) OR (\"ContactEmailState\" IN (1, 2) AND \"ContactEmail\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_profile_language", "\"Language\" IN ('zh-CN', 'en')");
 
                             t.HasCheckConstraint("CK_profile_revision", "\"Revision\" ~ '^[a-f0-9]{32}$'");
                         });

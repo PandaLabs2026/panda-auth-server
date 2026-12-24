@@ -77,6 +77,36 @@ public sealed class SelfProfileService(PandaAuthDbContext db, SecurityEventWrite
         return result;
     }
 
+    internal async Task<string?> ReadLanguageAsync(string actorId, CancellationToken ct)
+    {
+        var result = await (
+            from user in db.Users.AsNoTracking()
+            where user.Id == actorId && user.Status == UserStatus.Active && user.Audience == AccountAudience.Public
+            join profile in db.UserProfiles.AsNoTracking() on user.Id equals profile.UserId into profiles
+            from profile in profiles.DefaultIfEmpty()
+            select new { Language = profile == null ? null : profile.Language }
+        ).SingleOrDefaultAsync(ct);
+        if (result is null) throw Denied();
+        return result.Language;
+    }
+
+    internal async Task WriteLanguageAsync(string actorId, string language, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (await LockActorAsync(actorId, ct) != AccountAudience.Public) throw Denied();
+        var changed = await db.UserProfiles.Where(profile => profile.UserId == actorId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(profile => profile.Language, language), ct);
+        if (changed == 0)
+        {
+            db.UserProfiles.Add(new UserProfile
+            {
+                UserId = actorId, Language = language, Revision = NewRevision(), UpdatedAt = clock.GetUtcNow(),
+            });
+            await db.SaveChangesAsync(ct);
+        }
+        await transaction.CommitAsync(ct);
+    }
+
     internal sealed record Write(UserProfile Profile, string? PreviousRevision);
 
     internal async Task<AccountAudience> LockActorAsync(string actorId, CancellationToken ct)

@@ -145,12 +145,14 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.ToTable("panda_user_profiles", table =>
             {
                 table.HasCheckConstraint("CK_profile_revision", "\"Revision\" ~ '^[a-f0-9]{32}$'");
+                table.HasCheckConstraint("CK_profile_language", "\"Language\" IN ('zh-CN', 'en')");
                 table.HasCheckConstraint("CK_profile_contact_state", "(\"ContactEmailState\" = 0 AND \"ContactEmail\" IS NULL) OR (\"ContactEmailState\" IN (1, 2) AND \"ContactEmail\" IS NOT NULL)");
             });
             entity.HasKey(x => x.UserId);
             entity.Property(x => x.UserId).HasMaxLength(450);
             entity.HasOne<PandaUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
             entity.Property(x => x.Biography).HasMaxLength(1000);
+            entity.Property(x => x.Language).HasMaxLength(5);
             entity.Property(x => x.ContactEmail).HasMaxLength(256);
             entity.Property(x => x.Revision).HasMaxLength(32).IsConcurrencyToken();
         });

@@ -22,6 +22,40 @@ public sealed class SelfProfileController(SelfProfileService profiles, SecurityE
         catch (ProfileOperationException e) { return Error(e.Code, e.StatusCode); }
     }
 
+    [HttpGet("~" + PandaAuthProfileApi.Language), Authorize(Policy = ProfileAccess.ReadPolicy)]
+    public async Task<IActionResult> ReadLanguage(CancellationToken ct)
+    {
+        try { return Ok(new ProfileLanguageDto(await profiles.ReadLanguageAsync(ProfileAccess.ActorId(User)!, ct))); }
+        catch (ProfileOperationException e) { return Error(e.Code, e.StatusCode); }
+    }
+
+    [HttpPut("~" + PandaAuthProfileApi.Language), Authorize(Policy = ProfileAccess.WritePolicy)]
+    [RequestSizeLimit(1024)]
+    public async Task<IActionResult> WriteLanguage(CancellationToken ct)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(await ReadJsonAsync(ct),
+                new JsonDocumentOptions { MaxDepth = 2, AllowDuplicateProperties = false });
+            if (json.RootElement.ValueKind != JsonValueKind.Object)
+                return Error("profile_request_invalid", 400);
+            var fields = json.RootElement.EnumerateObject();
+            if (!fields.MoveNext() || !fields.Current.NameEquals("language") ||
+                fields.Current.Value.ValueKind != JsonValueKind.String)
+                return Error("profile_request_invalid", 400);
+            string? language;
+            try { language = fields.Current.Value.GetString(); }
+            catch (InvalidOperationException) { return Error("profile_request_invalid", 400); }
+            if (fields.MoveNext()) return Error("profile_request_invalid", 400);
+            if (language is not ("zh-CN" or "en")) return Error("profile_value_invalid", 422);
+            await profiles.WriteLanguageAsync(ProfileAccess.ActorId(User)!, language, ct);
+            return Ok(new ProfileLanguageDto(language));
+        }
+        catch (JsonException) { return Error("profile_request_invalid", 400); }
+        catch (ProfileInputException e) { return Error(e.Code, e.StatusCode); }
+        catch (ProfileOperationException e) { return Error(e.Code, e.StatusCode); }
+    }
+
     [HttpPost("~" + PandaAuthProfileApi.HostedSecurity), Authorize(Policy = ProfileAccess.ReadPolicy)]
     [RequestSizeLimit(2048)]
     public IActionResult BeginHostedSecurity([FromBody] HostedSecurityRequest? request,
