@@ -9,21 +9,32 @@
     var loginPath = BrowserLogin.PathFor(Context.Request, legacyPublic, useEmail);
     var recoveryReturn = BrowserLogin.RecoveryReturn(Context.Request, Model.Continuation, Model.ReturnUrl);
     var recoveryPath = BrowserLogin.RecoveryPath(Context.Request, isPublic);
+    var userNameInvalid = ViewData.ModelState.TryGetValue(nameof(Model.UserName), out var userNameState) && userNameState.Errors.Count > 0;
+    var passwordInvalid = ViewData.ModelState.TryGetValue(nameof(Model.Password), out var passwordState) && passwordState.Errors.Count > 0;
     if (isPublic)
         ViewData["PublicIdentityName"] = "Panda Labs";
 }
 
+@if (Model.Continuation is not null)
+{
+    <p class="login-context">@copy.T("使用 Panda Labs 账号登录，验证后继续刚才的操作。")</p>
+}
 <form action="@loginPath" asp-antiforgery="true" method="post">
     <input type="hidden" asp-for="ReturnUrl" />
     @if (Model.Continuation is not null)
     {
         <input type="hidden" asp-for="Continuation" />
     }
-    <div asp-validation-summary="All" class="error" role="alert" tabindex="-1" autofocus="@(ViewData.ModelState.IsValid ? null : "autofocus")"></div>
+    <div id="login-error" asp-validation-summary="All" class="error" role="alert" tabindex="-1" autofocus="@(ViewData.ModelState.IsValid ? null : "autofocus")"></div>
     <label asp-for="UserName">@copy.T(useEmail ? "邮箱" : "用户名")</label>
-    <input asp-for="UserName" type="text" inputmode="@(useEmail ? "email" : null)" autocomplete="username" autofocus />
+    <input asp-for="UserName" type="text" inputmode="@(useEmail ? "email" : null)" autocomplete="username"
+           aria-invalid="@(userNameInvalid ? "true" : null)"
+           aria-describedby="@(userNameInvalid ? "login-error" : null)"
+           autofocus="@(ViewData.ModelState.IsValid ? "autofocus" : null)" />
     <label asp-for="Password">@copy.T("密码")</label>
-    <input asp-for="Password" type="password" autocomplete="current-password" />
+    <input asp-for="Password" type="password" autocomplete="current-password"
+           aria-invalid="@(passwordInvalid ? "true" : null)"
+           aria-describedby="@(passwordInvalid ? "login-error" : null)" />
     @if (ViewData["Notice"] is string notice)
     {
         <div class="notice" role="status">@copy.T(notice)</div>

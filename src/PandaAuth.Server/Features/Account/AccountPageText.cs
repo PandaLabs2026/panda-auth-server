@@ -24,6 +24,7 @@ internal sealed class AccountPageText(HttpRequest request)
     public string T(string text) => Language != "en" ? text : text switch
     {
         "登录" => "Sign in",
+        "使用 Panda Labs 账号登录，验证后继续刚才的操作。" => "Sign in with your Panda Labs account to continue where you left off.",
         "邮箱" => "Email",
         "用户名" => "Username",
         "密码" => "Password",
