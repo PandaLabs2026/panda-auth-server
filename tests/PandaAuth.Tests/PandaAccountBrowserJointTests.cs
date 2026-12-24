@@ -239,8 +239,6 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var clock = new FixtureClock();
         var journey = new ConcurrentQueue<string>();
         var returnReceipts = new ConcurrentQueue<bool>();
-        long? salesActionStep = null;
-        string? salesActionCode = null;
         await using var auth = await SecurityProtocolFixture.CreateAsync(services =>
         {
             if (inline) services.AddSingleton(new ReviewedRole(reader.Id, "reader", "fixture-v1"));
@@ -249,7 +247,6 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             services.AddSingleton<IEmailSender>(mail);
             services.RemoveAll<IPwnedPasswordChecker>();
             services.AddSingleton<IPwnedPasswordChecker>(new StubPwnedChecker());
-            if (salesDecision) services.AddSingleton<ILogger<MfaController>>(new HostedProofTrace(journey));
             if (identityAdmin)
             {
                 services.AddSingleton<TimeProvider>(clock);
@@ -614,24 +611,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     await Task.Delay(TimeSpan.FromSeconds(untilNextStep + 1), context.RequestAborted);
                 }
                 else if (selfCloud || otpPath == "/__fixture/action-code") clock.Advance();
-                var codeTime = clock.GetUtcNow();
-                var code = auth.CurrentTotpCode(codeTime);
-                if (salesDecision && otpPath == "/__fixture/action-code")
-                {
-                    salesActionStep = codeTime.ToUnixTimeSeconds() / 30;
-                    salesActionCode = code;
-                }
-                await context.Response.WriteAsJsonAsync(new { code });
+                await context.Response.WriteAsJsonAsync(new { code = auth.CurrentTotpCode(clock.GetUtcNow()) });
                 return;
-            }
-            if (salesDecision && context.Request.Method == "POST" && context.Request.Path == HostedOperationProofApi.Issue)
-            {
-                context.Request.EnableBuffering();
-                using var confirmation = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted);
-                context.Request.Body.Position = 0;
-                var fields = confirmation.RootElement;
-                journey.Enqueue($"Hosted proof fixture input: passwordMatched={fields.GetProperty("currentPassword").GetString() == auth.AdminPassword}; " +
-                    $"actionCodeMatched={salesActionCode is not null && fields.GetProperty("totpCode").GetString() == salesActionCode}.");
             }
             if (hostedAssets is not null && host == "auth.pandacloud.cc" &&
                 context.Request.Method == HttpMethods.Get)
@@ -724,18 +705,6 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
-            if (salesDecision)
-            {
-                await using var db = auth.Context();
-                var actor = await db.Users.AsNoTracking().SingleAsync(item => item.Id == OperatorSubject);
-                var factor = await db.TotpFactors.AsNoTracking().SingleAsync(item => item.UserId == OperatorSubject);
-                var version = AccountSecurityVersion.From(actor);
-                var activeLogin = await db.AccountBrowserSessions.AnyAsync(row => row.UserId == OperatorSubject &&
-                    row.SecurityVersion == version && row.ExpiresAt > DateTimeOffset.UtcNow);
-                output.WriteLine($"Sales proof diagnostic: public={actor.Audience == AccountAudience.Public}; " +
-                    $"confirmed={actor.EmailConfirmed && !actor.EmailActivationPending}; secondStepIssued={salesActionStep.HasValue}; " +
-                    $"secondStepConsumed={salesActionStep.HasValue && factor.LastAcceptedTimeStep == salesActionStep}; activeLogin={activeLogin}.");
-            }
             throw;
         }
         await gateway.StopAsync();
@@ -1104,20 +1073,6 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             });
             next(app);
         };
-    }
-
-    private sealed class HostedProofTrace(ConcurrentQueue<string> messages) : ILogger<MfaController>
-    {
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Debug;
-
-        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
-            Func<TState, Exception?, string> formatter)
-        {
-            if (logLevel == LogLevel.Debug && state is IReadOnlyList<KeyValuePair<string, object?>> tags &&
-                tags.Any(tag => tag.Key == "{OriginalFormat}" && Equals(tag.Value, "Hosted operation proof refused at {Stage}")))
-                messages.Enqueue(formatter(state, exception));
-        }
     }
 
     private sealed class FixtureClock : TimeProvider
