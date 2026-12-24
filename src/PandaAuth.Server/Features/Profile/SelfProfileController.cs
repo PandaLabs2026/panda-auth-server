@@ -28,6 +28,24 @@ public sealed class SelfProfileController(SelfProfileService profiles, SecurityE
         [FromServices] HostedSecurityHandoff handoff) =>
         handoff.Issue(User, request?.State) is { } ticket ? Ok(ticket) : Forbid();
 
+    [HttpPost("~" + HostedOperationProofApi.Redeem), Authorize(Policy = ProfileAccess.WritePolicy)]
+    [RequestSizeLimit(1024)]
+    public async Task<IActionResult> RedeemHostedOperation([FromBody] HostedOperationRedemption? input,
+        [FromServices] HostedOperationProof proofs, [FromServices] UserService userDirectory,
+        [FromServices] IConfiguration config, CancellationToken ct)
+    {
+        if (!config.GetValue<bool>(HostedOperationProof.EnabledKey)) return Error("profile_unavailable", 404);
+        if (input?.Operation is not { } operation || !operation.IsValid() || input.ProofId == Guid.Empty)
+            return Error("profile_request_invalid", 400);
+        if (User.GetPresenters() is not [var presenter] || presenter != config["Profile:HostedSecurityClientId"] ||
+            !User.HasClaim(AccountAdmission.PublicLoginContextClaim, "true") ||
+            User.GetClaims(PandaAuthClaims.SsoSessionId) is not [var sid] ||
+            await userDirectory.FindByIdAsync(ProfileAccess.ActorId(User)!) is not { } actor)
+            return Error("profile_permission_denied", 403);
+        var verified = await proofs.RedeemAsync(actor, sid, input, ct);
+        return verified is { } at ? Ok(new HostedOperationVerification(at)) : Error("profile_permission_denied", 403);
+    }
+
     [HttpPatch, Authorize(Policy = ProfileAccess.WritePolicy)]
     public async Task<IActionResult> Patch(CancellationToken ct)
     {

@@ -10,7 +10,8 @@ const emailOnly = loginMode === 'email';
 const totpChange = ['public-totp-password', 'public-totp-email'].includes(journeyMode);
 const registerSecurity = journeyMode === 'public-rotation-lost' || journeyMode === 'public-rotation' || totpChange || ['public-security', 'public-security-zh', 'public-credentials', 'public-recovery'].includes(journeyMode);
 const recoveryPeer = ['recovery-peer', 'rotation-peer'].includes(journeyMode);
-const hostedSecurity = recoveryPeer || registerSecurity || journeyMode === 'hosted-security';
+const salesDecision = ['sales-administrator', 'sales-administrator-decline'].includes(journeyMode);
+const hostedSecurity = recoveryPeer || registerSecurity || journeyMode === 'hosted-security' || salesDecision;
 const productJourney = ['exit-account', 'exit-oasis', 'exit-bamboo'].includes(journeyMode);
 const deviceJourney = ['devices', 'devices-menu', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
 const chinese = journeyMode === 'public-security-zh';
@@ -248,6 +249,8 @@ try {
     await sharedProducts(journeyMode.slice(5));
   } else if (deviceJourney) {
     await deviceSessions();
+  } else if (salesDecision) {
+    await salesAdministrator(journeyMode === 'sales-administrator-decline');
   } else if (journeyMode === 'account-oasis' || journeyMode === 'oasis-first') {
     await sharedOasis(journeyMode === 'oasis-first');
   } else if (journeyMode === 'drafts') {
@@ -1526,6 +1529,49 @@ async function registerAndSubscribe() {
   await waitFor(() => evaluate(`Array.from(document.querySelectorAll("table tr")).some(
     row => row.innerText.includes("browser-admin-app") && row.innerText.includes("已上架"))`), 'published application');
   console.log('Real public registration and zero-value subscription plus platform operator order review and publication verified.');
+}
+
+async function salesAdministrator(decline) {
+  await navigate('/me/login?continue=1&returnUrl=%2Fme%2Forganizations');
+  await waitFor(() => evaluate('location.pathname === "/login"'), 'Account sign-in');
+  const password = await evaluate('fetch("/__fixture/operator").then(r => r.json()).then(x => x.password)');
+  await login(operatorLogin, password);
+  await visible('input[name=Code]');
+  await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
+  await submit('input[name=Code]');
+  await waitFor(() => evaluate('location.pathname === "/me/organizations"'), 'Sales nominations');
+  assert.equal(await evaluate('fetch("/me/api/session").then(r => r.json()).then(s => s.subject)'), platformSubject);
+
+  const review = async () => {
+    await clickLabel(decline ? 'Decline nomination' : 'Accept administrator nomination');
+    await waitFor(() => evaluate('location.pathname === "/me/hosted-security" && location.hash === ""'), 'same-origin Sales verification');
+    await visible('input[name=password]');
+    await rendered('Joint Sales');
+  };
+  await review();
+  if (!decline) {
+    await fill('input[name=password]', password + 'wrong');
+    await fill('input[name=code]', '000000');
+    await submit('input[name=password]');
+    await rendered('Verification wasn’t completed. Return to My organizations to review the nomination.');
+    await clickLabel('Back to My organizations');
+    await review();
+  }
+  const code = await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(r => r.code)');
+  await fill('input[name=password]', password);
+  await fill('input[name=code]', code);
+  await submit('input[name=password]');
+  await rendered(decline ? 'You declined the nomination.' : 'You accepted the nomination. An operator still needs to complete setup.');
+  const route = await evaluate('Array.from(document.links).find(link => link.textContent.trim() === "Open organization center")?.getAttribute("href")');
+  if (decline) assert.equal(route, undefined);
+  else assert.match(route, /^\/org\/[a-f0-9-]{36}$/);
+  const { cookies } = await command('Network.getCookies', { urls: [origin + '/me/'] });
+  assert(!cookies.some(cookie => cookie.name === '__Host-PandaSecurityHandoff'));
+  await clickLabel('Back to My organizations');
+  await waitFor(() => evaluate(`location.pathname === "/me/organizations" &&
+    fetch("/me/api/sales-administrator-offers", { headers: {
+      "X-Expected-Subject": ${JSON.stringify(platformSubject)}
+    }}).then(r => r.ok && r.json()).then(result => result.items.length === 0)`), 'consumed nomination absent from pending list');
 }
 
 async function login(identifier, password, loginPath = '/account/login') {

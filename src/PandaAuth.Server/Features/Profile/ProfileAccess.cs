@@ -111,6 +111,7 @@ internal static class ProfileRegistration
             provider.GetRequiredService<Oasis.OasisProfileAccessClient>()));
         services.AddSingleton<HostedSecurityHandoff>();
         services.AddScoped<SelfProfileService>();
+        services.AddScoped<HostedOperationProof>();
         services.AddScoped<ProfileContactService>();
         services.AddSingleton<ProfileAvatarDecoder>();
         services.AddScoped<ProfileAvatarService>();

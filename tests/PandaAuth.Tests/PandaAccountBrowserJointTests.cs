@@ -36,6 +36,7 @@ using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Features.Admin;
 using PandaAuth.Server.Features.Authorization;
+using PandaAuth.Server.Features.Profile;
 using PandaAuth.Server.Infrastructure.Messaging;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
@@ -77,6 +78,14 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [InlineData("public-recovery")]
     public Task AccountSecurityUsesNewPublicRegistration(string journey) =>
         RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, publicJourney: journey);
+
+    [SalesNominationBrowserFact]
+    public Task PublicSalesNomineeConfirmsThroughAccount() =>
+        RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, publicJourney: "sales-administrator");
+
+    [SalesNominationBrowserFact]
+    public Task PublicSalesNomineeDeclinesThroughAccount() =>
+        RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, publicJourney: "sales-administrator-decline");
 
     [PostgresFact]
     public Task AccountSecurityUsesSameOriginLoginAndServerBundle() =>
@@ -198,6 +207,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var reader = new PandaRole { Name = selfCloud ? "cloud-admin" : "reader" };
         var drafts = publicJourney == "drafts";
         var provisioningRead = publicJourney == "provisioning-read";
+        var salesDecision = publicJourney is "sales-administrator" or "sales-administrator-decline";
         var release = new BrowserRelease();
         var oasisLogin = oasisFirst.HasValue;
         var products = publicJourney is "exit-account" or "exit-oasis" or "exit-bamboo";
@@ -211,10 +221,19 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
         var orderRead = publicJourney is "orders-identity" or "orders-business";
         var isolatedOnly = hostedSecurity || (identityAdmin && !orderRead) || oasisLogin || devices || provisioningRead;
-        var billing = new Uri(isolatedOnly ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
+        var billing = new Uri(salesDecision ? Required("PANDA_ACCOUNT_TEST_SALES_REGISTRY_ORIGIN") :
+            isolatedOnly ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
         var hostedAssets = hostedSecurity && !accountSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
         if (hostedAssets is not null) Assert.True(File.Exists(Path.Combine(hostedAssets, "index.html")));
         Assert.True(billing.IsLoopback);
+        if (salesDecision)
+        {
+            Assert.Equal(Uri.UriSchemeHttp, billing.Scheme);
+            Assert.Equal("127.0.0.1", billing.Host);
+            Assert.Equal("/", billing.PathAndQuery);
+            Assert.Empty(billing.UserInfo);
+            Assert.Empty(billing.Fragment);
+        }
         if (independent || (!identityAdmin && !drafts && !organizations && !provisioningRead)) Assert.True(File.Exists(Path.Combine(webRoot, "src/PandaAuth.Me/wwwroot/me/index.html")));
         var mail = new PublicRegistrationProtocolTests.RegistrationMail();
         var clock = new FixtureClock();
@@ -271,6 +290,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             ["Profile:HostedSecurityBundle"] = accountSecurity ? Required("PANDA_AUTH_HOSTED_SECURITY_BUNDLE") : "",
             ["Profile:HostedSecurityClientId"] = hostedSecurity ? Client : "",
             ["Profile:HostedSecurityReturnUri"] = hostedSecurity ? AccountOrigin + "me/security" : "",
+            [HostedOperationProof.EnabledKey] = salesDecision.ToString(),
             ["IdentityWorkspace:CloudRoleOnly"] = selfCloud.ToString(),
             ["IdentityWorkspace:CloudRoleRevision"] = selfCloud ? "test-1" : "",
             ["IdentityWorkspace:CloudRoleId"] = selfCloud ? reader.Id : "",
@@ -278,6 +298,15 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             ["IdentityWorkspace:ActionChannelSecret"] = identityAdmin ? ActionSecret : "",
         }, userId: OperatorSubject);
         await RegisterClientAsync(auth);
+        if (salesDecision)
+        {
+            using var setup = auth.Host.Services.CreateScope();
+            var users = setup.ServiceProvider.GetRequiredService<UserService>();
+            var actor = (await users.FindByIdAsync(OperatorSubject))!;
+            actor.Audience = AccountAudience.Public;
+            Assert.True((await users.UpdateAsync(actor)).Succeeded);
+            await auth.EnableTotpAsync(administrator: false);
+        }
         string? roleTarget = null;
         if (identityAdmin)
         {
@@ -351,6 +380,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             builder.UseSetting("AccountCenter:PublicOrigin", AccountOrigin);
             builder.UseSetting("AccountCenter:UseStandaloneRoutes", "true");
             builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
+            if (salesDecision)
+            {
+                builder.UseSetting("AccountCenter:SalesAdministratorOffers:ReadEnabled", "true");
+                builder.UseSetting("AccountCenter:SalesAdministratorOffers:DecisionsEnabled", "true");
+                builder.UseSetting("AccountCenter:SalesAdministratorOffers:RegistryOrigin", billing.AbsoluteUri);
+                builder.UseSetting("AccountCenter:SalesAdministratorOffers:RegistryToken", Required("PANDA_ACCOUNT_TEST_SALES_REGISTRY_TOKEN"));
+            }
             if (hostedSecurity)
             {
                 builder.UseSetting("AccountCenter:PasswordSessionRenewal", renewPassword.ToString());
@@ -565,10 +601,16 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 await context.Response.WriteAsJsonAsync(new { password = auth.AdminPassword });
                 return;
             }
-            if ((identityAdmin || organizations) && host == loginHost && context.Request.Method == "GET"
+            if ((identityAdmin || organizations || salesDecision) && host == loginHost && context.Request.Method == "GET"
                 && context.Request.Path is var otpPath && (otpPath == "/__fixture/login-code" || otpPath == "/__fixture/action-code"))
             {
-                if (selfCloud || otpPath == "/__fixture/action-code") clock.Advance();
+                if (salesDecision && otpPath == "/__fixture/action-code")
+                {
+                    // Let the real TOTP step turn over without moving the Auth clock ahead of Registry.
+                    var untilNextStep = 30 - clock.GetUtcNow().ToUnixTimeSeconds() % 30;
+                    await Task.Delay(TimeSpan.FromSeconds(untilNextStep + 1), context.RequestAborted);
+                }
+                else if (selfCloud || otpPath == "/__fixture/action-code") clock.Advance();
                 await context.Response.WriteAsJsonAsync(new { code = auth.CurrentTotpCode(clock.GetUtcNow()) });
                 return;
             }
@@ -666,6 +708,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             throw;
         }
         await gateway.StopAsync();
+        if (salesDecision)
+        {
+            await using var db = auth.Context();
+            Assert.Single(await db.MfaChallenges.Where(row => row.SubjectId == OperatorSubject &&
+                row.Purpose == HostedOperationProof.Purpose && row.ConsumedAt != null).ToListAsync());
+        }
         if (publicJourney == "public-security-zh")
             Assert.Equal([true, true], returnReceipts); // Lost response, then a fresh handoff.
         if (publicJourney == "public-totp-password")
@@ -1032,5 +1080,15 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         private int offset;
         public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddSeconds(Volatile.Read(ref offset));
         internal void Advance() => Interlocked.Add(ref offset, 60);
+    }
+}
+
+internal sealed class SalesNominationBrowserFactAttribute : FactAttribute
+{
+    public SalesNominationBrowserFactAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES")) ||
+            string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PANDA_ACCOUNT_TEST_SALES_REGISTRY_ORIGIN")))
+            Skip = "Requires an isolated PostgreSQL database and the Account Sales nomination fixture.";
     }
 }
