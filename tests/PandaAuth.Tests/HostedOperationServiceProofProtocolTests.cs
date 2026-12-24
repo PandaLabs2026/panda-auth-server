@@ -99,7 +99,7 @@ public sealed class HostedOperationServiceProofProtocolTests
     private static async Task<SecurityProtocolFixture> FixtureAsync() => await SecurityProtocolFixture.CreateAsync(
         settings: new Dictionary<string, string>
         {
-            ["Auth:Issuer"] = Issuer, ["Auth:HttpsRequired"] = "true",
+            ["Auth:Issuer"] = Issuer.TrimEnd('/'), ["Auth:HttpsRequired"] = "true",
             ["Profile:HostedSecurityClientId"] = "account-web-fixture",
             [HostedOperationProof.EnabledKey] = "true",
             ["Profile:HostedOperationServiceProofEnabled"] = "true",

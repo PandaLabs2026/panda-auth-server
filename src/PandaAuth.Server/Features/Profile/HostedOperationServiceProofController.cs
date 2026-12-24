@@ -28,7 +28,9 @@ public sealed class HostedOperationServiceProofController : ControllerBase
 
         var authentication = await HttpContext.AuthenticateAsync(OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme);
         if (!authentication.Succeeded || authentication.Principal is not { } caller) return Unauthorized();
-        if (caller.GetClaims(Claims.Issuer) is not [var issuer] || issuer != config["Auth:Issuer"] ||
+        if (caller.GetClaims(Claims.Issuer) is not [var issuer] ||
+            config["Auth:Issuer"] is not { Length: > 0 } configuredIssuer ||
+            issuer != (configuredIssuer.EndsWith('/') ? configuredIssuer : configuredIssuer + "/") ||
             caller.GetClaims(PandaAuthClaims.SubjectType) is not [PandaAuthClaims.SubjectTypes.Machine] ||
             caller.GetClaims(Claims.Subject) is not [var subject] || subject != clientId ||
             caller.GetClaims(Claims.ClientId) is not [var client] || client != clientId ||
