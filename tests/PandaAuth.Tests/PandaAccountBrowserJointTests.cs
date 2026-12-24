@@ -529,7 +529,9 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         if (oasisLogin) names.AddDnsName("oasis.pandacloud.cc");
         certificateRequest.CertificateExtensions.Add(names.Build());
         using var certificate = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
-        var builder = WebApplication.CreateBuilder();
+        var builder = joint is null ? WebApplication.CreateBuilder() :
+            WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = Environments.Development });
+        if (joint is not null) builder.Configuration["AllowedHosts"] = new Uri(AccountOrigin).Host;
         builder.Logging.ClearProviders();
         if (joint is null)
             builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.UseHttps(certificate)));
