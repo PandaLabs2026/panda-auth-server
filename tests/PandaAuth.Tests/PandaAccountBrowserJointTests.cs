@@ -236,6 +236,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var journey = new ConcurrentQueue<string>();
         var returnReceipts = new ConcurrentQueue<bool>();
         long? salesActionStep = null;
+        string? salesActionCode = null;
         await using var auth = await SecurityProtocolFixture.CreateAsync(services =>
         {
             if (inline) services.AddSingleton(new ReviewedRole(reader.Id, "reader", "fixture-v1"));
@@ -609,9 +610,23 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 }
                 else if (selfCloud || otpPath == "/__fixture/action-code") clock.Advance();
                 var codeTime = clock.GetUtcNow();
-                if (salesDecision && otpPath == "/__fixture/action-code") salesActionStep = codeTime.ToUnixTimeSeconds() / 30;
-                await context.Response.WriteAsJsonAsync(new { code = auth.CurrentTotpCode(codeTime) });
+                var code = auth.CurrentTotpCode(codeTime);
+                if (salesDecision && otpPath == "/__fixture/action-code")
+                {
+                    salesActionStep = codeTime.ToUnixTimeSeconds() / 30;
+                    salesActionCode = code;
+                }
+                await context.Response.WriteAsJsonAsync(new { code });
                 return;
+            }
+            if (salesDecision && context.Request.Method == "POST" && context.Request.Path == HostedOperationProofApi.Issue)
+            {
+                context.Request.EnableBuffering();
+                using var confirmation = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted);
+                context.Request.Body.Position = 0;
+                var fields = confirmation.RootElement;
+                journey.Enqueue($"Hosted proof fixture input: passwordMatched={fields.GetProperty("currentPassword").GetString() == auth.AdminPassword}; " +
+                    $"actionCodeMatched={salesActionCode is not null && fields.GetProperty("totpCode").GetString() == salesActionCode}.");
             }
             if (hostedAssets is not null && host == "auth.pandacloud.cc" &&
                 context.Request.Method == HttpMethods.Get)
@@ -713,6 +728,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 var activeLogin = await db.AccountBrowserSessions.AnyAsync(row => row.UserId == OperatorSubject &&
                     row.SecurityVersion == version && row.ExpiresAt > DateTimeOffset.UtcNow);
                 output.WriteLine($"Sales proof diagnostic: public={actor.Audience == AccountAudience.Public}; " +
+                    $"confirmed={actor.EmailConfirmed && !actor.EmailActivationPending}; secondStepIssued={salesActionStep.HasValue}; " +
                     $"secondStepConsumed={salesActionStep.HasValue && factor.LastAcceptedTimeStep == salesActionStep}; activeLogin={activeLogin}.");
             }
             throw;
