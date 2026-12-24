@@ -57,9 +57,13 @@ public sealed class SelfProfileService(PandaAuthDbContext db, SecurityEventWrite
         ProfileTextPatch patch, string correlationId, CancellationToken ct = default)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        var write = await PrepareWriteAsync(actorId, expectedRevision, ct);
+        var audience = await LockActorAsync(actorId, ct);
+        var write = await ReadWriteAsync(actorId, expectedRevision, ct);
         var profile = write.Profile;
-        if (patch.HasDisplayName) profile.DisplayName = patch.DisplayName;
+        if (patch.HasDisplayName)
+            profile.DisplayName = audience == AccountAudience.Public
+                ? SelfProfileInput.NormalizePublicDisplayName(patch.DisplayName!)
+                : SelfProfileInput.NormalizeDisplayName(patch.DisplayName!);
         if (patch.HasBiography) profile.Biography = patch.Biography;
         await PersistWriteAsync(write, ct);
         var fields = new List<string>();
@@ -75,18 +79,24 @@ public sealed class SelfProfileService(PandaAuthDbContext db, SecurityEventWrite
 
     internal sealed record Write(UserProfile Profile, string? PreviousRevision);
 
-    internal async Task LockActorAsync(string actorId, CancellationToken ct)
+    internal async Task<AccountAudience> LockActorAsync(string actorId, CancellationToken ct)
     {
         var actor = await db.Users.FromSqlInterpolated($"""
             SELECT * FROM panda_users WHERE "Id" = {actorId} FOR UPDATE
             """).AsNoTracking().SingleOrDefaultAsync(ct);
         if (actor?.Status != UserStatus.Active) throw Denied();
+        return actor.Audience;
     }
 
     // Caller owns a transaction. All profile mutators share the immutable account lock.
     internal async Task<Write> PrepareWriteAsync(string actorId, string expectedRevision, CancellationToken ct)
     {
         await LockActorAsync(actorId, ct);
+        return await ReadWriteAsync(actorId, expectedRevision, ct);
+    }
+
+    private async Task<Write> ReadWriteAsync(string actorId, string expectedRevision, CancellationToken ct)
+    {
         var profile = await db.UserProfiles.AsNoTracking().SingleOrDefaultAsync(p => p.UserId == actorId, ct);
         if (!string.Equals(expectedRevision, ETag(profile), StringComparison.Ordinal)) throw Conflict();
         return new(profile ?? new UserProfile { UserId = actorId, Revision = "" }, profile?.Revision);

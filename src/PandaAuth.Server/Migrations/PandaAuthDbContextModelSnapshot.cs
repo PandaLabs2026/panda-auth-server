@@ -1391,8 +1391,7 @@ namespace PandaAuth.Server.Migrations
                         .HasColumnType("integer");
 
                     b.Property<string>("DisplayName")
-                        .HasMaxLength(80)
-                        .HasColumnType("character varying(80)");
+                        .HasColumnType("text");
 
                     b.Property<string>("Revision")
                         .IsConcurrencyToken()

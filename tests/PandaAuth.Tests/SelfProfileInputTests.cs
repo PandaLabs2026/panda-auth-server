@@ -32,10 +32,30 @@ public sealed class SelfProfileInputTests
     public void Scalar_limits_allow_astral_characters_without_counting_utf16_units()
     {
         var allowed = string.Concat(Enumerable.Repeat("🐼", 80));
-        Assert.Equal(allowed, SelfProfileInput.ParsePatch("{\"displayName\":\"" + allowed + "\"}").DisplayName);
-        Assert.Throws<ProfileInputException>(() => SelfProfileInput.ParsePatch("{\"displayName\":\"" + allowed + "x\"}"));
+        Assert.Equal(allowed, SelfProfileInput.NormalizeDisplayName(allowed));
+        Assert.Throws<ProfileInputException>(() => SelfProfileInput.NormalizeDisplayName(allowed + "x"));
         Assert.Throws<ProfileInputException>(() => SelfProfileInput.ParsePatch("{\"biography\":\"" + new string('x', 1001) + "\"}"));
     }
+
+    [Fact]
+    public void Public_name_counts_joined_emoji_and_combining_sequences_as_visible_characters()
+    {
+        var name = string.Concat(Enumerable.Repeat("👩‍💻e\u0301", 20));
+        Assert.Equal(name, SelfProfileInput.NormalizePublicDisplayName(" " + name + " "));
+        Assert.Equal("山田 Alice", SelfProfileInput.NormalizePublicDisplayName("山田 Alice"));
+        Assert.Throws<ProfileInputException>(() => SelfProfileInput.NormalizePublicDisplayName(name + "x"));
+    }
+
+    [Theory]
+    [InlineData("  ")]
+    [InlineData("\u200D\u0301")]
+    [InlineData("Panda\u202EAdmin")]
+    [InlineData("Panda\u200BAdmin")]
+    [InlineData("Panda\u034FAdmin")]
+    [InlineData("Panda\nAdmin")]
+    public void Public_name_rejects_invisible_names_and_spoofing_controls(string name)
+        => Assert.Equal("profile_display_name_invalid",
+            Assert.Throws<ProfileInputException>(() => SelfProfileInput.NormalizePublicDisplayName(name)).Code);
 
     [Theory]
     [InlineData(" person+tag@example.invalid ", "person+tag@example.invalid")]
