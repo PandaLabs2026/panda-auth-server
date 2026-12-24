@@ -23,16 +23,18 @@ public sealed class SelfProfileController(SelfProfileService profiles, SecurityE
     }
 
     [HttpGet("~" + PandaAuthProfileApi.Language), Authorize(Policy = ProfileAccess.ReadPolicy)]
-    public async Task<IActionResult> ReadLanguage(CancellationToken ct)
+    public async Task<IActionResult> ReadLanguage([FromServices] IConfiguration config, CancellationToken ct)
     {
+        if (!config.GetValue<bool>("Profile:AccountLanguageEnabled")) return Error("profile_unavailable", 404);
         try { return Ok(new ProfileLanguageDto(await profiles.ReadLanguageAsync(ProfileAccess.ActorId(User)!, ct))); }
         catch (ProfileOperationException e) { return Error(e.Code, e.StatusCode); }
     }
 
     [HttpPut("~" + PandaAuthProfileApi.Language), Authorize(Policy = ProfileAccess.WritePolicy)]
     [RequestSizeLimit(1024)]
-    public async Task<IActionResult> WriteLanguage(CancellationToken ct)
+    public async Task<IActionResult> WriteLanguage([FromServices] IConfiguration config, CancellationToken ct)
     {
+        if (!config.GetValue<bool>("Profile:AccountLanguageEnabled")) return Error("profile_unavailable", 404);
         try
         {
             using var json = JsonDocument.Parse(await ReadJsonAsync(ct),

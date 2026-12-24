@@ -61,6 +61,25 @@ public sealed class SelfProfileProtocolTests
     }
 
     [PostgresFact]
+    public async Task Account_language_requires_explicit_enablement_even_with_profile_access()
+    {
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: Enabled);
+        await RegisterReadWriteAsync(fixture);
+        using var browser = fixture.Browser();
+        var tokens = await fixture.IssueAsync(browser, Client, "openid " + ProfileScopes.Read + " " + ProfileScopes.Write);
+        browser.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", tokens.GetProperty("access_token").GetString());
+
+        using var profile = await browser.GetAsync(PandaAuthProfileApi.Self);
+        Assert.Equal(HttpStatusCode.OK, profile.StatusCode);
+        using var read = await browser.GetAsync(PandaAuthProfileApi.Language);
+        Assert.Equal(HttpStatusCode.NotFound, read.StatusCode);
+        using var write = await browser.PutAsJsonAsync(PandaAuthProfileApi.Language, new { language = "en" });
+        Assert.Equal(HttpStatusCode.NotFound, write.StatusCode);
+        await using var db = fixture.Context();
+        Assert.Empty(await db.PublicAccountPreferences.ToListAsync());
+    }
+
+    [PostgresFact]
     public async Task Real_delegated_bearer_reads_and_edits_only_self_while_cookie_alone_is_rejected()
     {
         await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: Enabled);
