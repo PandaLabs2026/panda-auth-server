@@ -143,6 +143,21 @@ public sealed class IdentityViewRenderingTests
         Assert.Contains("tabindex=\"-1\" autofocus=\"autofocus\"", html);
         Assert.Contains("validation-summary-errors", html);
         Assert.Contains("autocomplete=\"current-password\"", html);
+        Assert.DoesNotContain("autofocus", html.Split("<input").Single(part => part.Contains("name=\"UserName\"")).Split('>')[0]);
+    }
+
+    [Fact]
+    public async Task ContinuationLogin_ExplainsTheReturnWithoutChangingFormFields()
+    {
+        await using var app = IdentityPreview.Build(RepositoryRoot(), host => host.UseTestServer());
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+        var continued = await client.GetStringAsync("/fixture/email-login");
+        Assert.Contains("class=\"login-context\"", continued);
+        Assert.Contains("name=\"Continuation\"", continued);
+        Assert.Contains("name=\"ReturnUrl\"", continued);
+        Assert.Contains("__RequestVerificationToken", continued);
+        Assert.DoesNotContain("class=\"login-context\"", await client.GetStringAsync("/fixture/login"));
     }
 
     [Fact]
