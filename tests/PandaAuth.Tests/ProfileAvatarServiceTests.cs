@@ -76,6 +76,7 @@ public sealed class ProfileAvatarServiceTests
         {
             await Sql($"GRANT USAGE ON SCHEMA public TO {role}");
             await Sql($"GRANT SELECT, UPDATE ON panda_users TO {role}");
+            await Sql($"GRANT SELECT ON panda_public_account_numbers TO {role}");
             await Sql($"GRANT SELECT, INSERT, UPDATE, DELETE ON panda_user_profiles, panda_profile_avatars, panda_profile_contact_challenges, panda_profile_rate_limits, panda_security_events TO {role}");
             await Sql($"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {role}");
             await Sql($"SET ROLE {role}");

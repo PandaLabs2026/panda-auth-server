@@ -28,6 +28,10 @@ public sealed class SelfProfileService(PandaAuthDbContext db, SecurityEventWrite
             select new
             {
                 Profile = profile,
+                Number = user.Audience == AccountAudience.Public
+                    ? db.PublicAccountNumbers.Where(number => number.UserId == user.Id)
+                        .Select(number => (Guid?)number.Number).FirstOrDefault()
+                    : null,
                 HasAvatar = db.ProfileAvatars.Any(a => a.UserId == user.Id),
                 Pending = includePendingVerification && profile != null
                     && profile.ContactEmailState == ProfileContactEmailState.Pending
@@ -41,7 +45,10 @@ public sealed class SelfProfileService(PandaAuthDbContext db, SecurityEventWrite
             }
         ).SingleOrDefaultAsync(ct);
         if (row is null) throw Denied();
-        var result = Projection(row.Profile, row.HasAvatar);
+        var result = Projection(row.Profile, row.HasAvatar) with
+        {
+            AccountNumber = row.Number is { } number && number != Guid.Empty ? $"PA-{number:N}" : null,
+        };
         return row.Pending is null ? result
             : result with { ContactEmail = result.ContactEmail with { PendingVerification = row.Pending } };
     }
@@ -61,8 +68,7 @@ public sealed class SelfProfileService(PandaAuthDbContext db, SecurityEventWrite
         await audit.RecordAsync(new SecurityEventEntry("profile.fields.updated", actorId, actorId,
             "profile", null, null, new { fields, revision = ETag(profile), outcome = "success" },
             null, null, correlationId), ct);
-        var hasAvatar = await db.ProfileAvatars.AnyAsync(a => a.UserId == actorId, ct);
-        var result = Projection(profile, hasAvatar);
+        var result = await ReadAsync(actorId, ct);
         await transaction.CommitAsync(ct);
         return result;
     }

@@ -21,6 +21,27 @@ public sealed class SelfProfileProtocolTests
     };
 
     [PostgresFact]
+    public async Task Only_public_accounts_receive_their_stable_account_number_in_self_profile()
+    {
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: Enabled);
+        await using var db = fixture.Context();
+        var a = new PandaUser { Audience = AccountAudience.Public };
+        var b = new PandaUser { Audience = AccountAudience.Public };
+        db.Users.AddRange(a, b);
+        await db.SaveChangesAsync();
+        var service = new PandaAuth.Server.Features.Profile.SelfProfileService(db,
+            new PandaAuth.Server.Infrastructure.Security.SecurityEventWriter(db, TimeProvider.System), TimeProvider.System);
+        var first = await service.ReadAsync(a.Id);
+        var other = await service.ReadAsync(b.Id);
+        Assert.Matches("^PA-[a-f0-9]{32}$", first.AccountNumber!);
+        Assert.Matches("^PA-[a-f0-9]{32}$", other.AccountNumber!);
+        Assert.NotEqual(first.AccountNumber, other.AccountNumber);
+        Assert.NotEqual("PA-" + Guid.Parse(a.Id).ToString("N"), first.AccountNumber);
+        Assert.Equal(first.AccountNumber, (await service.ReadAsync(a.Id)).AccountNumber);
+        Assert.Null((await service.ReadAsync(fixture.UserId)).AccountNumber);
+    }
+
+    [PostgresFact]
     public async Task Disabled_feature_returns_uniform_private_not_found_without_a_token()
     {
         await using var fixture = await SecurityProtocolFixture.CreateAsync();

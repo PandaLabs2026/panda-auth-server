@@ -1109,6 +1109,24 @@ namespace PandaAuth.Server.Migrations
                         });
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.PublicAccountNumber", b =>
+                {
+                    b.Property<string>("UserId")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("Number")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasDefaultValueSql("gen_random_uuid()");
+
+                    b.HasKey("UserId");
+
+                    b.HasIndex("Number")
+                        .IsUnique();
+
+                    b.ToTable("panda_public_account_numbers", (string)null);
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.PublicRegistrationChallenge", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1561,6 +1579,15 @@ namespace PandaAuth.Server.Migrations
                     b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
                         .WithMany()
                         .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.PublicAccountNumber", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
+                        .WithOne()
+                        .HasForeignKey("PandaAuth.Server.Domain.PublicAccountNumber", "UserId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
