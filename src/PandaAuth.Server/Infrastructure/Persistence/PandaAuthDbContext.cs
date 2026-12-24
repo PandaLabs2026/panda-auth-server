@@ -9,6 +9,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     internal DbSet<ApplicationGrant> ApplicationGrants => Set<ApplicationGrant>();
     public DbSet<PandaUser> Users => Set<PandaUser>();
     public DbSet<PublicRegistrationChallenge> PublicRegistrationChallenges => Set<PublicRegistrationChallenge>();
+    public DbSet<PublicAccountNumber> PublicAccountNumbers => Set<PublicAccountNumber>();
     public DbSet<UserProfile> UserProfiles => Set<UserProfile>();
     public DbSet<ProfileOrganizationVisibility> ProfileOrganizationVisibilities => Set<ProfileOrganizationVisibility>();
     public DbSet<ProfileAvatar> ProfileAvatars => Set<ProfileAvatar>();
@@ -130,6 +131,14 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
             entity.HasIndex(x => x.NormalizedUserName).IsUnique();
             entity.HasIndex(x => x.NormalizedEmail).IsUnique();
+        });
+        builder.Entity<PublicAccountNumber>(entity =>
+        {
+            entity.ToTable("panda_public_account_numbers");
+            entity.HasKey(x => x.UserId);
+            entity.Property(x => x.Number).HasDefaultValueSql("gen_random_uuid()");
+            entity.HasIndex(x => x.Number).IsUnique();
+            entity.HasOne<PandaUser>().WithOne().HasForeignKey<PublicAccountNumber>(x => x.UserId);
         });
         builder.Entity<UserProfile>(entity =>
         {
