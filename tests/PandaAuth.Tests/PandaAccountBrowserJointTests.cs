@@ -245,6 +245,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             services.AddSingleton<IEmailSender>(mail);
             services.RemoveAll<IPwnedPasswordChecker>();
             services.AddSingleton<IPwnedPasswordChecker>(new StubPwnedChecker());
+            if (salesDecision) services.AddSingleton<ILogger<MfaController>>(new HostedProofTrace(journey));
             if (identityAdmin)
             {
                 services.AddSingleton<TimeProvider>(clock);
@@ -1099,6 +1100,20 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             });
             next(app);
         };
+    }
+
+    private sealed class HostedProofTrace(ConcurrentQueue<string> messages) : ILogger<MfaController>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Debug;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Debug && state is IReadOnlyList<KeyValuePair<string, object?>> tags &&
+                tags.Any(tag => tag.Key == "{OriginalFormat}" && Equals(tag.Value, "Hosted operation proof refused at {Stage}")))
+                messages.Enqueue(formatter(state, exception));
+        }
     }
 
     private sealed class FixtureClock : TimeProvider
