@@ -1127,6 +1127,25 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("panda_public_account_numbers", (string)null);
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.PublicAccountPreferences", b =>
+                {
+                    b.Property<string>("UserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.Property<string>("Language")
+                        .IsRequired()
+                        .HasMaxLength(5)
+                        .HasColumnType("character varying(5)");
+
+                    b.HasKey("UserId");
+
+                    b.ToTable("panda_public_account_preferences", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_public_account_preferences_language", "\"Language\" IN ('zh-CN', 'en')");
+                        });
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.PublicRegistrationChallenge", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1587,6 +1606,15 @@ namespace PandaAuth.Server.Migrations
                     b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
                         .WithOne()
                         .HasForeignKey("PandaAuth.Server.Domain.PublicAccountNumber", "UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.PublicAccountPreferences", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
+                        .WithOne()
+                        .HasForeignKey("PandaAuth.Server.Domain.PublicAccountPreferences", "UserId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

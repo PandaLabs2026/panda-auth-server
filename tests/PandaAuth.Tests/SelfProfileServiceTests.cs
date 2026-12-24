@@ -18,6 +18,39 @@ public sealed class SelfProfileServiceTests
         => new(db, new SecurityEventWriter(db, TimeProvider.System), TimeProvider.System);
 
     [PostgresFact]
+    public async Task Language_is_private_and_does_not_change_existing_profile_revision()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var first = fixture.Services.CreateAsyncScope();
+        var db = first.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser { Audience = AccountAudience.Public };
+        var other = new PandaUser { Audience = AccountAudience.Public };
+        var platform = new PandaUser { Audience = AccountAudience.Platform };
+        db.Users.AddRange(user, other, platform);
+        await db.SaveChangesAsync();
+        var service = Service(db);
+        Assert.Null(await service.ReadLanguageAsync(user.Id, default));
+        Assert.Empty(await db.UserProfiles.ToListAsync());
+        await service.WriteLanguageAsync(user.Id, "en", default);
+        var profile = await service.ReadAsync(user.Id);
+        Assert.Null(profile.DisplayName);
+        Assert.Equal("\"0\"", profile.Revision);
+        Assert.Empty(await db.UserProfiles.ToListAsync());
+
+        await using var second = fixture.Services.CreateAsyncScope();
+        var secondService = Service(second.ServiceProvider.GetRequiredService<PandaAuthDbContext>());
+        Assert.Equal("en", await secondService.ReadLanguageAsync(user.Id, default));
+        Assert.Null(await secondService.ReadLanguageAsync(other.Id, default));
+        await secondService.WriteLanguageAsync(user.Id, "zh-CN", default);
+        var saved = await service.PatchAsync(user.Id, profile.Revision,
+            new ProfileTextPatch(true, "Name", false, null), "language-profile-test");
+        Assert.Equal("Name", saved.DisplayName);
+        Assert.Equal("zh-CN", await service.ReadLanguageAsync(user.Id, default));
+        Assert.Equal(403, (await Assert.ThrowsAsync<ProfileOperationException>(
+            () => service.WriteLanguageAsync(platform.Id, "en", default))).StatusCode);
+    }
+
+    [PostgresFact]
     public async Task Empty_read_does_not_create_a_profile_or_copy_login_claims()
     {
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();

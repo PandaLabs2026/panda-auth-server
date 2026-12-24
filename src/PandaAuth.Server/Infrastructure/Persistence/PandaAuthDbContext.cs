@@ -11,6 +11,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     public DbSet<PublicRegistrationChallenge> PublicRegistrationChallenges => Set<PublicRegistrationChallenge>();
     public DbSet<PublicAccountNumber> PublicAccountNumbers => Set<PublicAccountNumber>();
     public DbSet<UserProfile> UserProfiles => Set<UserProfile>();
+    public DbSet<PublicAccountPreferences> PublicAccountPreferences => Set<PublicAccountPreferences>();
     public DbSet<ProfileOrganizationVisibility> ProfileOrganizationVisibilities => Set<ProfileOrganizationVisibility>();
     public DbSet<ProfileAvatar> ProfileAvatars => Set<ProfileAvatar>();
     public DbSet<ProfileContactChallenge> ProfileContactChallenges => Set<ProfileContactChallenge>();
@@ -139,6 +140,16 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.Property(x => x.Number).HasDefaultValueSql("gen_random_uuid()");
             entity.HasIndex(x => x.Number).IsUnique();
             entity.HasOne<PandaUser>().WithOne().HasForeignKey<PublicAccountNumber>(x => x.UserId);
+        });
+        builder.Entity<PublicAccountPreferences>(entity =>
+        {
+            entity.ToTable("panda_public_account_preferences", table =>
+                table.HasCheckConstraint("CK_public_account_preferences_language", "\"Language\" IN ('zh-CN', 'en')"));
+            entity.HasKey(x => x.UserId);
+            entity.Property(x => x.UserId).HasMaxLength(450);
+            entity.Property(x => x.Language).HasMaxLength(5);
+            entity.HasOne<PandaUser>().WithOne().HasForeignKey<PublicAccountPreferences>(x => x.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
         builder.Entity<UserProfile>(entity =>
         {
