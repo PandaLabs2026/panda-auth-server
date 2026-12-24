@@ -28,6 +28,24 @@ public sealed class SelfProfileController(SelfProfileService profiles, SecurityE
         [FromServices] HostedSecurityHandoff handoff) =>
         handoff.Issue(User, request?.State) is { } ticket ? Ok(ticket) : Forbid();
 
+    [HttpPost("~" + SalesAdministratorDecisionApi.Redeem), Authorize(Policy = ProfileAccess.WritePolicy)]
+    [RequestSizeLimit(1024)]
+    public async Task<IActionResult> RedeemSalesAdministratorDecision([FromBody] SalesAdministratorDecisionRedemption? input,
+        [FromServices] SalesAdministratorProof proofs, [FromServices] UserService userDirectory,
+        [FromServices] IConfiguration config, CancellationToken ct)
+    {
+        if (!config.GetValue<bool>(SalesAdministratorProof.EnabledKey)) return Error("profile_unavailable", 404);
+        if (input?.Decision is not { } decision || !decision.IsValid() || input.ProofId == Guid.Empty)
+            return Error("profile_request_invalid", 400);
+        if (User.GetPresenters() is not [var presenter] || presenter != config["Profile:HostedSecurityClientId"] ||
+            !User.HasClaim(AccountAdmission.PublicLoginContextClaim, "true") ||
+            User.GetClaims(PandaAuthClaims.SsoSessionId) is not [var sid] ||
+            await userDirectory.FindByIdAsync(ProfileAccess.ActorId(User)!) is not { } actor)
+            return Error("profile_permission_denied", 403);
+        var verified = await proofs.RedeemAsync(actor, sid, input, ct);
+        return verified is { } at ? Ok(new SalesAdministratorDecisionVerification(at)) : Error("profile_permission_denied", 403);
+    }
+
     [HttpPatch, Authorize(Policy = ProfileAccess.WritePolicy)]
     public async Task<IActionResult> Patch(CancellationToken ct)
     {
