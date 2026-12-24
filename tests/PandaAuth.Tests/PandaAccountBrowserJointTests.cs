@@ -84,6 +84,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, publicJourney: "sales-administrator");
 
     [PostgresFact]
+    public Task PublicSalesNomineeDeclinesThroughAccount() =>
+        RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, publicJourney: "sales-administrator-decline");
+
+    [PostgresFact]
     public Task AccountSecurityUsesSameOriginLoginAndServerBundle() =>
         RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true);
 
@@ -203,7 +207,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var reader = new PandaRole { Name = selfCloud ? "cloud-admin" : "reader" };
         var drafts = publicJourney == "drafts";
         var provisioningRead = publicJourney == "provisioning-read";
-        var salesDecision = publicJourney == "sales-administrator";
+        var salesDecision = publicJourney is "sales-administrator" or "sales-administrator-decline";
         var release = new BrowserRelease();
         var oasisLogin = oasisFirst.HasValue;
         var products = publicJourney is "exit-account" or "exit-oasis" or "exit-bamboo";
