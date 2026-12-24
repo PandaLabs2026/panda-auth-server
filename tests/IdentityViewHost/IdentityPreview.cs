@@ -70,7 +70,10 @@ public sealed class IdentityPreviewController : Controller
     [HttpGet("/fixture/{page}")]
     public IActionResult Show(string page)
     {
-        if (page.EndsWith("-error", StringComparison.Ordinal)) {
+        if (page is "login-password-error" or "login-user-error") {
+            ModelState.AddModelError(page == "login-password-error" ? nameof(LoginViewModel.Password) : nameof(LoginViewModel.UserName), "请输入此项。");
+            page = "login";
+        } else if (page.EndsWith("-error", StringComparison.Ordinal)) {
             ModelState.AddModelError(string.Empty, "无法完成本次操作，请检查输入后重试。Long validation message with no account information.");
             page = page[..^6];
         }

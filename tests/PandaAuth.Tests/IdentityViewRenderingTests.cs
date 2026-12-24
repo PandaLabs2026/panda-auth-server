@@ -146,6 +146,25 @@ public sealed class IdentityViewRenderingTests
         Assert.DoesNotContain("autofocus", html.Split("<input").Single(part => part.Contains("name=\"UserName\"")).Split('>')[0]);
     }
 
+    [Theory]
+    [InlineData("login-error", false, false)]
+    [InlineData("login-password-error", false, true)]
+    [InlineData("login-user-error", true, false)]
+    public async Task LoginOnlyMarksFieldsWithTheirOwnValidationErrors(string page, bool accountInvalid, bool passwordInvalid)
+    {
+        await using var app = IdentityPreview.Build(RepositoryRoot(), host => host.UseTestServer());
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+        var html = await client.GetStringAsync("/fixture/" + page);
+        var account = html.Split("<input").Single(part => part.Contains("name=\"UserName\"")).Split('>')[0];
+        var password = html.Split("<input").Single(part => part.Contains("name=\"Password\"")).Split('>')[0];
+        Assert.Equal(accountInvalid, account.Contains("aria-invalid=\"true\""));
+        Assert.Equal(accountInvalid, account.Contains("aria-describedby=\"login-error\""));
+        Assert.Equal(passwordInvalid, password.Contains("aria-invalid=\"true\""));
+        Assert.Equal(passwordInvalid, password.Contains("aria-describedby=\"login-error\""));
+        Assert.Contains("id=\"login-error\"", html);
+    }
+
     [Fact]
     public async Task ContinuationLogin_ExplainsTheReturnWithoutChangingFormFields()
     {
