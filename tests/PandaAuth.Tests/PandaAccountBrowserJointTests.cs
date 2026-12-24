@@ -79,11 +79,11 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task AccountSecurityUsesNewPublicRegistration(string journey) =>
         RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, publicJourney: journey);
 
-    [PostgresFact]
+    [SalesNominationBrowserFact]
     public Task PublicSalesNomineeConfirmsThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, publicJourney: "sales-administrator");
 
-    [PostgresFact]
+    [SalesNominationBrowserFact]
     public Task PublicSalesNomineeDeclinesThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, hostedSecurity: true, publicJourney: "sales-administrator-decline");
 
@@ -1080,5 +1080,15 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         private int offset;
         public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddSeconds(Volatile.Read(ref offset));
         internal void Advance() => Interlocked.Add(ref offset, 60);
+    }
+}
+
+internal sealed class SalesNominationBrowserFactAttribute : FactAttribute
+{
+    public SalesNominationBrowserFactAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES")) ||
+            string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PANDA_ACCOUNT_TEST_SALES_REGISTRY_ORIGIN")))
+            Skip = "Requires an isolated PostgreSQL database and the Account Sales nomination fixture.";
     }
 }
