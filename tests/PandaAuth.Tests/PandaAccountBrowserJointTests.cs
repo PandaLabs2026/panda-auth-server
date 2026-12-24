@@ -235,6 +235,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var clock = new FixtureClock();
         var journey = new ConcurrentQueue<string>();
         var returnReceipts = new ConcurrentQueue<bool>();
+        long? salesActionStep = null;
         await using var auth = await SecurityProtocolFixture.CreateAsync(services =>
         {
             if (inline) services.AddSingleton(new ReviewedRole(reader.Id, "reader", "fixture-v1"));
@@ -607,7 +608,9 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     await Task.Delay(TimeSpan.FromSeconds(untilNextStep + 1), context.RequestAborted);
                 }
                 else if (selfCloud || otpPath == "/__fixture/action-code") clock.Advance();
-                await context.Response.WriteAsJsonAsync(new { code = auth.CurrentTotpCode(clock.GetUtcNow()) });
+                var codeTime = clock.GetUtcNow();
+                if (salesDecision && otpPath == "/__fixture/action-code") salesActionStep = codeTime.ToUnixTimeSeconds() / 30;
+                await context.Response.WriteAsJsonAsync(new { code = auth.CurrentTotpCode(codeTime) });
                 return;
             }
             if (hostedAssets is not null && host == "auth.pandacloud.cc" &&
@@ -701,6 +704,17 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
+            if (salesDecision)
+            {
+                await using var db = auth.Context();
+                var actor = await db.Users.AsNoTracking().SingleAsync(item => item.Id == OperatorSubject);
+                var factor = await db.TotpFactors.AsNoTracking().SingleAsync(item => item.UserId == OperatorSubject);
+                var version = AccountSecurityVersion.From(actor);
+                var activeLogin = await db.AccountBrowserSessions.AnyAsync(row => row.UserId == OperatorSubject &&
+                    row.SecurityVersion == version && row.ExpiresAt > DateTimeOffset.UtcNow);
+                output.WriteLine($"Sales proof diagnostic: public={actor.Audience == AccountAudience.Public}; " +
+                    $"secondStepConsumed={salesActionStep.HasValue && factor.LastAcceptedTimeStep == salesActionStep}; activeLogin={activeLogin}.");
+            }
             throw;
         }
         await gateway.StopAsync();
