@@ -194,7 +194,21 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task OrganizationQueriesDoNotRequireRecentMfa() =>
         RunJointAsync(true, false, publicJourney: "provisioning-read");
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null)
+    public static class SalesGateway
+    {
+        public static Task RunAsync(ITestOutputHelper log, int port, string token, Func<HttpMessageInvoker, Task> run) =>
+            new PandaAccountBrowserJointTests(log).RunJointAsync(true, true, hostedSecurity: true,
+                publicJourney: "sales-administrator", joint: new(port, token, run));
+    }
+
+    private sealed class Joint(int port, string token, Func<HttpMessageInvoker, Task> run)
+    {
+        public Uri Registry { get; } = new($"http://127.0.0.1:{port}/");
+        public string Token { get; } = token;
+        public Func<HttpMessageInvoker, Task> Run { get; } = run;
+    }
+
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null, Joint? joint = null)
     {
         var withdrawn = publicJourney switch
         {
@@ -221,7 +235,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var webRoot = Required("PANDA_ACCOUNT_WEB_ROOT");
         var orderRead = publicJourney is "orders-identity" or "orders-business";
         var isolatedOnly = hostedSecurity || (identityAdmin && !orderRead) || oasisLogin || devices || provisioningRead;
-        var billing = new Uri(salesDecision ? Required("PANDA_ACCOUNT_TEST_SALES_REGISTRY_ORIGIN") :
+        var billing = joint?.Registry ?? new Uri(salesDecision ? Required("PANDA_ACCOUNT_TEST_SALES_REGISTRY_ORIGIN") :
             isolatedOnly ? "http://127.0.0.1:1/" : Required("ACCOUNT_TEST_URL"));
         var hostedAssets = hostedSecurity && !accountSecurity ? Path.Combine(Required("PANDA_AUTH_HOSTED_ME_ROOT"), "src/PandaAuth.Me/wwwroot/me") : null;
         if (hostedAssets is not null) Assert.True(File.Exists(Path.Combine(hostedAssets, "index.html")));
@@ -385,7 +399,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 builder.UseSetting("AccountCenter:SalesAdministratorOffers:ReadEnabled", "true");
                 builder.UseSetting("AccountCenter:SalesAdministratorOffers:DecisionsEnabled", "true");
                 builder.UseSetting("AccountCenter:SalesAdministratorOffers:RegistryOrigin", billing.AbsoluteUri);
-                builder.UseSetting("AccountCenter:SalesAdministratorOffers:RegistryToken", Required("PANDA_ACCOUNT_TEST_SALES_REGISTRY_TOKEN"));
+                builder.UseSetting("AccountCenter:SalesAdministratorOffers:RegistryToken", joint?.Token ?? Required("PANDA_ACCOUNT_TEST_SALES_REGISTRY_TOKEN"));
+                if (joint is not null) builder.UseSetting("AccountCenter:OrganizationCenterEnabled", "true");
             }
             if (hostedSecurity)
             {
@@ -516,7 +531,9 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         using var certificate = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.UseHttps(certificate)));
+        if (joint is null)
+            builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.UseHttps(certificate)));
+        else builder.WebHost.UseTestServer();
         await using var gateway = builder.Build();
         var contentTypes = new FileExtensionContentTypeProvider();
         using var sales = oasisLogin
@@ -700,8 +717,19 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             }
         });
         await gateway.StartAsync();
-        var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, roleLoginAtIssuer, publicJourney); }
+        try
+        {
+            if (joint is not null)
+            {
+                using var transport = new HttpMessageInvoker(gateway.GetTestServer().CreateHandler());
+                await joint.Run(transport);
+            }
+            else
+            {
+                var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
+                await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, roleLoginAtIssuer, publicJourney);
+            }
+        }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
