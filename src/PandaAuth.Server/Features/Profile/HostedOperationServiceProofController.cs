@@ -24,10 +24,10 @@ public sealed class HostedOperationServiceProofController : ControllerBase
             clientId == config["Profile:HostedSecurityClientId"])
             return NotFound();
         if (!Request.IsHttps || Request.Headers.ContainsKey("Cookie") || Request.Headers.Authorization.Count != 1)
-            return Unauthorized();
+            return Unauthenticated();
 
         var authentication = await HttpContext.AuthenticateAsync(OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme);
-        if (!authentication.Succeeded || authentication.Principal is not { } caller) return Unauthorized();
+        if (!authentication.Succeeded || authentication.Principal is not { } caller) return Unauthenticated();
         if (caller.GetClaims(Claims.Issuer) is not [var issuer] ||
             config["Auth:Issuer"] is not { Length: > 0 } configuredIssuer ||
             issuer != (configuredIssuer.EndsWith('/') ? configuredIssuer : configuredIssuer + "/") ||
@@ -50,5 +50,11 @@ public sealed class HostedOperationServiceProofController : ControllerBase
         return verified is { } at
             ? Ok(new HostedOperationServiceVerification(actor.Id, input.SessionId, operation, at))
             : StatusCode(StatusCodes.Status403Forbidden);
+    }
+
+    private IActionResult Unauthenticated()
+    {
+        Response.Headers.WWWAuthenticate = "Bearer";
+        return Unauthorized();
     }
 }

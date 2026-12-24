@@ -70,9 +70,15 @@ public sealed class HostedOperationServiceProofProtocolTests
         var proof = await Issue();
         var input = new HostedOperationServiceRedemption(fixture.UserId, session, operation, proof);
         using (var anonymous = await http.PostAsJsonAsync(HostedOperationProofApi.RedeemForService, input))
+        {
             Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+            Assert.Contains(anonymous.Headers.WwwAuthenticate, value => value.Scheme == "Bearer");
+        }
         using (var forged = await SendAsync(http, "forged-access-token", input))
+        {
             Assert.Equal(HttpStatusCode.Unauthorized, forged.StatusCode);
+            Assert.Contains(forged.Headers.WwwAuthenticate, value => value.Scheme == "Bearer");
+        }
         foreach (var token in new[] { other, wrongScope, wrongResource })
             Assert.Equal(HttpStatusCode.Forbidden, await RedeemAsync(http, token, input));
         Assert.Equal(HttpStatusCode.Forbidden, await RedeemAsync(http, good, input with { Subject = "other-account" }));
