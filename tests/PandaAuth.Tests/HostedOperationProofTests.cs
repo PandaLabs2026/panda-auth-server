@@ -28,10 +28,15 @@ public sealed class HostedOperationProofTests
             ["Profile:HostedSecurityClientId"] = "fixture-client",
             [HostedOperationProof.EnabledKey] = "true",
         }).Build();
-        var service = new HostedOperationProof(store, directory, config, clock);
-        var user = new PandaUser { Audience = AccountAudience.Public, EmailConfirmed = true, TwoFactorEnabled = true };
-        var other = new PandaUser { Audience = AccountAudience.Public, EmailConfirmed = true, TwoFactorEnabled = true };
+        var service = new HostedOperationProof(store, directory, db, config, clock);
+        var user = new PandaUser { Audience = AccountAudience.Public, EmailConfirmed = true };
+        var other = new PandaUser { Audience = AccountAudience.Public, EmailConfirmed = true };
         db.Users.AddRange(user, other);
+        db.TotpFactors.AddRange(new[] { user, other }.Select(actor => new MfaTotpFactor
+        {
+            Id = Guid.NewGuid(), UserId = actor.Id, ConfirmedAt = clock.Now, CreatedAt = clock.Now,
+            KeyVersion = "fixture", Nonce = new byte[12], Ciphertext = new byte[20], Tag = new byte[16],
+        }));
         await db.SaveChangesAsync();
         var sid = await AddSession(user);
         var secondSid = await AddSession(user);
@@ -57,6 +62,10 @@ public sealed class HostedOperationProofTests
         var revoked = await Issue();
         await directory.RevokeAsync(PandaAuthSessionApi.SsoPartition, sid, default);
         Assert.Null(await service.RedeemAsync(user, sid, new(decision, revoked), default));
+        var last = Assert.IsType<Guid>(await service.IssueAsync(user, secondSid, decision, default));
+        await db.TotpFactors.Where(factor => factor.UserId == user.Id)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(factor => factor.RevokedAt, clock.Now));
+        Assert.Null(await service.RedeemAsync(user, secondSid, new(decision, last), default));
 
         async Task<string> AddSession(PandaUser actor)
         {
