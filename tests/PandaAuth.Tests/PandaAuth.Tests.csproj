@@ -54,6 +54,7 @@
     <ProjectReference Include="$(PandaAccountAdminProject)" Aliases="AccountAdmin" Condition="'$(PandaAccountAdminProject)' != ''" />
     <None Include="../../src/PandaAuth.Server/wwwroot/account/hosted-admin-action.js" Link="Fixtures/PandaAccount/hosted-admin-action.js" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures/PandaAccount/browser.mjs" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="../../src/PandaAuth.Server/appsettings.json" LogicalName="JointAuthBaseline" />
   </ItemGroup>
   <ItemGroup Condition="'$(PandaAccountBrowserJoint)' != 'true'">
     <Compile Remove="PandaAccountBrowserJointTests.cs" />

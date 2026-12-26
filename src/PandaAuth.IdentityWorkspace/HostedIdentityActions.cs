@@ -187,7 +187,8 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         if (prepared?.Ticket is not { Length: > 0 and <= 16384 } ticket || !ticket.All(IsUrlCharacter))
             return Results.StatusCode(503);
 
-        pending.Set(PendingKey(binding.Session), new Pending(state, ticket, operation, target, roles, change),
+        if (operation == MigrateOwn && prepared.ActionId == Guid.Empty) return Results.StatusCode(503);
+        pending.Set(PendingKey(binding.Session), new Pending(state, ticket, operation, target, roles, change, prepared.ActionId),
             TimeSpan.FromMinutes(5));
         var origin = settings.GrantsOnly ? settings.PublicOrigin : settings.Issuer;
         var location = new Uri(origin, "/account/security/admin-action#ticket=" + ticket);
@@ -219,6 +220,16 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
             || redeemed.TargetId != prepared.TargetId)
             return Results.StatusCode(503);
 
+        // The issuer has committed. A later logout cannot undo that result. Return only
+        // the original action reference, never a new credential or a follow-up write.
+        if (prepared.Operation == MigrateOwn)
+        {
+            if (!redeemed.Migrated || redeemed.ActionId != prepared.ActionId || redeemed.GrantId != Guid.Empty ||
+                redeemed.Change is not null || redeemed.Roles is not null || redeemed.Rotation is not null ||
+                redeemed.CloudRoleChanged) return Results.StatusCode(503);
+            return Results.Ok(new { auditReference = redeemed.ActionId, grantChanged = true });
+        }
+
         // This operation has already committed and revoked the caller. Return only its receipt.
         // There is no follow-up write, credential or new authorization in this branch.
         if (cloud)
@@ -232,9 +243,6 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         var confirmed = await ActiveAsync(context, identity);
         if (confirmed.Binding is null) return Results.StatusCode(confirmed.Status);
         if (confirmed.Binding != binding) return Results.StatusCode(403);
-        if (prepared.Operation == MigrateOwn)
-            return redeemed.Migrated && redeemed.GrantId == Guid.Empty && redeemed.Change is null
-                ? Results.Ok(new { auditReference = redeemed.ActionId, grantChanged = true }) : Results.StatusCode(503);
         if (prepared.Operation == SetGrant)
         {
             if (redeemed.GrantId == Guid.Empty || prepared.Change is null || redeemed.Change != prepared.Change)
@@ -327,8 +335,8 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
     private sealed record RotationRequest(string TargetId);
     private sealed record RotationReply(string Location);
     private sealed record GrantRequest(string TargetId, AdminApplicationChange Change);
-    private sealed record Pending(string State, string Ticket, string Operation, string TargetId, string[]? Roles, AdminApplicationChange? Change);
-    private sealed record Prepared(string Ticket);
+    private sealed record Pending(string State, string Ticket, string Operation, string TargetId, string[]? Roles, AdminApplicationChange? Change, Guid ActionId);
+    private sealed record Prepared(string Ticket, Guid ActionId);
     private sealed record ConfirmationReturn(string State, Guid Confirmation);
     private sealed record Redeemed(Guid GrantId, Guid ActionId, string Operation, string TargetId, string[]? Roles, string? Rotation, AdminApplicationChange? Change, bool Migrated = false, bool CloudRoleChanged = false);
 }

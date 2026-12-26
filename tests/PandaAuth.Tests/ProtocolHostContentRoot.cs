@@ -19,7 +19,8 @@ internal sealed class ProtocolHostContentRoot : IDisposable
         if (parsed.Database.StartsWith("panda_auth_quality_", StringComparison.Ordinal))
             PostgresTestBoundary.ValidateEndpoint(parsed, PostgresTestBoundary.SharedMode);
         var baseline = System.IO.Path.GetFullPath("../../../../../src/PandaAuth.Server/appsettings.json", AppContext.BaseDirectory);
-        var json = JsonNode.Parse(File.ReadAllText(baseline))!.AsObject();
+        using var embedded = typeof(ProtocolHostContentRoot).Assembly.GetManifestResourceStream("JointAuthBaseline");
+        var json = (embedded is null ? JsonNode.Parse(File.ReadAllText(baseline)) : JsonNode.Parse(embedded))!.AsObject();
         var values = new Dictionary<string, string>(settings) { ["ConnectionStrings:Default"] = connection };
         foreach (var pair in values)
         {

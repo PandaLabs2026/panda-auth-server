@@ -137,6 +137,21 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
         return true;
     }
 
+    // A login may have no row before its first logout. Serialize on the same hash as the
+    // revocation upsert, then read in a new READ COMMITTED statement through commit.
+    internal static async Task<bool> TryKeepLoginUntilCommitAsync(PandaAuthDbContext db, string sid,
+        TimeProvider clock, CancellationToken ct)
+    {
+        var hash = HashSessionId(PandaAuthSessionApi.SsoPartition, sid);
+        if (!await db.Database.SqlQuery<bool>($"""
+            SELECT pg_try_advisory_xact_lock(hashtextextended({hash}, 0)) AS "Value"
+            """).SingleAsync(ct)) return false;
+
+        var now = clock.GetUtcNow();
+        return !await db.SessionRevocations.AsNoTracking().AnyAsync(r =>
+            r.ClientId == PandaAuthSessionApi.SsoPartition && r.SessionIdHash == hash && r.ExpiresAt > now, ct);
+    }
+
     public Task RevokeAsync(string clientId, string sessionId, CancellationToken cancellationToken) =>
         RevokeHashesAsync(clientId, [HashSessionId(clientId, sessionId)], cancellationToken);
 
@@ -147,8 +162,12 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
         if (db.Database.IsNpgsql())
         {
             await db.Database.ExecuteSqlInterpolatedAsync($"""
+                WITH targets AS MATERIALIZED (
+                    SELECT h, pg_advisory_xact_lock(hashtextextended(h, 0))
+                    FROM unnest({hashes}) AS selected(h) ORDER BY h
+                )
                 INSERT INTO panda_session_revocations ("ClientId", "SessionIdHash", "ExpiresAt")
-                SELECT {clientId}, h, {expiresAt} FROM unnest({hashes}) AS targets(h) ORDER BY h
+                SELECT {clientId}, h, {expiresAt} FROM targets ORDER BY h
                 ON CONFLICT ("ClientId", "SessionIdHash") DO UPDATE
                 SET "ExpiresAt" = GREATEST(panda_session_revocations."ExpiresAt", EXCLUDED."ExpiresAt")
                 """, cancellationToken);

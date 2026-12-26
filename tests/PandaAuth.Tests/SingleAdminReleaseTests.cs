@@ -40,6 +40,14 @@ public sealed class SingleAdminReleaseTests
         Assert.Null(Bind(pin, measurement with { instance = "t0000" }));
         Assert.Null(Bind(pin, measurement with { owner = "other" }));
         Assert.Null(Bind(pin, measurement with { excluded = "owner" }));
+        foreach (var permissions in new[] { "edit", "read,edit", "read,publish", "read,provision" })
+        {
+            Assert.Null(Bind(pin, measurement with
+            {
+                operators = measurement.operators with { operators = new { owner = permissions } }
+            }));
+            Assert.Equal(SingleAdminRelease.Failure.Operators, failure);
+        }
         Assert.Null(Bind(pin, measurement with { observedAt = 99 }, 101));
         Assert.Null(Bind(pin, measurement, 199));
         Assert.NotNull(Bind(pin, measurement, 260));

@@ -79,7 +79,7 @@ internal static class ApplicationGrantAuditCommand
         var applied = request.GetProperty("phase").GetString() switch
         {
             "before" => false,
-            "after" => true,
+            "after" or "receipt" => true,
             _ => throw new InvalidDataException()
         };
         return SingleAdminMatches(baseline, owner, excluded, applied, accounts, current);
@@ -295,6 +295,57 @@ internal static class ApplicationGrantAuditCommand
         return users;
     }
 
+    // Diagnostic only. A matching live snapshot alone cannot attribute a change to a request.
+    private static async Task<bool> ReceiptMatchesAsync(NpgsqlConnection connection, NpgsqlTransaction tx,
+        JsonElement input, Dictionary<string, string[]> operators)
+    {
+        var owner = input.GetProperty("owner").GetString()!;
+        var requestId = input.GetProperty("requestId").GetString();
+        var digest = input.GetProperty("requestSha256").GetString();
+        if (operators.Count != 1 || operators.GetValueOrDefault(owner) is not ["read"] ||
+            requestId is not { Length: 32 } || !requestId.All(char.IsAsciiHexDigitLower) ||
+            digest is not { Length: 64 } || !digest.All(char.IsAsciiHexDigitLower))
+            throw new InvalidDataException();
+
+        await using var query = new NpgsqlCommand("""
+            SELECT e."EventType", e."TargetType", e."TargetId", e."Metadata",
+                   e."UserId" = $2 AND e."ActorUserId" = $2 AS owned,
+                   g."Enabled" AND g."Version" = 1 AND g."GrantedBy" = $2 AS granted
+            FROM panda_security_events e
+            LEFT JOIN panda_application_grants g ON g."UserId" = $2 AND g."ApplicationKey" = e."TargetId"
+            WHERE e."CorrelationId" = $1 LIMIT 4
+            """, connection, tx);
+        query.Parameters.AddWithValue(requestId);
+        query.Parameters.AddWithValue(owner);
+        await using var reader = await query.ExecuteReaderAsync();
+        string[] expected = [ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin];
+        var remaining = expected.ToHashSet(StringComparer.Ordinal);
+        Guid? action = null;
+        var completed = false;
+        while (await reader.ReadAsync())
+        {
+            if (reader.IsDBNull(1) || reader.IsDBNull(2) || reader.IsDBNull(3) ||
+                reader.IsDBNull(4) || !reader.GetBoolean(4)) return false;
+            using var doc = JsonDocument.Parse(reader.GetString(3), new JsonDocumentOptions { AllowDuplicateProperties = false });
+            var data = doc.RootElement;
+            var id = data.GetProperty("hostedActionId").GetGuid();
+            if (id == Guid.Empty || (action.HasValue && action != id) ||
+                data.GetProperty("RequestSha256").GetString() != digest) return false;
+            action = id;
+            if (reader.GetString(0) == "application.migration.completed")
+            {
+                if (completed || reader.GetString(1) != "migration" || reader.GetString(2) != requestId ||
+                    !data.GetProperty("applications").EnumerateArray().Select(a => a.GetString()).SequenceEqual(expected))
+                    return false;
+                completed = true;
+            }
+            else if (reader.GetString(0) != "application.granted" || reader.GetString(1) != "application" ||
+                !remaining.Remove(reader.GetString(2)) || reader.IsDBNull(5) || !reader.GetBoolean(5) ||
+                data.GetProperty("Version").GetInt64() != 1 || !data.GetProperty("Enabled").GetBoolean()) return false;
+        }
+        return completed && remaining.Count == 0;
+    }
+
     internal static async Task<int> RunAsync(string? connectionString, TextReader input, TextWriter output,
         bool verify = false, bool inspectSingle = false)
     {
@@ -304,7 +355,9 @@ internal static class ApplicationGrantAuditCommand
             using var document = JsonDocument.Parse(await input.ReadToEndAsync(), new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = document.RootElement;
             if (inspectSingle && verify) throw new InvalidDataException();
-            if ((verify || inspectSingle) && root.EnumerateObject().Count() != (inspectSingle ? 5 : 2)) throw new InvalidDataException();
+            var receipt = inspectSingle && root.GetProperty("phase").GetString() == "receipt";
+            if ((verify || inspectSingle) && root.EnumerateObject().Count() != (receipt ? 7 : inspectSingle ? 5 : 2))
+                throw new InvalidDataException();
             var snapshot = verify || inspectSingle ? root.GetProperty("current") : root;
             var product = snapshot.TryGetProperty("application", out var application);
             if (inspectSingle && product) throw new InvalidDataException();
@@ -313,7 +366,8 @@ internal static class ApplicationGrantAuditCommand
             var operators = product ? null : Operators(snapshot.GetRawText());
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
-            await using var tx = await connection.BeginTransactionAsync();
+            await using var tx = await connection.BeginTransactionAsync(
+                receipt ? System.Data.IsolationLevel.RepeatableRead : System.Data.IsolationLevel.Unspecified);
             await using var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, tx);
             await readOnly.ExecuteNonQueryAsync();
             if (product && application.GetString() == ApplicationGrant.PandaMadeAdmin)
@@ -325,6 +379,12 @@ internal static class ApplicationGrantAuditCommand
             if (inspectSingle)
             {
                 var scopeMatches = SingleAdminMatches(root, users.Count, differences);
+                if (receipt)
+                {
+                    var receiptMatches = scopeMatches && await ReceiptMatchesAsync(connection, tx, root, operators!);
+                    await output.WriteLineAsync(JsonSerializer.Serialize(new { receiptMatches }));
+                    return receiptMatches ? 0 : 2;
+                }
                 await output.WriteLineAsync(JsonSerializer.Serialize(new { scopeMatches, accounts = users.Count }));
                 return scopeMatches ? 0 : 2;
             }
