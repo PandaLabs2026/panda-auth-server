@@ -75,7 +75,9 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             action = action with { Cloud = snapshot };
         }
         var id = await challenges.CreateAsync(Prepared, action.Actor, [], TimeSpan.FromMinutes(5), ct);
-        return Ok(new { ticket = tickets.Seal(action with { Id = id }) });
+        var ticket = tickets.Seal(action with { Id = id });
+        return action.Operation == MfaOperations.AdminMigrateOwnGrants
+            ? Ok(new { ticket, actionId = id }) : Ok(new { ticket });
     }
 
     [AllowAnonymous]

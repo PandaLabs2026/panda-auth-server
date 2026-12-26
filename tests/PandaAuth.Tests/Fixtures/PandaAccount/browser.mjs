@@ -1177,6 +1177,12 @@ async function identityAdmin(users = '/admin/identity/users') {
   await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
   await fill('#action-password', password);
   await submit('#action-totp');
+  if (single && process.env.MIGRATION_EXPECT_UNKNOWN === '1') {
+    await rendered('迁移结果待核对。');
+    assert.equal(await evaluate('location.hash'), '');
+    assert.equal(await evaluate("document.querySelector('main code') === null"), true);
+    return;
+  }
   await rendered(emailOnly ? '应用授权已更新。' : '角色变更已提交。');
   assert.equal(await evaluate('location.hash'), '');
   assert.match(await evaluate('document.querySelector("main code")?.textContent ?? document.querySelector("code").textContent'), /^[a-f\d-]{36}$/i);

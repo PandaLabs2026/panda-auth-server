@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.SessionState;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
@@ -31,6 +32,7 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
     private bool Eligible(ClaimsPrincipal actor, string owner) =>
         AdminApiAuthorization.HasResource(actor) && AdminApiAuthorization.HasValidMfa(actor) &&
         actor.FindFirstValue("sub") == owner &&
+        config.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled) &&
         config.GetValue<bool>("IdentityWorkspace:SingleAdminMigration") &&
         config.GetValue<bool>("IdentityWorkspace:GrantMigrationOnly") &&
         !config.GetValue<bool>("IdentityWorkspace:GrantActionsOnly") &&
@@ -81,7 +83,8 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
     internal async Task<(MfaGrantIssued? Issued, MfaGrantIssueError Error)> ConfirmAsync(
         HostedAdminAction action, string code, string password, CancellationToken ct)
     {
-        if (action.Operation != MfaOperations.AdminMigrateOwnGrants || action.Actor != action.TargetId || action.Id == Guid.Empty ||
+        if (!config.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled) ||
+            action.Operation != MfaOperations.AdminMigrateOwnGrants || action.Actor != action.TargetId || action.Id == Guid.Empty ||
             action.MigrationDigest is not { Length: 64 } digest ||
             await release.ReadApprovedAsync(ct) is not { } batch ||
             batch.Owner != action.Actor || batch.ApprovedSha256 != digest)
@@ -93,6 +96,8 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
     {
         if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null ||
             db.ChangeTracker.HasChanges() || proof == Guid.Empty || hostedActionId == Guid.Empty ||
+            actor.FindAll(PandaAuthClaims.SsoSessionId).Select(c => c.Value).ToArray() is not [var login] ||
+            !Guid.TryParseExact(login, "N", out var sid) || sid == Guid.Empty ||
             await release.ReadApprovedAsync(ct) is not { } batch || !Eligible(actor, batch.Owner)) return false;
 
         // Consume before the grant transaction so rollback cannot restore the operation proof.
@@ -110,6 +115,7 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
             current.Excluded != batch.Excluded || !Eligible(actor, current.Owner)) return false;
 
         var transaction = (NpgsqlTransaction)db.Database.CurrentTransaction!.GetDbTransaction();
+        if (transaction.IsolationLevel != System.Data.IsolationLevel.ReadCommitted) return false;
         var scope = await CheckAsync(current, transaction, ct);
         if (scope is null || await db.SecurityEvents.AsNoTracking().AnyAsync(e =>
                 e.EventType == Completed && e.CorrelationId == scope.RequestId, ct)) return false;
@@ -130,7 +136,9 @@ internal sealed class SingleAdminMigration(PandaAuthDbContext db, IConfiguration
             final.Owner != current.Owner || final.Excluded != current.Excluded ||
             final.CurrentOperatorsJson != current.CurrentOperatorsJson ||
             !final.Baseline.AsSpan().SequenceEqual(current.Baseline) ||
-            !Eligible(actor, current.Owner) || clock.GetUtcNow().ToUnixTimeSeconds() >= scope.ExpiresAt)
+            !Eligible(actor, current.Owner) ||
+            !await SessionRevocationService.TryKeepLoginUntilCommitAsync(db, login, clock, ct) ||
+            clock.GetUtcNow().ToUnixTimeSeconds() >= scope.ExpiresAt)
             return false;
         await tx.CommitAsync(ct);
         return true;
