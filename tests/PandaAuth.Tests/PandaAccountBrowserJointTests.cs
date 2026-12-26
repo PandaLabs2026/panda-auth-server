@@ -5,6 +5,7 @@ extern alias IdentityWorkspace;
 using System.Diagnostics;
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Http.Json;
 using Microsoft.AspNetCore.TestHost;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -37,9 +38,11 @@ using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Features.Admin;
 using PandaAuth.Server.Features.Authorization;
 using PandaAuth.Server.Features.Profile;
+using PandaAuth.Server.Features.SessionState;
 using PandaAuth.Server.Infrastructure.Messaging;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Server.Infrastructure.Security.Mfa;
 using PandaAuth.Shared;
 using Xunit;
 using Xunit.Abstractions;
@@ -161,6 +164,39 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         public Task<SingleAdminBatch?> ReadApprovedAsync(CancellationToken ct) => Task.FromResult(Batch);
     }
 
+    // Only the migration fixture has an in-memory approval. Use its existing in-transaction
+    // rechecks to observe revocation from a separate connection. This does not serialize logout.
+    private sealed class BrowserSubmitRelease(BrowserRelease approval, PandaAuthDbContext db,
+        SessionRevocationService sessions, Func<string?> login, Func<CancellationToken, Task>? logout,
+        bool afterSave) : ISingleAdminRelease
+    {
+        public async Task<SingleAdminBatch?> ReadApprovedAsync(CancellationToken ct)
+        {
+            if (logout is not null && (!afterSave || db.ChangeTracker.Entries<ApplicationGrant>().Any()))
+            {
+                await logout(ct);
+                logout = null;
+            }
+            if (db.Database.CurrentTransaction is not null &&
+                (login() is not { } sid || await sessions.IsRevokedAsync(PandaAuthSessionApi.SsoPartition, sid, ct)))
+                return null;
+            return await approval.ReadApprovedAsync(ct);
+        }
+    }
+
+    [PostgresTheory]
+    [InlineData("original")]
+    [InlineData("missing-login")]
+    [InlineData("missing-shell")]
+    [InlineData("new-login")]
+    [InlineData("new-shell")]
+    [InlineData("withdrawn")]
+    [InlineData("revoked")]
+    [InlineData("late-logout")]
+    [InlineData("after-save")]
+    public Task M2BrowserSubmit(string scenario) =>
+        RunJointAsync(true, true, identityAdmin: true, migration: true, single: true, publicJourney: scenario);
+
     [PostgresFact]
     public Task SingleAdminMigratesOwnApprovedGrantsThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, migration: true, single: true);
@@ -209,6 +245,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var provisioningRead = publicJourney == "provisioning-read";
         var salesDecision = publicJourney is "sales-administrator" or "sales-administrator-decline";
         var release = new BrowserRelease();
+        var confirmed = false;
+        string? submittedLogin = null;
+        Func<CancellationToken, Task>? signOut = null;
+        // Experiment only. This delegate is local to the current TestServer request.
+        // It is not a wire protocol, nor can an incoming header supply a verdict.
+        var migrationCheck = single && publicJourney is not null
+            ? new AsyncLocal<Func<HostedAdminRedemption, bool>?>() : null;
         var oasisLogin = oasisFirst.HasValue;
         var products = publicJourney is "exit-account" or "exit-oasis" or "exit-bamboo";
         var independent = identityAdmin && emailOnly && !migration;
@@ -242,7 +285,11 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await using var auth = await SecurityProtocolFixture.CreateAsync(services =>
         {
             if (inline) services.AddSingleton(new ReviewedRole(reader.Id, "reader", "fixture-v1"));
-            if (single) services.AddSingleton<ISingleAdminRelease>(release);
+            if (migrationCheck is not null)
+                services.AddScoped<ISingleAdminRelease>(provider => new BrowserSubmitRelease(release,
+                    provider.GetRequiredService<PandaAuthDbContext>(), provider.GetRequiredService<SessionRevocationService>(),
+                    () => submittedLogin, signOut, publicJourney == "after-save"));
+            else if (single) services.AddSingleton<ISingleAdminRelease>(release);
             services.RemoveAll<IEmailSender>();
             services.AddSingleton<IEmailSender>(mail);
             services.RemoveAll<IPwnedPasswordChecker>();
@@ -279,7 +326,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = independent.ToString(),
             [LoginSessionService.AccountSsoKey] = sharedLogin.ToString(),
             [LoginSessionService.DeviceDetailsKey] = devices.ToString(),
-            [PandaAuthSessionApi.SharedLogoutEnabled] = sharedLogin.ToString(),
+            [PandaAuthSessionApi.SharedLogoutEnabled] = (sharedLogin || migrationCheck is not null).ToString(),
             ["Auth:EmailLogin:PublicEnabled"] = (emailOnly && !sharedLogin).ToString(),
             ["Auth:EmailLogin:PlatformEnabled"] = (emailOnly && !sharedLogin).ToString(),
             [AuthorizationController.SuppressLegacyNameKey] = emailOnly.ToString(),
@@ -482,7 +529,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             {
                 services.AddSingleton<IStartupFilter>(new LoopbackPeer());
                 services.ConfigureAll<HttpClientFactoryOptions>(options => options.HttpMessageHandlerBuilderActions.Add(
-                    http => http.AdditionalHandlers.Add(new IdentityBackchannel(authTransport, adminTransport!, journey, rejectedSession))));
+                    http => http.AdditionalHandlers.Add(new IdentityBackchannel(authTransport, adminTransport!, journey, rejectedSession, migrationCheck))));
                 services.PostConfigure<OpenIdConnectOptions>("AccountIdentityWorkspaceOidc", options =>
                 {
                     options.Backchannel = adminBackchannel;
@@ -492,6 +539,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 });
             });
         }) : null;
+        if (migrationCheck is not null) workspace!.Server.PreserveExecutionContext = true;
         using var identityTransport = workspace is null ? null : new HttpMessageInvoker(workspace.Server.CreateHandler());
         cleanupTransport = identityTransport;
         if (publicJourney == "pending-user")
@@ -567,6 +615,52 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     "fixture-operator", context.RequestAborted);
                 context.Response.StatusCode = changed is null ? 409 : 204;
                 return;
+            }
+            if (migrationCheck is not null && host == "account.pandacloud.cc")
+            {
+                if (context.Request.Path == "/account/security/admin-action/confirm" && HttpMethods.IsPost(context.Request.Method))
+                    context.Response.OnStarting(() =>
+                    {
+                        Volatile.Write(ref confirmed, context.Response.StatusCode == 200);
+                        return Task.CompletedTask;
+                    });
+                // Wait until the last CSRF response. Changing earlier could fail before the POST.
+                if (context.Request.Path == "/admin/api/identity/actions/csrf" && Volatile.Read(ref confirmed))
+                {
+                    var cookies = context.Request.Cookies;
+                    context.Response.OnStarting(() => ChangeBrowserSessionAsync(context, cookies, auth.Host.Services, admin.Services, publicJourney!));
+                }
+                if (context.Request.Path == "/admin/api/identity/actions/complete" && HttpMethods.IsPost(context.Request.Method))
+                {
+                    await using var scope = auth.Host.Services.CreateAsyncScope();
+                    var local = CookieRequest(scope, context.Request.Cookies, LoginSessionService.Scheme);
+                    var login = await local.AuthenticateAsync(LoginSessionService.Scheme);
+                    var tickets = scope.ServiceProvider.GetRequiredService<HostedAdminActionTickets>();
+                    var digest = release.Batch!.ApprovedSha256;
+                    journey.Enqueue($"login cookie {local.Request.Headers.ContainsKey("Cookie")} valid {login.Succeeded}");
+                    var cookies = context.Request.Cookies;
+                    journey.Enqueue($"shell cookie {cookies.ContainsKey("__Host-PandaAccountAdmin")}");
+                    migrationCheck.Value = input =>
+                    {
+                        if (login.Principal is not { } browser ||
+                            tickets.Read(browser, input.Ticket) is not { Operation: MfaOperations.AdminMigrateOwnGrants } action ||
+                            action.MigrationDigest != digest || action.ShellSession != input.ShellSession) return false;
+                        submittedLogin = action.LoginSession;
+                        if (publicJourney is "late-logout" or "after-save")
+                            signOut = async ct =>
+                            {
+                                // Independent Auth request between the two checks and commit.
+                                await using var logout = auth.Host.Services.CreateAsyncScope();
+                                var request = CookieRequest(logout, cookies, LoginSessionService.Scheme);
+                                await logout.ServiceProvider.GetRequiredService<LoginSessionService>().SignOutAsync(request);
+                                var state = logout.ServiceProvider.GetRequiredService<SessionRevocationService>();
+                                Assert.True(await state.IsRevokedAsync(PandaAuthSessionApi.SsoPartition, action.LoginSession, ct));
+                                journey.Enqueue("revocation committed");
+                            };
+                        return true;
+                    };
+                    if (publicJourney == "withdrawn") release.Batch = null;
+                }
             }
             if (single && host == "account.pandacloud.cc" && context.Request.Path == "/__fixture/reject-session")
             {
@@ -690,6 +784,20 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                         return Task.CompletedTask;
                     });
                 }
+                if (migrationCheck is not null && host == "account.pandacloud.cc")
+                {
+                    var issuer = transport == authTransport;
+                    context.Request.Headers.Cookie = string.Join("; ", context.Request.Headers.Cookie.ToString()
+                        .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Where(pair => issuer
+                            ? !pair.StartsWith("__Host-PandaAccount", StringComparison.Ordinal) &&
+                              !pair.StartsWith("PandaAuth.Me", StringComparison.Ordinal) &&
+                              !pair.StartsWith(".AspNetCore.Correlation", StringComparison.Ordinal) &&
+                              !pair.StartsWith(".AspNetCore.OpenIdConnect", StringComparison.Ordinal)
+                            : !pair.StartsWith("PandaAuth.Login", StringComparison.Ordinal) &&
+                              !pair.StartsWith("PandaAuth.PublicLogin", StringComparison.Ordinal) &&
+                              !pair.StartsWith("PandaAuth.MfaReconfiguration", StringComparison.Ordinal)));
+                }
                 await RelayAsync(context, transport, sameOrigin && host == loginHost);
                 journey.Enqueue($"{context.Request.Method} {host}{context.Request.Path} {context.Response.StatusCode}");
             }
@@ -739,6 +847,39 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             if (single)
             {
                 var rows = await db.ApplicationGrants.ToListAsync();
+                if (migrationCheck is not null)
+                {
+                    Assert.Equal(1, await db.SecurityEvents.CountAsync(e => e.EventType == "admin.hosted_action_confirmed"));
+                    Assert.Contains($"login cookie {publicJourney != "missing-login"} valid {publicJourney is not ("missing-login" or "revoked")}", journey);
+                    Assert.Contains($"shell cookie {publicJourney != "missing-shell"}", journey);
+                    if (publicJourney is "late-logout" or "after-save") Assert.Contains("revocation committed", journey);
+                    const string submit = "POST account.pandacloud.cc/admin/api/identity/actions/complete ";
+                    var result = Assert.Single(journey, line => line.StartsWith(submit, StringComparison.Ordinal));
+                    const string redeem = "POST loopback:5200/admin-api/hosted-actions/redeem ";
+                    var redeemed = journey.Where(line => line.StartsWith(redeem, StringComparison.Ordinal))
+                        .Select(line => line.Substring(redeem.Length, 3)).ToArray();
+                    var audit = await db.SecurityEvents.Where(e =>
+                        e.EventType == "application.granted" || e.EventType == "application.migration.completed").ToListAsync();
+                    output.WriteLine($"case={publicJourney} complete={result[submit.Length..]} redeem={string.Join(",", redeemed)} " +
+                        $"grants={rows.Count} audit={audit.Count} requests={audit.Select(e => e.CorrelationId).Distinct().Count()}");
+                    if (publicJourney != "original")
+                    {
+                        Assert.Contains(result[submit.Length..], new[] { "401", "403", "409" });
+                        if (publicJourney is "withdrawn" or "late-logout" or "after-save")
+                            Assert.Equal(["409"], redeemed);
+                        else Assert.Empty(redeemed);
+                        Assert.Empty(rows);
+                        Assert.Empty(audit);
+                        return;
+                    }
+                    Assert.Equal(submit + "200", result);
+                    Assert.Equal(["200"], redeemed);
+                    Assert.Single(audit.Select(e => e.CorrelationId).Distinct());
+                    Assert.Equal(3, audit.Count);
+                    Assert.All(audit, e => Assert.Equal(OperatorSubject, e.ActorUserId));
+                    Assert.Equal(new[] { ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin },
+                        rows.Select(row => row.ApplicationKey).Order(StringComparer.Ordinal));
+                }
                 Assert.Equal(2, rows.Count);
                 Assert.All(rows, row => Assert.True(row.UserId == OperatorSubject && row.Enabled && row.Version == 1));
                 Assert.Equal(1, await db.SecurityEvents.CountAsync(e =>
@@ -900,6 +1041,55 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         Assert.True(adminStatus == 0, output.ToString());
     }
 
+    private static DefaultHttpContext CookieRequest(IServiceScope scope, IRequestCookieCollection cookies, string name)
+    {
+        var local = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+        local.Request.Scheme = "https";
+        local.Request.Host = new HostString("account.pandacloud.cc");
+        if (cookies[name] is { } value) local.Request.Headers.Cookie = name + "=" + value;
+        return local;
+    }
+
+    private static async Task ChangeBrowserSessionAsync(HttpContext context, IRequestCookieCollection cookies, IServiceProvider auth,
+        IServiceProvider admin, string scenario)
+    {
+        const string shell = "__Host-PandaAccountAdmin";
+        if (scenario is "missing-shell" or "missing-login")
+        {
+            context.Response.Cookies.Delete(scenario == "missing-shell" ? shell : LoginSessionService.Scheme,
+                new CookieOptions { Secure = true, Path = "/" });
+            return;
+        }
+        if (scenario == "new-shell")
+        {
+            await using var read = admin.CreateAsyncScope();
+            var current = await CookieRequest(read, cookies, shell).AuthenticateAsync("PandaAccountAdmin");
+            Assert.True(current.Succeeded);
+            current.Properties!.Items["panda-account-admin.session-instance"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            await using var write = admin.CreateAsyncScope();
+            var next = new DefaultHttpContext { RequestServices = write.ServiceProvider };
+            next.Request.Scheme = "https";
+            next.Request.Host = context.Request.Host;
+            await next.SignInAsync("PandaAccountAdmin", current.Principal!, current.Properties);
+            context.Response.Headers.Append("Set-Cookie", next.Response.Headers.SetCookie);
+        }
+        if (scenario is "new-login" or "revoked")
+        {
+            await using var scope = auth.CreateAsyncScope();
+            var local = CookieRequest(scope, cookies, LoginSessionService.Scheme);
+            var sessions = local.RequestServices.GetRequiredService<LoginSessionService>();
+            if (scenario == "revoked")
+            {
+                // Keep the original cookie in the browser to exercise server-side invalidation.
+                await sessions.SignOutAsync(local);
+                return;
+            }
+            var user = await local.RequestServices.GetRequiredService<UserService>().FindByIdAsync(OperatorSubject);
+            await sessions.SignInAsync(local, user!, false, emailLogin: true);
+            context.Response.Headers.Append("Set-Cookie", local.Response.Headers.SetCookie);
+        }
+    }
+
     private static async Task RelayAsync(HttpContext context, HttpMessageInvoker transport, bool accountLogin = false)
     {
         var inbound = context.Request;
@@ -946,6 +1136,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             StartInfo = new ProcessStartInfo(Required("PANDA_ACCOUNT_TEST_NODE"))
             {
                 RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
+                Environment = { ["M2_BROWSER_CASE"] = single ? publicJourney : null },
                 ArgumentList =
                 {
                     Path.Combine(AppContext.BaseDirectory, "Fixtures/PandaAccount/browser.mjs"),
@@ -1039,7 +1230,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     }
 
     private sealed class IdentityBackchannel(HttpMessageInvoker auth, HttpMessageInvoker admin, ConcurrentQueue<string> journey,
-        RejectedSession rejectedSession)
+        RejectedSession rejectedSession, AsyncLocal<Func<HostedAdminRedemption, bool>?>? migrationCheck)
         : DelegatingHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -1049,6 +1240,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             if (uri.Port == 5200 && uri.AbsolutePath == PandaAuthAdminApi.Session &&
                 rejectedSession.Denies(request.Headers.Authorization?.Parameter))
                 return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            if (migrationCheck is not null && uri.Port == 5200 && uri.AbsolutePath == "/admin-api/hosted-actions/redeem")
+            {
+                await request.Content!.LoadIntoBufferAsync(20000, cancellationToken);
+                var input = await request.Content.ReadFromJsonAsync<HostedAdminRedemption>(cancellationToken);
+                if (input is null || migrationCheck.Value?.Invoke(input) != true)
+                    return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
             var backend = uri.Port switch
             {
                 5200 => auth,

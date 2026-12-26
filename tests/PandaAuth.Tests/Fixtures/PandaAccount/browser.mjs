@@ -1177,6 +1177,12 @@ async function identityAdmin(users = '/admin/identity/users') {
   await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
   await fill('#action-password', password);
   await submit('#action-totp');
+  if (single && process.env.M2_BROWSER_CASE && process.env.M2_BROWSER_CASE !== "original") {
+    await waitFor(() => evaluate("location.pathname === '/admin/identity/confirm' && document.querySelector('main [role=alert], main code') !== null"), 'migration result');
+    assert.equal(await evaluate("document.querySelector('main code') !== null"), false, 'unexpected successful migration');
+    assert.equal(await evaluate('location.hash'), '');
+    return;
+  }
   await rendered(emailOnly ? '应用授权已更新。' : '角色变更已提交。');
   assert.equal(await evaluate('location.hash'), '');
   assert.match(await evaluate('document.querySelector("main code")?.textContent ?? document.querySelector("code").textContent'), /^[a-f\d-]{36}$/i);
