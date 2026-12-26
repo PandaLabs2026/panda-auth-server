@@ -20,7 +20,7 @@ const selfCloud = journeyMode === 'self-cloud';
 const publicRoles = selfCloud || inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
 const orderRead = ['orders-identity', 'orders-business'].includes(journeyMode);
 const dualAdmission = orderRead || ['dual-identity', 'dual-business'].includes(journeyMode);
-const identityJourney = dualAdmission || publicRoles || ['pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
+const identityJourney = dualAdmission || publicRoles || ['user-search', 'pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
 const registrationPassword = 'Fixture!BrowserAccount1234';
@@ -921,6 +921,30 @@ async function identityAdmin(users = '/admin/identity/users') {
     const current = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(s => s.sessionStamp)");
     assert(current && previous && current !== previous, 'expected a new shell session');
   }
+  if (journeyMode === 'user-search') {
+    const usersApi = '/admin/api/identity/users';
+    const read = (filter, path = usersApi) => evaluate(`fetch(${JSON.stringify(path)}, {
+      headers: { 'X-Panda-User-Filter': ${JSON.stringify(filter)} }
+    }).then(async r => r.ok ? [r.status, r.headers.get('X-Panda-User-Filter'), (await r.json()).total] : [r.status])`);
+    const name = new URLSearchParams({ query: '张+用户 & 测试', status: 'Active' }).toString();
+    assert.deepEqual(await read(name), [200, 'applied', 1]);
+    assert.deepEqual(await read(name, usersApi + '?page=2'), [200, 'applied', 1]);
+    assert.deepEqual(await read('query=BROWSER-ROLE-TARGET%40example.test'), [200, 'applied', 1]);
+    assert.deepEqual(await read('status=Frozen'), [200, 'applied', 0]);
+    for (const invalid of ['status=invalid', 'query=a&query=b', 'pageSize=1', 'query=%0A', 'query=' + 'a'.repeat(255)])
+      assert.deepEqual(await read(invalid), [400]);
+    assert.deepEqual(await read(name, '/admin/api/identity/roles'), [400]);
+    await fill('input[type=search]', platformSubject);
+    await clickLabel('查询');
+    await waitFor(() => evaluate("document.querySelectorAll('tbody tr').length === 1 && document.querySelector('tbody').innerText.includes('security-admin@example.test')"), 'exact user ID');
+    await fill('input[type=search]', '张+用户 & 测试');
+    await clickLabel('查询');
+    await rendered('browser-role-target@example.test');
+    assert.equal(await evaluate("document.querySelectorAll('tbody tr').length"), 1);
+    await clickLabel('清除筛选');
+    await waitFor(() => evaluate("document.querySelectorAll('tbody tr').length > 1"), 'unfiltered users');
+    return;
+  }
   if (journeyMode === 'pending-user') {
     await rendered("新建账号");
     assert.equal(await evaluate("[...document.querySelectorAll('th')].some(cell => cell.textContent.trim() === '操作')"), false);
@@ -1176,6 +1200,41 @@ async function identityAdmin(users = '/admin/identity/users') {
   } else if (emailOnly) await rendered(grantLabel + '准入权限');
   await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
   await fill('#action-password', password);
+  if (single && process.env.MIGRATION_REENTRY) {
+    // Pause only the original final POST. Use the same browser and the real challenge,
+    // without copying or injecting either session cookie.
+    let paused;
+    function observe(event) {
+      const item = JSON.parse(event.data);
+      if (item.method === 'Fetch.requestPaused') paused = item.params.requestId;
+    }
+    socket.addEventListener('message', observe);
+    try {
+      await command('Fetch.enable', { patterns: [{ urlPattern: origin + '/admin/api/identity/actions/complete' }] });
+      await submit('#action-totp');
+      await waitFor(() => paused, 'confirmed migration before submit');
+      const switching = process.env.MIGRATION_REENTRY === 'switch-login';
+      const challenge = admin + (switching ? '&switchAccount=1' : '');
+      const changed = await evaluate(`(async () => {
+        const session = () => fetch('/admin/api/session').then(r => r.ok && r.json());
+        const before = await session();
+        const landing = await fetch(${JSON.stringify(challenge)});
+        if (!before.sessionStamp || !landing.ok) return false;
+        if (${switching}) return new URL(landing.url).pathname === '/login';
+        const after = await session();
+        return new URL(landing.url).pathname === ${JSON.stringify(users)} && after.email === before.email &&
+          !!after.sessionStamp && after.sessionStamp !== before.sessionStamp;
+      })()`);
+      assert.equal(changed, true, 'real account reentry before migration');
+      await command('Fetch.continueRequest', { requestId: paused });
+      await rendered('迁移结果待核对。');
+      assert.equal(await evaluate("document.querySelector('main code') === null"), true);
+    } finally {
+      socket.removeEventListener('message', observe);
+      await command('Fetch.disable');
+    }
+    return;
+  }
   await submit('#action-totp');
   if (single && process.env.MIGRATION_EXPECT_UNKNOWN === '1') {
     await rendered('迁移结果待核对。');

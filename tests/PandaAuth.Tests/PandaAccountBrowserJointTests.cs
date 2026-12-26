@@ -157,6 +157,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task IdentityAdminCreatesPendingAccountWithoutGrants() =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "pending-user");
 
+    [PostgresFact]
+    public Task IdentityAdminFiltersUsersWithoutChangingAccess() =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "user-search");
+
     private sealed class BrowserRelease : ISingleAdminRelease
     {
         internal SingleAdminBatch? Batch { get; set; }
@@ -177,6 +181,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [PostgresFact]
     public Task SingleAdminLogoutWaitsForIssuerWithoutRepeatingMigration() =>
         RunJointAsync(true, true, identityAdmin: true, migration: true, single: true, publicJourney: "logout-order");
+
+    [PostgresTheory]
+    [InlineData("replace-admin")]
+    [InlineData("switch-login")]
+    public Task SingleAdminReentryBeforeSubmitRejectsOriginalConfirmation(string reentry) =>
+        RunJointAsync(true, true, identityAdmin: true, migration: true, single: true, publicJourney: reentry);
 
     [PostgresFact]
     public Task LegacyOperatorMigratesOnlyApprovedGrantThroughAccount() =>
@@ -361,6 +371,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 EmailConfirmed = independent || migration, UserName = "browser-role-target",
                 Audience = migration ? AccountAudience.Platform : AccountAudience.Public };
             Assert.True((await users.CreateAsync(target, auth.AdminPassword)).Succeeded);
+            if (publicJourney == "user-search")
+            {
+                var db = setup.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+                db.UserProfiles.Add(new UserProfile { UserId = target.Id, DisplayName = "张+用户 & 测试",
+                    Revision = Guid.NewGuid().ToString("N") });
+                await db.SaveChangesAsync();
+            }
             roleTarget = selfCloud ? OperatorSubject : target.Id;
             if (single)
             {
@@ -446,6 +463,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             InnerHandler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false },
         });
         var logoutOrder = single && publicJourney == "logout-order";
+        var reentry = single && publicJourney is "replace-admin" or "switch-login";
+        var sharedLogout = independent || logoutOrder || reentry;
         var logoutCalls = 0;
         var localRefusal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         async Task<HttpResponseMessage> LogoutAsync(HttpRequestMessage request, CancellationToken ct)
@@ -471,8 +490,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         {
             builder.UseEnvironment(Environments.Development).UseContentRoot(Required("PANDA_ACCOUNT_ADMIN_ROOT"));
             builder.UseSetting("Admin:RequireApplicationGrants", independent.ToString());
-            builder.UseSetting("Admin:SharedLogoutEnabled", (independent || logoutOrder).ToString());
-            if (independent || logoutOrder) builder.UseSetting("Admin:IdentityWorkspaceInternalOrigin", "http://127.0.0.1:5213/");
+            builder.UseSetting("Admin:SharedLogoutEnabled", sharedLogout.ToString());
+            if (sharedLogout) builder.UseSetting("Admin:IdentityWorkspaceInternalOrigin", "http://127.0.0.1:5213/");
             builder.UseSetting("Admin:PublicOrigin", AccountOrigin);
             builder.UseSetting("Admin:OperationsOrigin", billing.AbsoluteUri);
             builder.UseSetting("Admin:OperationsToken", isolatedOnly ? new string('f', 64) : Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
@@ -805,6 +824,18 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             await using var db = auth.Context();
             if (single)
             {
+                if (reentry)
+                {
+                    var rejected = Assert.Single(journey, line =>
+                        line.StartsWith("POST account.pandacloud.cc/admin/api/identity/actions/complete ", StringComparison.Ordinal));
+                    Assert.Contains(rejected.Split(' ')[^1], new[] { "401", "403", "409" });
+                    Assert.DoesNotContain(journey, line =>
+                        line.StartsWith("POST loopback:5200/admin-api/hosted-actions/redeem 200 ", StringComparison.Ordinal));
+                    Assert.False(await db.ApplicationGrants.AnyAsync());
+                    Assert.False(await db.SecurityEvents.AnyAsync(e =>
+                        e.EventType == "application.migration.completed" || e.EventType == "application.granted"));
+                    return;
+                }
                 if (logoutOrder)
                 {
                     Assert.True(localRefusal.Task.IsCompletedSuccessfully);
@@ -842,6 +873,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 Assert.All(rows, row => Assert.True(row.UserId == OperatorSubject && row.Enabled &&
                     row.Version == (row.ApplicationKey == withdrawn ? 3 : 1)));
                 Assert.False(await db.UserRoles.AnyAsync(row => row.UserId == roleTarget));
+                return;
+            }
+            if (publicJourney == "user-search")
+            {
+                Assert.DoesNotContain(journey, line => line.StartsWith("POST account.pandacloud.cc/admin/api/identity/", StringComparison.Ordinal));
+                Assert.False(await db.UserRoles.AnyAsync(role => role.UserId == candidate));
+                Assert.False(await db.ApplicationGrants.AnyAsync(grant => grant.UserId == candidate));
                 return;
             }
             if (publicJourney == "pending-user")
@@ -1043,7 +1081,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? publicJourney ?? "devices" : oasisFirst.HasValue ? publicJourney ?? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    publicJourney is "self-cloud" or "pending-user" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
+                    publicJourney is "self-cloud" or "pending-user" or "user-search" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },
@@ -1051,6 +1089,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         };
         process.StartInfo.Environment["MIGRATION_EXPECT_UNKNOWN"] = single && publicJourney is ("wrong-receipt" or "lost-receipt") ? "1" : null;
         process.StartInfo.Environment["MIGRATION_LOGOUT_ORDER"] = single && publicJourney == "logout-order" ? "1" : null;
+        process.StartInfo.Environment["MIGRATION_REENTRY"] = single && publicJourney is "replace-admin" or "switch-login" ? publicJourney : null;
         Assert.True(process.Start());
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
