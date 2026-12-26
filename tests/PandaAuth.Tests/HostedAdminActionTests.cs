@@ -637,6 +637,8 @@ public sealed class HostedAdminActionTests
         using var details = await browser.GetAsync("/account/security/admin-action/details");
         Assert.Equal(HttpStatusCode.OK, details.StatusCode);
         var view = await details.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(view.TryGetProperty("targetId", out _));
+        Assert.Equal(preparedAction.GetProperty("actionId").GetGuid(), view.GetProperty("actionId").GetGuid());
         Assert.True(view.GetProperty("passwordRequired").GetBoolean());
         Assert.Equal(op, view.GetProperty("operation").GetString());
         browser.DefaultRequestHeaders.Add("RequestVerificationToken", view.GetProperty("csrf").GetString());

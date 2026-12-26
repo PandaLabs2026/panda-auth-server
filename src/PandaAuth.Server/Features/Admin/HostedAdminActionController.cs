@@ -89,6 +89,16 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
     {
         if (await BrowserActionAsync() is not { } action) return Unauthorized();
 
+        // Self-service has no selectable target. The original action survives a lost receipt.
+        if (HostedCloudRole.IsOperation(action.Operation))
+            return Ok(new
+            {
+                action.Operation,
+                actionId = action.Id,
+                passwordRequired = MfaOperations.RequiresPassword(action.Operation),
+                csrf = antiforgery.GetAndStoreTokens(HttpContext).RequestToken,
+            });
+
         return Ok(new
         {
             action.Operation,

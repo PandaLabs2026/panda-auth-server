@@ -1048,8 +1048,15 @@ async function identityAdmin(users = '/admin/identity/users') {
         assert.equal(await evaluate("document.querySelector('#action-confirm').hidden"), true);
         return;
       }
+      let originalActionId;
       if (selfCloud) {
         await rendered(adding ? '为本人授予云控制台管理员角色' : '撤销本人的云控制台管理员角色');
+        await rendered('操作号');
+        originalActionId = await evaluate("document.querySelector('#action-target').innerText.trim()");
+        assert.match(originalActionId, /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/);
+        assert.equal(await evaluate('location.href.includes(' + JSON.stringify(originalActionId) + ')'), false);
+        // Only the synthetic action number, never the ticket or the actor.
+        console.log('cloud-action=' + originalActionId);
       } else {
         await rendered('变更用户角色');
         await rendered('目标账号 ID');
@@ -1072,6 +1079,7 @@ async function identityAdmin(users = '/admin/identity/users') {
         return;
       }
       await rendered(selfCloud ? '本人云控制台角色已变更，请重新登录。' : '角色变更已提交。');
+      if (selfCloud) assert.equal(await evaluate("document.querySelector('code').innerText"), originalActionId);
       assert.equal(await evaluate('location.hash'), '');
       await command('Page.navigate', { url: origin + users });
       if (selfCloud) {

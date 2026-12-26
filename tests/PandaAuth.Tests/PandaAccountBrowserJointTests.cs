@@ -783,7 +783,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, roleLoginAtIssuer, publicJourney, cloudCase); }
+        string browserOutput;
+        try { browserOutput = await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, roleLoginAtIssuer, publicJourney, cloudCase); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -888,8 +889,21 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 } : issuerSession || (inline && !deferred) ? 2 : 0;
                 if (selfCloud)
                 {
-                    Assert.Equal(cloudCase == "original" ? 2 : 1, await db.SecurityEvents.CountAsync(e =>
-                        e.ActorUserId == OperatorSubject && e.EventType == "admin.hosted_action_confirmed"));
+                    var shown = browserOutput.Split('\n').Where(line => line.StartsWith("cloud-action=", StringComparison.Ordinal))
+                        .Select(line => Guid.ParseExact(line["cloud-action=".Length..].Trim(), "D")).ToArray();
+                    Assert.Equal(cloudCase == "original" ? 2 : 1, shown.Length);
+                    Assert.DoesNotContain(Guid.Empty, shown);
+                    Assert.Distinct(shown);
+                    var confirmations = await db.SecurityEvents.Where(e => e.ActorUserId == OperatorSubject &&
+                        e.EventType == "admin.hosted_action_confirmed").OrderBy(e => e.Id).Select(e => e.Metadata).ToListAsync();
+                    Assert.Equal(shown, confirmations.Select(json => JsonSerializer.Deserialize<JsonElement>(json!).GetProperty("Id").GetGuid()));
+                    var audits = await db.AdminAuditLogs.Where(a => a.ActorUserId == OperatorSubject &&
+                        a.TargetId == OperatorSubject && a.Action == AdminAuditAction.UserUpdateRoles)
+                        .OrderBy(a => a.Id).Select(a => a.Detail).ToListAsync();
+                    Assert.Equal(shown.Take(changes), audits.Select(json => JsonSerializer.Deserialize<JsonElement>(json!).GetProperty("operationId").GetGuid()));
+                    var events = await db.SecurityEvents.Where(e => e.UserId == OperatorSubject &&
+                        e.EventType == "user.roles_changed").OrderBy(e => e.Id).Select(e => e.CorrelationId).ToListAsync();
+                    Assert.Equal(shown.Take(changes).Select(id => id.ToString("N")), events);
                     Assert.DoesNotContain(journey, line => line.Contains("auth.pandacloud.cc/account/security/admin-action"));
                     var completed = journey.Where(line => line.StartsWith(
                         "POST account.pandacloud.cc/admin/api/identity/actions/complete ", StringComparison.Ordinal)).ToArray();
@@ -1078,7 +1092,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single, bool identityGrant, bool? roleLoginAtIssuer, string? publicJourney, string? cloudCase)
+    private static async Task<string> RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single, bool identityGrant, bool? roleLoginAtIssuer, string? publicJourney, string? cloudCase)
     {
         using var process = new Process
         {
@@ -1109,6 +1123,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         try { await process.WaitForExitAsync(timeout.Token); }
         finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
         Assert.True(process.ExitCode == 0, await output + await errors);
+        return await output;
     }
 
     private static string Required(string name) => Environment.GetEnvironmentVariable(name) ??
