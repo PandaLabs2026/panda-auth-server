@@ -4,6 +4,7 @@ extern alias IdentityWorkspace;
 
 using System.Diagnostics;
 using System.Collections.Concurrent;
+using System.Security.Claims;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
@@ -147,6 +148,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [PostgresTheory]
     [InlineData("original")]
     [InlineData("disconnected")]
+    [InlineData("dropped-binding")]
+    [InlineData("missing-login")]
     [InlineData("during-reentry")]
     [InlineData("new-login")]
     [InlineData("regrant")]
@@ -155,6 +158,11 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [InlineData("switch-login")]
     public Task CloudRoleProcessAtAccount(string scenario) =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "self-cloud", cloudCase: "process-" + scenario);
+
+    [PostgresFact]
+    public Task CloudRoleSsoOffAtAccount() =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false,
+            publicJourney: "self-cloud", cloudCase: "process-sso-off");
 
     [PostgresFact]
     public Task IdentityOnlyOperatorGrantsBusinessAccessThroughAccount() =>
@@ -252,6 +260,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var selfCloud = publicJourney == "self-cloud";
         var separate = selfCloud && cloudCase!.StartsWith("process-", StringComparison.Ordinal);
         if (separate) cloudCase = cloudCase!["process-".Length..];
+        var accountSsoOff = separate && cloudCase == "sso-off";
         var submission = selfCloud ? new AsyncLocal<CloudRoleBrowser?>() : null;
         var reader = new PandaRole { Name = selfCloud ? "cloud-admin" : "reader" };
         var drafts = publicJourney == "drafts";
@@ -326,7 +335,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             ["Auth:ApplicationGrants:Operators"] = grantActions || migration ? OperatorSubject : "",
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.AccountAdmin}"] = independent.ToString(),
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = independent.ToString(),
-            [LoginSessionService.AccountSsoKey] = sharedLogin.ToString(),
+            [LoginSessionService.AccountSsoKey] = (sharedLogin && !accountSsoOff).ToString(),
             [LoginSessionService.DeviceDetailsKey] = devices.ToString(),
             [PandaAuthSessionApi.SharedLogoutEnabled] = (sharedLogin || single).ToString(),
             ["Auth:EmailLogin:PublicEnabled"] = (emailOnly && !sharedLogin).ToString(),
@@ -639,6 +648,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         }
         var callbackSizes = new ConcurrentQueue<(int Cookies, int RequestTarget)>();
         var expirePreview = publicJourney switch { "roles-expired" => 1, "pending-user" => 3, _ => 0 };
+        int edgeCalls = 0;
         gateway.Run(async context =>
         {
             var host = context.Request.Host.Host;
@@ -818,32 +828,54 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     }
                     if (context.Request.Method == "POST" && context.Request.Path == "/admin/api/identity/actions/complete")
                     {
-                        await using var scope = auth.Host.Services.CreateAsyncScope();
-                        var login = BrowserRequest(scope, context.Request.Cookies, LoginSessionService.Scheme, LoginSessionService.PublicScheme);
-                        var (_, ticket) = await scope.ServiceProvider.GetRequiredService<LoginSessionService>()
-                            .ForAuthorizationAsync(login, LoginSessionService.PublicScheme, PandaAuthAdminApi.ClientId, workspace: true);
-                        context.Request.EnableBuffering();
-                        using var body = await JsonDocument.ParseAsync(context.Request.Body);
-                        context.Request.Body.Position = 0;
-                        if (ticket.Succeeded)
+                        async Task<ClaimsPrincipal?> ReadLoginAsync(HttpContext request)
                         {
-                            // The fixture gateway routes the original management cookie
-                            // only to Admin. The issuer receives just a yes/no check.
-                            var shell = context.Request.Cookies["__Host-PandaAccountAdmin"];
-                            submission.Value = new CloudRoleBrowser(ticket.Principal!,
-                                body.RootElement.GetProperty("confirmation").GetGuid(), async (subject, instance, ct) =>
-                                {
-                                    if (shell is not { Length: > 0 and <= 4096 } ||
-                                        shell.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_')) return false;
-                                    using var check = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:5212/internal/admin/shell-session");
-                                    check.Headers.Authorization = new("Bearer", ShellSecret);
-                                    check.Headers.Add("Cookie", "__Host-PandaAccountAdmin=" + shell);
-                                    using var result = await adminTransport!.SendAsync(check, ct);
-                                    if (result.StatusCode != HttpStatusCode.OK) return false;
-                                    var live = await result.Content.ReadFromJsonAsync<IdentityWorkspace::PandaAuth.IdentityWorkspace.ShellBinding>(ct);
-                                    return live?.Issuer == Issuer && live.Subject == subject && live.Session == instance;
-                                });
+                            await using var scope = auth.Host.Services.CreateAsyncScope();
+                            var login = BrowserRequest(scope, request.Request.Cookies, LoginSessionService.Scheme, LoginSessionService.PublicScheme);
+                            var (_, ticket) = await scope.ServiceProvider.GetRequiredService<LoginSessionService>()
+                                .ForAuthorizationAsync(login, LoginSessionService.PublicScheme, PandaAuthAdminApi.ClientId, workspace: true);
+                            return ticket.Succeeded ? ticket.Principal : null;
                         }
+                        async Task<CloudRoleBrowser?> BindAsync(HttpContext request, ClaimsPrincipal? principal)
+                        {
+                            request.Request.EnableBuffering();
+                            using var body = await JsonDocument.ParseAsync(request.Request.Body);
+                            request.Request.Body.Position = 0;
+                            if (principal is not null)
+                            {
+                                // The fixture gateway routes the original management cookie
+                                // only to Admin. The issuer receives just a yes/no check.
+                                var shell = request.Request.Cookies["__Host-PandaAccountAdmin"];
+                                return new CloudRoleBrowser(principal,
+                                    body.RootElement.GetProperty("confirmation").GetGuid(), async (subject, instance, ct) =>
+                                    {
+                                        if (shell is not { Length: > 0 and <= 4096 } ||
+                                            shell.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_')) return false;
+                                        using var check = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:5212/internal/admin/shell-session");
+                                        check.Headers.Authorization = new("Bearer", ShellSecret);
+                                        check.Headers.Add("Cookie", "__Host-PandaAccountAdmin=" + shell);
+                                        using var result = await adminTransport!.SendAsync(check, ct);
+                                        if (result.StatusCode != HttpStatusCode.OK) return false;
+                                        var live = await result.Content.ReadFromJsonAsync<IdentityWorkspace::PandaAuth.IdentityWorkspace.ShellBinding>(ct);
+                                        return live?.Issuer == Issuer && live.Subject == subject && live.Session == instance;
+                                    });
+                            }
+                            return null;
+                        }
+                        if (separate)
+                        {
+                            var edge = await ThroughCloudEdgeAsync(context, ReadLoginAsync, async (request, principal) =>
+                            {
+                                submission.Value = await BindAsync(request, principal);
+                                try { await RelayAsync(request, identityTransport!); }
+                                finally { submission.Value = null; }
+                            }, cloudCase == "dropped-binding");
+                            Assert.Distinct(new[] { Environment.ProcessId, shellProcess!.Id, identityProcess!.Id, edge });
+                            Interlocked.Increment(ref edgeCalls);
+                            journey.Enqueue($"{context.Request.Method} {host}{context.Request.Path} {context.Response.StatusCode}");
+                            return;
+                        }
+                        submission.Value = await BindAsync(context, await ReadLoginAsync(context));
                     }
                     context.Request.Headers.Cookie = string.Join("; ", context.Request.Headers.Cookie.ToString()
                         .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -879,12 +911,43 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await gateway.StopAsync();
         if (separate)
         {
-            Assert.Distinct(new[] { Environment.ProcessId, shellProcess!.Id, identityProcess!.Id });
-            Assert.True(shellProcess.Calls > 0 && identityProcess.Calls > 0);
+            if (accountSsoOff)
+            {
+                await using var scope = auth.Host.Services.CreateAsyncScope();
+                var services = scope.ServiceProvider;
+                Assert.False(services.GetRequiredService<LoginSessionService>().AccountSsoEnabled);
+                Assert.True(services.GetRequiredService<IConfiguration>().GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled));
+                Assert.True(services.GetRequiredService<HostedAdminActionTickets>().CloudMode);
+                Assert.Contains("GET account.pandacloud.cc/admin/api/identity/users 200", journey);
+                Assert.Contains("GET account.pandacloud.cc/admin/api/identity/actions/csrf 403", journey);
+                Assert.Contains(journey, line => line.StartsWith("GET loopback:5200/admin-api/hosted-actions/cloud-role 403 ", StringComparison.Ordinal));
+                Assert.DoesNotContain(journey, line => line.Contains("/admin-api/hosted-actions/redeem", StringComparison.Ordinal));
+                Assert.Equal(0, edgeCalls);
+                await using var db = auth.Context();
+                Assert.False(await db.AccountBrowserSessions.AnyAsync(row => row.UserId == OperatorSubject));
+                Assert.True(await db.TotpFactors.AnyAsync(row => row.UserId == OperatorSubject &&
+                    row.ConfirmedAt != null && row.RevokedAt == null));
+                Assert.True(await db.ApplicationGrants.AnyAsync(row => row.UserId == OperatorSubject &&
+                    row.ApplicationKey == ApplicationGrant.IdentityAdmin && row.Enabled && row.Version == 1));
+                Assert.False(await db.AdminAuditLogs.AnyAsync(row => row.ActorUserId == OperatorSubject &&
+                    row.Action == AdminAuditAction.UserUpdateRoles));
+                Assert.False(await db.SecurityEvents.AnyAsync(row => row.ActorUserId == OperatorSubject &&
+                    (row.EventType == "admin.hosted_action_confirmed" || row.EventType == "user.roles_changed")));
+                Assert.False(await db.UserRoles.AnyAsync(row => row.UserId == OperatorSubject && row.RoleId == reader.Id));
+                output.WriteLine("Account SSO off, shared logout on, TOTP and identity grant active, no registered session or role writes");
+                return;
+            }
+            Assert.Equal(cloudCase == "original" ? 2 : 1, edgeCalls);
+            const string redeem = "POST loopback:5200/admin-api/hosted-actions/redeem ";
+            if (cloudCase == "dropped-binding")
+                Assert.StartsWith(redeem + "403 ", Assert.Single(journey, line => line.StartsWith(redeem, StringComparison.Ordinal)));
+            if (cloudCase == "missing-login")
+                Assert.DoesNotContain(journey, line => line.StartsWith(redeem, StringComparison.Ordinal));
+            Assert.True(shellProcess!.Calls > 0 && identityProcess!.Calls > 0);
             if (cloudCase is "during-reentry" or "regrant") Assert.True(reachedRedemption.Task.IsCompletedSuccessfully);
             if (cloudCase == "during-reentry") Assert.True(resumeRedemption.Task.IsCompletedSuccessfully);
-            Assert.Equal(cloudCase == "disconnected" ? 1 : 0, identityProcess.Disconnects);
-            output.WriteLine($"Distinct processes, shell requests {shellProcess.Calls}, workspace requests {identityProcess.Calls}");
+            Assert.Equal(cloudCase == "disconnected" ? 1 : 0, identityProcess!.Disconnects);
+            output.WriteLine($"Distinct processes, Caddy submissions {edgeCalls}, shell requests {shellProcess.Calls}, workspace requests {identityProcess.Calls}");
         }
         if (salesDecision)
         {
@@ -1174,11 +1237,11 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         Assert.True(adminStatus == 0, output.ToString());
     }
 
-    private static async Task RelayAsync(HttpContext context, HttpMessageInvoker transport, bool accountLogin = false)
+    private static async Task RelayAsync(HttpContext context, HttpMessageInvoker transport, bool accountLogin = false, bool unixSocket = false)
     {
         var inbound = context.Request;
         using var request = new HttpRequestMessage(new HttpMethod(inbound.Method),
-            new Uri($"https://{inbound.Host.Host}{inbound.Path}{inbound.QueryString}"));
+            new Uri($"{(unixSocket ? "http" : "https")}://{inbound.Host.Host}{inbound.Path}{inbound.QueryString}"));
         if (inbound.ContentLength > 0 || inbound.Headers.ContainsKey("Transfer-Encoding"))
             request.Content = new StreamContent(inbound.Body);
         foreach (var (name, value) in inbound.Headers)

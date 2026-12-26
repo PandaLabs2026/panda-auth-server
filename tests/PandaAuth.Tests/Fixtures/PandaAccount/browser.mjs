@@ -216,6 +216,7 @@ try {
     const item = JSON.parse(event.data);
     if (item.method === 'Network.responseReceived') {
       const { url, status } = item.params.response;
+      if (selfCloud && url === origin + '/admin/api/identity/actions/csrf') network.push('cloud csrf ' + status);
       if (url === origin + '/me/api/security/return') network.push('security return ' + status);
     }
     if (item.method === 'Network.requestWillBeSent') {
@@ -1046,6 +1047,12 @@ async function identityAdmin(users = '/admin/identity/users') {
   if (publicRoles) {
     assert.equal(await evaluate("document.body.innerText.includes('订单与权益')"), false);
     assert.equal(await evaluate("fetch('/admin/api/identity/actions/application-grant', {method:'POST'}).then(r => r.status)"), 404);
+    if (selfCloud && process.env.CLOUD_BROWSER_CASE === 'sso-off') {
+      await waitFor(() => network.includes('cloud csrf 403'), 'Cloud access rejected before confirmation');
+      assert.equal(await evaluate("location.pathname"), users);
+      assert.equal(await evaluate("/本人云控制台角色|变更角色/.test(document.body.innerText)"), false);
+      return;
+    }
     const attempts = journeyMode === 'roles-defer' ? ['cancel', 'continue']
       : journeyMode === 'roles-expired' ? ['expired', 'add', 'remove'] : ['add', 'remove'];
     for (const attempt of attempts) {
