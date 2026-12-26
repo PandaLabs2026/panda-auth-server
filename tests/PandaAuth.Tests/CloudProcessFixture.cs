@@ -21,7 +21,8 @@ public sealed partial class PandaAccountBrowserJointTests
 {
     // Fixture only. One private duplex pipe per HTTP request. Send only the
     // management request across it. The login principal stays on the Auth side.
-    private sealed record Message(string? Method, Uri? Url, int Status, Dictionary<string,string[]> Headers, byte[]? Body)
+    private sealed record Message(string? Method, Uri? Url, int Status, Dictionary<string,string[]> Headers, byte[]? Body,
+        string? Failure = null)
     {
         public static async Task<Message> Pack(HttpRequestMessage? request, HttpResponseMessage? response, CancellationToken ct)
         {
@@ -55,6 +56,7 @@ public sealed partial class PandaAccountBrowserJointTests
 
     private sealed class Exchange(Stream pipe)
     {
+        public string? Failure;
         private readonly StreamReader reader = new(pipe, System.Text.Encoding.UTF8, false, 4096, leaveOpen: true);
         private readonly SemaphoreSlim writing = new(1);
         public async Task Write(Message frame, CancellationToken ct) =>
@@ -82,6 +84,7 @@ public sealed partial class PandaAccountBrowserJointTests
         private readonly bool workspace;
         internal int Id => child.Id;
         internal int Calls;
+        internal string? LastFailure;
         internal bool DisconnectRedemption;
         internal int Disconnects;
         internal Func<CancellationToken, Task>? BeforeRedemption;
@@ -128,7 +131,11 @@ public sealed partial class PandaAccountBrowserJointTests
             while (true)
             {
                 var frame = await exchange.Read(cancel);
-                if (frame.Method is null) return frame.Response(request);
+                if (frame.Method is null)
+                {
+                    if (frame.Failure is not null) LastFailure = frame.Failure;
+                    return frame.Response(request);
+                }
                 using var outbound = frame.Request();
                 if (BeforeRedemption is { } probe && outbound.RequestUri!.AbsolutePath == "/admin-api/hosted-actions/redeem")
                     await probe(cancel);
@@ -179,6 +186,23 @@ public sealed partial class PandaAccountBrowserJointTests
 
     private static readonly AsyncLocal<Exchange?> CurrentExchange = new();
 
+    // Child diagnostics never return an error page, message, URL, header value or stack arguments.
+    private sealed class ChildFailures : ILoggerProvider, ILogger
+    {
+        public ILogger CreateLogger(string categoryName) => this;
+        public void Dispose() { }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel level) => level >= LogLevel.Error;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception? error,
+            Func<TState, Exception?, string> format)
+        {
+            if (error is null || CurrentExchange.Value is not { } exchange) return;
+            var cause = error.GetBaseException();
+            var frames = new StackTrace(cause).GetFrames().Take(5).Select(f => f.GetMethod()?.DeclaringType?.Name);
+            exchange.Failure = cause.GetType().Name + " " + string.Join(" ", frames);
+        }
+    }
+
     private sealed class ReplyChannel : DelegatingHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
@@ -221,7 +245,7 @@ public sealed partial class PandaAccountBrowserJointTests
                 builder.UseSetting("Auth:ClientSecret", SecurityProtocolFixture.Secret);
                 builder.UseSetting("Auth:DataProtectionKeyPath", keys.Path);
             }
-            builder.ConfigureLogging(logging => logging.ClearProviders());
+            builder.ConfigureLogging(logging => logging.ClearProviders().AddProvider(new ChildFailures()));
             builder.ConfigureServices(services =>
             {
                 services.AddSingleton<IStartupFilter>(new LoopbackPeer());
@@ -261,7 +285,10 @@ public sealed partial class PandaAccountBrowserJointTests
         {
             using var input = (await link.Read(default)).Request();
             using var output = await host.SendAsync(input, default);
-            await link.Write(await Message.Pack(null, output, default), default);
+            var reply = (int)output.StatusCode == 500
+                ? new Message(null, null, 500, new(), null, link.Failure ?? "unclassified")
+                : await Message.Pack(null, output, default);
+            await link.Write(reply, default);
         }
         catch (IOException) when (!pipe.IsConnected) { /* Browser disconnected mid-request. */ }
         finally { CurrentExchange.Value = null; }

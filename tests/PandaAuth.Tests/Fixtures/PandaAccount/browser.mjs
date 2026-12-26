@@ -1064,6 +1064,15 @@ async function identityAdmin(users = '/admin/identity/users') {
         assert.equal(await evaluate("document.body.innerText.includes('变更角色')"), false);
         assert.equal(await evaluate("fetch('/admin/api/identity/actions/user-roles', {method:'POST'}).then(r => r.status)"), 404);
         await clickLabel(label);
+        if (process.env.CLOUD_BROWSER_CASE === 'withdraw-before-prepare') {
+          await waitFor(() => evaluate("!document.body.innerText.includes('核对授予本人云控制台角色')"),
+            'withdrawn identity grant blocks further Cloud writes');
+          if (await evaluate("document.body.innerText.includes('重新核对权限')")) await clickLabel('重新核对权限');
+          await rendered('继续身份验证');
+          assert.equal(await evaluate("document.querySelector('input[type=search], tbody tr') === null"), true);
+          assert.equal(await evaluate('location.hash'), '');
+          return;
+        }
       } else {
         await waitFor(() => evaluate(`(() => {
           const button = [...(${target}?.querySelectorAll('button') ?? [])].find(x => x.textContent === '变更角色');

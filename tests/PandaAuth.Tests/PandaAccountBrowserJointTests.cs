@@ -149,6 +149,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [InlineData("original")]
     [InlineData("disconnected")]
     [InlineData("dropped-binding")]
+    [InlineData("withdraw-before-prepare")]
     [InlineData("missing-login")]
     [InlineData("during-reentry")]
     [InlineData("new-login")]
@@ -649,6 +650,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var callbackSizes = new ConcurrentQueue<(int Cookies, int RequestTarget)>();
         var expirePreview = publicJourney switch { "roles-expired" => 1, "pending-user" => 3, _ => 0 };
         int edgeCalls = 0;
+        int cloudPrepareAttempts = 0;
         gateway.Run(async context =>
         {
             var host = context.Request.Host.Host;
@@ -817,6 +819,17 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 }
                 if (submission is not null && host == "account.pandacloud.cc")
                 {
+                    // Withdraw the fixture grant after the browser's fresh CSRF check
+                    // and before the real workspace starts the Cloud action.
+                    if (separate && context.Request.Method == "POST" &&
+                        context.Request.Path == "/admin/api/identity/actions/cloud-role" &&
+                        Interlocked.Increment(ref cloudPrepareAttempts) == 1 && cloudCase == "withdraw-before-prepare")
+                    {
+                        await using var scope = auth.Host.Services.CreateAsyncScope();
+                        var grants = scope.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
+                        Assert.NotNull(await grants.ChangeAsync(OperatorSubject, ApplicationGrant.IdentityAdmin,
+                            false, 1, "fixture-operator", context.RequestAborted));
+                    }
                     // Simulate the trusted split *only* in this isolated gateway. No login
                     // cookie reaches the workspace. No proof is read from an HTTP header.
                     if (cloudCase is ("new-login" or "missing-login" or "new-shell" or "missing-shell") &&
@@ -905,39 +918,60 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         try { browserOutput = await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, roleLoginAtIssuer, publicJourney, cloudCase); }
         catch
         {
+            if (shellProcess?.LastFailure is { } shellError) output.WriteLine($"Admin failure type {shellError}");
+            if (identityProcess?.LastFailure is { } identityError) output.WriteLine($"Workspace failure type {identityError}");
             output.WriteLine(string.Join(Environment.NewLine, journey));
             throw;
         }
         await gateway.StopAsync();
         if (separate)
         {
-            if (accountSsoOff)
+            if (accountSsoOff || cloudCase == "withdraw-before-prepare")
             {
+                Assert.Equal(accountSsoOff ? 0 : 1, cloudPrepareAttempts);
                 await using var scope = auth.Host.Services.CreateAsyncScope();
                 var services = scope.ServiceProvider;
-                Assert.False(services.GetRequiredService<LoginSessionService>().AccountSsoEnabled);
+                Assert.Equal(!accountSsoOff, services.GetRequiredService<LoginSessionService>().AccountSsoEnabled);
                 Assert.True(services.GetRequiredService<IConfiguration>().GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled));
                 Assert.True(services.GetRequiredService<HostedAdminActionTickets>().CloudMode);
                 Assert.Contains("GET account.pandacloud.cc/admin/api/identity/users 200", journey);
-                Assert.Contains("GET account.pandacloud.cc/admin/api/identity/actions/csrf 403", journey);
-                Assert.Contains(journey, line => line.StartsWith("GET loopback:5200/admin-api/hosted-actions/cloud-role 403 ", StringComparison.Ordinal));
                 Assert.DoesNotContain(journey, line => line.Contains("/admin-api/hosted-actions/redeem", StringComparison.Ordinal));
                 Assert.Equal(0, edgeCalls);
                 await using var db = auth.Context();
-                Assert.False(await db.AccountBrowserSessions.AnyAsync(row => row.UserId == OperatorSubject));
+                if (accountSsoOff)
+                {
+                    Assert.Contains("GET account.pandacloud.cc/admin/api/identity/actions/csrf 403", journey);
+                    Assert.Contains(journey, line => line.StartsWith("GET loopback:5200/admin-api/hosted-actions/cloud-role 403 ", StringComparison.Ordinal));
+                    Assert.False(await db.AccountBrowserSessions.AnyAsync(row => row.UserId == OperatorSubject));
+                }
+                else
+                {
+                    Assert.Contains("GET account.pandacloud.cc/admin/api/identity/actions/csrf 200", journey);
+                    const string prepare = "POST account.pandacloud.cc/admin/api/identity/actions/cloud-role ";
+                    var rejected = Assert.Single(journey, line => line.StartsWith(prepare, StringComparison.Ordinal));
+                    Assert.Contains(rejected[prepare.Length..], new[] { "401", "403" });
+                    output.WriteLine(rejected);
+                }
                 Assert.True(await db.TotpFactors.AnyAsync(row => row.UserId == OperatorSubject &&
                     row.ConfirmedAt != null && row.RevokedAt == null));
+                var grantVersion = accountSsoOff ? 1 : 2;
                 Assert.True(await db.ApplicationGrants.AnyAsync(row => row.UserId == OperatorSubject &&
-                    row.ApplicationKey == ApplicationGrant.IdentityAdmin && row.Enabled && row.Version == 1));
+                    row.ApplicationKey == ApplicationGrant.IdentityAdmin && row.Enabled == accountSsoOff && row.Version == grantVersion));
                 Assert.False(await db.AdminAuditLogs.AnyAsync(row => row.ActorUserId == OperatorSubject &&
                     row.Action == AdminAuditAction.UserUpdateRoles));
                 Assert.False(await db.SecurityEvents.AnyAsync(row => row.ActorUserId == OperatorSubject &&
                     (row.EventType == "admin.hosted_action_confirmed" || row.EventType == "user.roles_changed")));
                 Assert.False(await db.UserRoles.AnyAsync(row => row.UserId == OperatorSubject && row.RoleId == reader.Id));
-                output.WriteLine("Account SSO off, shared logout on, TOTP and identity grant active, no registered session or role writes");
+                output.WriteLine($"case={cloudCase} grantVersion={grantVersion} no confirmation or role writes");
                 return;
             }
             Assert.Equal(cloudCase == "original" ? 2 : 1, edgeCalls);
+            if (cloudCase == "original")
+            {
+                Assert.Equal(2, cloudPrepareAttempts);
+                const string logout = "POST account.pandacloud.cc/admin/logout ";
+                Assert.Equal(logout + "302", Assert.Single(journey, line => line.StartsWith(logout, StringComparison.Ordinal)));
+            }
             const string redeem = "POST loopback:5200/admin-api/hosted-actions/redeem ";
             if (cloudCase == "dropped-binding")
                 Assert.StartsWith(redeem + "403 ", Assert.Single(journey, line => line.StartsWith(redeem, StringComparison.Ordinal)));
