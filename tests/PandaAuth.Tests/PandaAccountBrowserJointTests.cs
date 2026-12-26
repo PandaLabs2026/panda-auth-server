@@ -144,6 +144,18 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task CloudRoleSelfAtAccount(string scenario) =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "self-cloud", cloudCase: scenario);
 
+    [PostgresTheory]
+    [InlineData("original")]
+    [InlineData("disconnected")]
+    [InlineData("during-reentry")]
+    [InlineData("new-login")]
+    [InlineData("regrant")]
+    [InlineData("lost-receipt")]
+    [InlineData("replace-admin")]
+    [InlineData("switch-login")]
+    public Task CloudRoleProcessAtAccount(string scenario) =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "self-cloud", cloudCase: "process-" + scenario);
+
     [PostgresFact]
     public Task IdentityOnlyOperatorGrantsBusinessAccessThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true);
@@ -234,6 +246,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         };
         var inline = publicJourney is "roles-inline" or "roles-expired" or "roles-defer";
         var selfCloud = publicJourney == "self-cloud";
+        var separate = selfCloud && cloudCase!.StartsWith("process-", StringComparison.Ordinal);
+        if (separate) cloudCase = cloudCase!["process-".Length..];
         var submission = selfCloud ? new AsyncLocal<CloudRoleBrowser?>() : null;
         var reader = new PandaRole { Name = selfCloud ? "cloud-admin" : "reader" };
         var drafts = publicJourney == "drafts";
@@ -513,10 +527,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 });
             });
         });
-        using var adminTransport = hostedSecurity || oasisLogin || devices ? null : new HttpMessageInvoker(admin.Server.CreateHandler());
+        var shellProcess = separate ? new CloudProcess(false,
+            new RouteAuthBackchannel(authTransport, billing, cleanup: () => cleanupTransport)) : null;
+        using var adminTransport = hostedSecurity || oasisLogin || devices ? null :
+            new HttpMessageInvoker(shellProcess is null ? admin.Server.CreateHandler() : shellProcess);
         using var workspaceKeys = new FixtureDirectory();
         var rejectedSession = new RejectedSession();
-        await using var workspace = identityAdmin ? new WebApplicationFactory<IdentityWorkspace::Program>().WithWebHostBuilder(builder =>
+        await using var workspace = identityAdmin && !separate ? new WebApplicationFactory<IdentityWorkspace::Program>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment(Environments.Development).UseContentRoot(workspaceKeys.Path);
             builder.UseSetting("IdentityWorkspace:PublicOrigin", AccountOrigin);
@@ -548,8 +565,30 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 });
             });
         }) : null;
-        if (selfCloud) workspace!.Server.PreserveExecutionContext = true;
-        using var identityTransport = workspace is null ? null : new HttpMessageInvoker(workspace.Server.CreateHandler());
+        if (selfCloud && !separate) workspace!.Server.PreserveExecutionContext = true;
+        using var privateBackchannel = separate ? new HttpMessageInvoker(
+            new IdentityBackchannel(authTransport, adminTransport!, journey, rejectedSession, cloudCase)) : null;
+        var identityProcess = separate ? new CloudProcess(true, new WorkspaceChannel(authTransport, privateBackchannel!))
+            { DisconnectRedemption = cloudCase == "disconnected" } : null;
+        var reachedRedemption = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeRedemption = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (separate && cloudCase == "during-reentry")
+            identityProcess!.BeforeRedemption = ct =>
+            {
+                reachedRedemption.SetResult();
+                return resumeRedemption.Task.WaitAsync(ct);
+            };
+        if (separate && cloudCase == "regrant")
+            identityProcess!.BeforeRedemption = async ct =>
+            {
+                await using var scope = auth.Host.Services.CreateAsyncScope();
+                var grants = scope.ServiceProvider.GetRequiredService<ApplicationGrantStore>();
+                Assert.NotNull(await grants.ChangeAsync(OperatorSubject, ApplicationGrant.IdentityAdmin, false, 1, "fixture-operator", ct));
+                Assert.NotNull(await grants.ChangeAsync(OperatorSubject, ApplicationGrant.IdentityAdmin, true, 2, "fixture-operator", ct));
+                reachedRedemption.SetResult();
+            };
+        using var identityTransport = identityProcess is not null ? new HttpMessageInvoker(identityProcess) :
+            workspace is null ? null : new HttpMessageInvoker(workspace.Server.CreateHandler());
         cleanupTransport = identityTransport;
         if (publicJourney == "pending-user")
         {
@@ -623,6 +662,14 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 var changed = await store.ChangeAsync(OperatorSubject, withdrawn, enable, enable ? 2 : 1,
                     "fixture-operator", context.RequestAborted);
                 context.Response.StatusCode = changed is null ? 409 : 204;
+                return;
+            }
+            if (separate && cloudCase == "during-reentry" && host == "account.pandacloud.cc" &&
+                context.Request.Path == "/__fixture/redemption")
+            {
+                if (HttpMethods.IsPost(context.Request.Method)) resumeRedemption.SetResult();
+                else await reachedRedemption.Task.WaitAsync(context.RequestAborted);
+                context.Response.StatusCode = 204;
                 return;
             }
             if (single && host == "account.pandacloud.cc" && context.Request.Path == "/__fixture/reject-session")
@@ -756,7 +803,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     {
                         var original = context.Request.Cookies;
                         context.Response.OnStarting(() => ChangeCloudBrowserAsync(context, original,
-                            auth.Host.Services, admin.Services, cloudCase!));
+                            auth.Host.Services, cloudCase == "new-shell" ? admin.Services : null, cloudCase!));
                     }
                     if (context.Request.Method == "POST" && context.Request.Path == "/admin/api/identity/actions/complete")
                     {
@@ -768,7 +815,24 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                         using var body = await JsonDocument.ParseAsync(context.Request.Body);
                         context.Request.Body.Position = 0;
                         if (ticket.Succeeded)
-                            submission.Value = new CloudRoleBrowser(ticket.Principal!, body.RootElement.GetProperty("confirmation").GetGuid());
+                        {
+                            // The fixture gateway routes the original management cookie
+                            // only to Admin. The issuer receives just a yes/no check.
+                            var shell = context.Request.Cookies["__Host-PandaAccountAdmin"];
+                            submission.Value = new CloudRoleBrowser(ticket.Principal!,
+                                body.RootElement.GetProperty("confirmation").GetGuid(), async (subject, instance, ct) =>
+                                {
+                                    if (shell is not { Length: > 0 and <= 4096 } ||
+                                        shell.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_')) return false;
+                                    using var check = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:5212/internal/admin/shell-session");
+                                    check.Headers.Authorization = new("Bearer", ShellSecret);
+                                    check.Headers.Add("Cookie", "__Host-PandaAccountAdmin=" + shell);
+                                    using var result = await adminTransport!.SendAsync(check, ct);
+                                    if (result.StatusCode != HttpStatusCode.OK) return false;
+                                    var live = await result.Content.ReadFromJsonAsync<IdentityWorkspace::PandaAuth.IdentityWorkspace.ShellBinding>(ct);
+                                    return live?.Issuer == Issuer && live.Subject == subject && live.Session == instance;
+                                });
+                        }
                     }
                     context.Request.Headers.Cookie = string.Join("; ", context.Request.Headers.Cookie.ToString()
                         .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -802,6 +866,15 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             throw;
         }
         await gateway.StopAsync();
+        if (separate)
+        {
+            Assert.Distinct(new[] { Environment.ProcessId, shellProcess!.Id, identityProcess!.Id });
+            Assert.True(shellProcess.Calls > 0 && identityProcess.Calls > 0);
+            if (cloudCase is "during-reentry" or "regrant") Assert.True(reachedRedemption.Task.IsCompletedSuccessfully);
+            if (cloudCase == "during-reentry") Assert.True(resumeRedemption.Task.IsCompletedSuccessfully);
+            Assert.Equal(cloudCase == "disconnected" ? 1 : 0, identityProcess.Disconnects);
+            output.WriteLine($"Distinct processes, shell requests {shellProcess.Calls}, workspace requests {identityProcess.Calls}");
+        }
         if (salesDecision)
         {
             await using var db = auth.Context();
@@ -936,7 +1009,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                         Assert.Equal(2, completed.Length);
                         Assert.All(completed, line => Assert.EndsWith(" 200", line));
                     }
-                    else if (cloudCase is "replace-admin" or "switch-login")
+                    else if (cloudCase is "replace-admin" or "switch-login" or "during-reentry" or "regrant")
                     {
                         Assert.Contains(Assert.Single(completed).Split(' ')[^1], new[] { "401", "403", "409" });
                         Assert.DoesNotContain(journey, line =>
@@ -953,7 +1026,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     }
                     else
                     {
-                        Assert.EndsWith(changes == 1 ? " 503" : " 403", Assert.Single(completed));
+                        Assert.EndsWith(changes == 1 || cloudCase == "disconnected" ? " 503" : " 403", Assert.Single(completed));
                     }
                 }
                 Assert.Equal(changes, await db.AdminAuditLogs.CountAsync(row =>
@@ -967,7 +1040,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 var only = Assert.Single(await db.ApplicationGrants.ToListAsync());
                 Assert.Equal(OperatorSubject, only.UserId);
                 Assert.Equal(ApplicationGrant.IdentityAdmin, only.ApplicationKey);
-                Assert.True(only.Enabled && only.Version == 1);
+                Assert.True(only.Enabled);
+                Assert.Equal(cloudCase == "regrant" ? 3 : 1, only.Version);
                 if (!selfCloud && !issuerSession && (!inline || deferred))
                     Assert.Contains("GET auth.pandacloud.cc/account/security/admin-action/details 401", journey);
                 return;
@@ -1285,7 +1359,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     }
 
     private static async Task ChangeCloudBrowserAsync(HttpContext context, IRequestCookieCollection cookies,
-        IServiceProvider auth, IServiceProvider admin, string scenario)
+        IServiceProvider auth, IServiceProvider? admin, string scenario)
     {
         const string shell = "__Host-PandaAccountAdmin";
         if (scenario is "missing-shell" or "missing-login")
@@ -1296,6 +1370,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         }
         if (scenario == "new-shell")
         {
+            ArgumentNullException.ThrowIfNull(admin);
             await using var read = admin.CreateAsyncScope();
             var current = await BrowserRequest(read, cookies, shell).AuthenticateAsync("PandaAccountAdmin");
             Assert.True(current.Succeeded);

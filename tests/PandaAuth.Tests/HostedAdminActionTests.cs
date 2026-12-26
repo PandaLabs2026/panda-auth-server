@@ -729,7 +729,8 @@ public sealed class HostedAdminActionTests
                 {
                     var (_, login) = await context.RequestServices.GetRequiredService<LoginSessionService>()
                         .ForAuthorizationAsync(context, LoginSessionService.PublicScheme, PandaAuthAdminApi.ClientId, workspace: true);
-                    if (login.Succeeded) context.Features.Set(new CloudRoleBrowser(login.Principal!, Confirmation));
+                    if (login.Succeeded) context.Features.Set(new CloudRoleBrowser(login.Principal!, Confirmation,
+                        (_, instance, _) => Task.FromResult(instance == new string('A', 64))));
                 }
                 await downstream(context);
             });

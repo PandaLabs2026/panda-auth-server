@@ -61,7 +61,8 @@ internal sealed class HostedCloudRole(PandaAuthDbContext db, IConfiguration conf
         previous.Revision == current.Revision &&
         previous.RoleId == current.RoleId && previous.Original.SequenceEqual(current.Original);
 
-    internal async Task<bool> ApplyAsync(ClaimsPrincipal actor, HostedAdminAction action, Guid proof, CancellationToken ct)
+    internal async Task<bool> ApplyAsync(ClaimsPrincipal actor, HostedAdminAction action, Guid proof,
+        CloudRoleBrowser browser, CancellationToken ct)
     {
         var id = action.Actor;
         if (action.Cloud is not { } snapshot || !IsOperation(action.Operation) || action.Id == Guid.Empty ||
@@ -86,6 +87,9 @@ internal sealed class HostedCloudRole(PandaAuthDbContext db, IConfiguration conf
             !await grants.ValidateAsync(id, PandaAuthAdminApi.ClientId, actor, null, ct) ||
             await users.FindByIdAsync(id) is not { } user || !AccountSecurityVersion.Matches(actor, user))
             return false;
+
+        if (!await SessionRevocationService.TryKeepLoginUntilCommitAsync(db, action.LoginSession, clock, ct) ||
+            !await browser.SameShellAsync(id, action.ShellSession, ct)) return false;
 
         var result = action.Operation == MfaOperations.CloudSelfAdd
             ? await users.AddToRoleAsync(user, Role) : await users.RemoveFromRoleAsync(user, Role);

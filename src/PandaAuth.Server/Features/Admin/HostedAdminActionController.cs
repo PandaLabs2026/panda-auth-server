@@ -19,7 +19,10 @@ public sealed record HostedAdminConfirmation(string TotpCode, string? CurrentPas
 public sealed record HostedAdminRedemption(string Ticket, Guid Confirmation, string ShellSession);
 // Supplied only by trusted request processing. A bearer, a prior confirmation and
 // browser-supplied headers cannot establish which login is submitting now.
-internal sealed record CloudRoleBrowser(ClaimsPrincipal Login, Guid Confirmation);
+// Only a trusted, request-local bridge may supply this feature. A cached decision
+// from before the management request cannot confirm the instance at the write.
+internal sealed record CloudRoleBrowser(ClaimsPrincipal Login, Guid Confirmation,
+    Func<string, string, CancellationToken, Task<bool>> SameShellAsync);
 public sealed record HostedAdminRotation(string Ticket, string Rotation, string ShellSession);
 
 public sealed class HostedAdminActionController(HostedAdminActionTickets tickets, MfaChallengeStore challenges,
@@ -161,8 +164,9 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             || request.ShellSession != action.ShellSession)
             return StatusCode(403);
 
+        var current = HttpContext.Features.Get<CloudRoleBrowser>();
         if (HostedCloudRole.IsOperation(action.Operation) &&
-            (HttpContext.Features.Get<CloudRoleBrowser>() is not { } current ||
+            (current is null ||
              current.Confirmation != request.Confirmation ||
              tickets.Read(current.Login, request.Ticket)?.Id != action.Id))
             return StatusCode(403);
@@ -179,7 +183,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         if (HostedCloudRole.IsOperation(action.Operation))
         {
             if (!await HttpContext.RequestServices.GetRequiredService<HostedCloudRole>()
-                .ApplyAsync(User, action, grant, ct)) return StatusCode(409);
+                .ApplyAsync(User, action, grant, current!, ct)) return StatusCode(409);
             return Ok(new { actionId = action.Id, action.Operation, action.TargetId, cloudRoleChanged = true });
         }
         return action.Operation == MfaOperations.AdminRotateSecret

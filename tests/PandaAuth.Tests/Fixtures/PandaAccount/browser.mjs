@@ -861,9 +861,14 @@ async function identityAdmin(users = '/admin/identity/users') {
     }
     socket.addEventListener('message', observe);
     try {
+      const inFlight = mode === 'during-reentry';
       await command('Fetch.enable', { patterns: [{ urlPattern: origin + '/admin/api/identity/actions/complete' }] });
       await submit('#action-totp');
       await waitFor(() => paused, 'confirmed action before submit');
+      if (inFlight) {
+        await command('Fetch.continueRequest', { requestId: paused });
+        assert.equal(await evaluate("fetch('/__fixture/redemption').then(r => r.status)"), 204);
+      }
       const switching = mode === 'switch-login';
       const challenge = admin + (switching ? '&switchAccount=1' : '');
       const changed = await evaluate(`(async () => {
@@ -877,7 +882,8 @@ async function identityAdmin(users = '/admin/identity/users') {
           !!after.sessionStamp && after.sessionStamp !== before.sessionStamp;
       })()`);
       assert.equal(changed, true, 'real account reentry before completion');
-      await command('Fetch.continueRequest', { requestId: paused });
+      if (inFlight) assert.equal(await evaluate("fetch('/__fixture/redemption', {method:'POST'}).then(r => r.status)"), 204);
+      else await command('Fetch.continueRequest', { requestId: paused });
       await rendered(expectedMessage);
       assert.equal(await evaluate("document.querySelector('main code') === null"), true);
     } finally {
@@ -1102,7 +1108,7 @@ async function identityAdmin(users = '/admin/identity/users') {
       assert.equal(await evaluate("document.querySelector('#action-password').required"), true);
       await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
       await fill('#action-password', password);
-      if (selfCloud && ['replace-admin', 'switch-login'].includes(process.env.CLOUD_BROWSER_CASE)) {
+      if (selfCloud && ['replace-admin', 'switch-login', 'during-reentry'].includes(process.env.CLOUD_BROWSER_CASE)) {
         await submitAcrossReentry(process.env.CLOUD_BROWSER_CASE, '云控制台角色变更结果待核对。请勿重复提交');
         assert.equal(await evaluate('location.hash'), '');
         return;
