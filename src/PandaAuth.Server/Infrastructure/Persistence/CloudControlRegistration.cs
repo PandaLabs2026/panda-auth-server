@@ -11,6 +11,11 @@ internal static class CloudControlRegistration
 {
     private static readonly string[] ConsoleReadAndCheckScopes =
         [CloudControlScopes.ResourcesRead, CloudControlScopes.HealthCheck];
+    private static readonly string[] ExecutorDelta =
+        [CloudControlScopes.ResourcesManage, PandaAuthScopes.FleetPlatformOperate, PandaAuthScopes.FleetApprove];
+    private static readonly string[] ExecutorScopes = [.. ConsoleReadAndCheckScopes, .. ExecutorDelta];
+    private static readonly IReadOnlyDictionary<string,string[]> ExecutorProfile =
+        new Dictionary<string,string[]>(StringComparer.Ordinal) { [FirstPartyClients.CloudConsoleWeb] = ExecutorScopes };
 
     private static readonly IReadOnlyDictionary<string,string[]> ConsoleReadAndCheckProfile =
         new Dictionary<string,string[]>(StringComparer.Ordinal)
@@ -27,10 +32,13 @@ internal static class CloudControlRegistration
     };
 
     internal static IReadOnlyList<string> ScopeNames(CloudControlOptions options) =>
+        options.ConsoleExecutorHealthOnly ? [.. ConsoleReadAndCheckScopes, CloudControlScopes.ResourcesManage] :
         options.ConsoleReadAndCheckOnly ? ConsoleReadAndCheckScopes : CloudControlScopes.All;
 
     internal static void Validate(AuthOptions options)
     {
+        if (options.CloudControl.ConsoleReadAndCheckOnly && options.CloudControl.ConsoleExecutorHealthOnly)
+            throw new InvalidOperationException("CLOUD_CONTROL_PROFILE_CONFLICT");
         if(options.CloudControl.Enabled && options.Issuer!=CloudConfigScopes.Issuer)
             throw new InvalidOperationException("CLOUD_CONTROL_ISSUER_INVALID");
     }
@@ -55,12 +63,15 @@ internal static class CloudControlRegistration
             ??throw new InvalidOperationException("CLOUD_CONTROL_EXISTING_API_REQUIRED");
         if(!await apps.HasClientTypeAsync(api,ClientTypes.Confidential)||!await apps.HasPermissionAsync(api,Permissions.Endpoints.Introspection))
             throw new InvalidOperationException("CLOUD_CONTROL_API_DRIFT");
-        var consoleOnly = options.CloudControl.ConsoleReadAndCheckOnly;
-        var profiles = consoleOnly ? ConsoleReadAndCheckProfile : FullProfile;
-        var scopeNames = ScopeNames(options.CloudControl);
+        var health = options.CloudControl.ConsoleExecutorHealthOnly;
+        if (health && !audit && batch is null) throw new InvalidOperationException("CLOUD_CONTROL_BATCH_REQUIRED");
+        var consoleOnly = options.CloudControl.ConsoleReadAndCheckOnly || health;
+        var profiles = health ? ExecutorProfile : consoleOnly ? ConsoleReadAndCheckProfile : FullProfile;
+        IReadOnlyList<string> scopeNames = health ? ExecutorScopes : ScopeNames(options.CloudControl);
         if (consoleOnly)
         {
-            var consolePermissions = scopeNames.Select(name => Permissions.Prefixes.Scope + name).ToHashSet(StringComparer.Ordinal);
+            // Fleet permissions can already belong to legacy clients. Only the Cloud scopes are exclusive.
+            var consolePermissions = ScopeNames(options.CloudControl).Select(name => Permissions.Prefixes.Scope + name).ToHashSet(StringComparer.Ordinal);
             await foreach (var app in apps.ListAsync())
             {
                 if (await apps.GetClientIdAsync(app) != FirstPartyClients.CloudConsoleWeb
@@ -114,11 +125,25 @@ internal static class CloudControlRegistration
             if (!consoleOnly) throw new InvalidOperationException();
             var current = permissions[FirstPartyClients.CloudConsoleWeb];
             var absent = scopeNames.Where(name => !current.Contains(Permissions.Prefixes.Scope + name)).ToArray();
+            if (health)
+            {
+                // Never provision Fleet definitions, bootstrap a missing reader or adopt a partial write grant.
+                if (missing.Any(name => name != CloudControlScopes.ResourcesManage))
+                    throw new InvalidOperationException("CLOUD_CONTROL_FLEET_SCOPE_REQUIRED");
+                var beforeGrant = absent.SequenceEqual(ExecutorDelta);
+                var afterGrant = absent.Length == 0 && missing.Count == 0;
+                if (!(audit ? beforeGrant || afterGrant : batch!.Recovery is null ? beforeGrant : afterGrant))
+                    throw new InvalidOperationException("CLOUD_CONTROL_WEB_DRIFT");
+                if (batch?.Recovery is { } restore &&
+                    (!restore.Before.MissingPermissions.SequenceEqual(ExecutorDelta) ||
+                     restore.Before.MissingScopes.Any(name => name != CloudControlScopes.ResourcesManage)))
+                    throw new InvalidOperationException("CLOUD_CONTROL_WEB_DRIFT");
+            }
             if (audit) return (scopeNames.Count - missing.Count, scopeNames.Count - absent.Length);
-            before = await ConsoleBatch.Capture(db, missing.ToArray(), absent, exact: batch!.Recovery != null);
+            before = await ConsoleBatch.Capture(db, missing.ToArray(), absent, exact: batch!.Recovery != null, health: health);
             if (batch!.Recovery is { } receipt)
             {
-                await batch.RestoreAsync(db, before, apps, clients[FirstPartyClients.CloudConsoleWeb], scopes, scopeNames);
+                await batch.RestoreAsync(db, before, apps, clients[FirstPartyClients.CloudConsoleWeb], scopes, scopeNames, health);
                 await transaction.CommitAsync();
                 return (scopeNames.Count - receipt.Before.MissingScopes.Length,
                     scopeNames.Count - receipt.Before.MissingPermissions.Length);
@@ -136,7 +161,7 @@ internal static class CloudControlRegistration
             await apps.PopulateAsync(clients[id],descriptor);await apps.UpdateAsync(clients[id]);
         }
         if (batch != null)
-            batch.Seal(before!, await ConsoleBatch.Capture(db, [], [], exact: true));
+            batch.Seal(before!, await ConsoleBatch.Capture(db, [], [], exact: true, health: health));
         await transaction.CommitAsync();
         return (scopeNames.Count, scopeNames.Count);
     }

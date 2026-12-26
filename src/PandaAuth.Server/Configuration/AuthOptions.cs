@@ -489,4 +489,7 @@ public sealed class CloudControlOptions
 
     /// <summary>Select the scoped Console registration and its two runtime scope names.</summary>
     public bool ConsoleReadAndCheckOnly { get; set; }
+
+    /// <summary>Separate Console batch. Requires the read/check registration and the two Fleet definitions.</summary>
+    public bool ConsoleExecutorHealthOnly { get; set; }
 }

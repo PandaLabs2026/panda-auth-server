@@ -48,7 +48,7 @@ internal sealed class ConsoleBatch
     // Hash on the database side. Include concurrency stamps for drift detection after apply.
     // For recovery compare the original semantic state, since Update rotates the stamp.
     internal static async Task<State> Capture(PandaAuthDbContext db, string[] missing, string[] absent,
-        bool exact = false)
+        bool exact = false, bool health = false)
     {
         var fingerprint = await db.Database.SqlQuery<string>($"""
             SELECT encode(sha256(convert_to(jsonb_build_array(current_database(),
@@ -57,7 +57,9 @@ internal sealed class ConsoleBatch
                 jsonb_build_object('Permissions', (SELECT jsonb_agg(p ORDER BY p)
                     FROM jsonb_array_elements_text(a."Permissions"::jsonb) AS t(p))) END,
               (SELECT jsonb_agg(to_jsonb(s) ORDER BY s."Name") FROM public."OpenIddictScopes" s
-                WHERE s."Name" IN ({CloudControlScopes.ResourcesRead}, {CloudControlScopes.HealthCheck}))
+                WHERE s."Name" IN ({CloudControlScopes.ResourcesRead}, {CloudControlScopes.HealthCheck})
+                   OR ({health} AND s."Name" IN ({CloudControlScopes.ResourcesManage},
+                     {PandaAuthScopes.FleetPlatformOperate}, {PandaAuthScopes.FleetApprove})))
             )::text, 'UTF8')), 'hex') AS "Value"
             FROM public."OpenIddictApplications" a WHERE a."ClientId" = {FirstPartyClients.CloudConsoleWeb}
             """).SingleAsync();
@@ -65,7 +67,8 @@ internal sealed class ConsoleBatch
     }
 
     internal async Task RestoreAsync(PandaAuthDbContext db, State current,
-        IOpenIddictApplicationManager apps, object client, IOpenIddictScopeManager scopes, IReadOnlyList<string> allowed)
+        IOpenIddictApplicationManager apps, object client, IOpenIddictScopeManager scopes, IReadOnlyList<string> allowed,
+        bool health = false)
     {
         var receipt = Recovery!;
         var prior = receipt.Before;
@@ -85,7 +88,7 @@ internal sealed class ConsoleBatch
         }
         foreach (var name in prior.MissingScopes)
             await scopes.DeleteAsync(await scopes.FindByNameAsync(name) ?? throw new InvalidOperationException());
-        if ((await Capture(db, [], [])).Fingerprint != prior.Fingerprint)
+        if ((await Capture(db, [], [], health: health)).Fingerprint != prior.Fingerprint)
             throw new InvalidOperationException();
     }
 }

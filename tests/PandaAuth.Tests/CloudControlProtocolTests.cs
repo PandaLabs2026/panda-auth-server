@@ -124,6 +124,32 @@ public sealed class CloudControlProtocolTests
         }
     }
 
+    [PostgresFact]
+    public async Task ExecutorHealthConsoleGetsOnlyTheFiveScopesOnFleetApi()
+    {
+        await using var fixture = await Fixture.CreateAsync(consoleBrowser:true, consoleOnly:true, registration: async connection =>
+        {
+            var folder = Directory.CreateTempSubdirectory();
+            try
+            {
+                var config = CloudControlRegistrationTests.HealthConfig(connection, folder.FullName);
+                Assert.Equal(0, await CloudControlRegistrationTests.Registration(CloudControlRegistrationTests.Health + "-batch", config));
+            }
+            finally { folder.Delete(true); }
+        });
+        using var browser = fixture.Browser();
+        const string client = FirstPartyClients.CloudConsoleWeb;
+        string[] allowed = ["cloud.resources.read","cloud.health.check","cloud.resources.manage","fleet.platform.operate","fleet.approve"];
+        var token = await fixture.TokenAsync(browser, client, allowed);
+        AssertIdentity(await fixture.InspectAsync(browser, token.Access), client, fixture.Subject, allowed);
+        foreach (var denied in new[] { "fleet.server.manage","fleet.allocate","fleet.apply","fleet.retire","fleet.purge","cloud.resources.summary.read" })
+        {
+            using var response = await browser.GetAsync(Fixture.AuthorizationRequest(client, [denied]));
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Null(response.Headers.Location);
+        }
+    }
+
     private static void AssertIdentity(JsonElement claims,string client,string subject,string[] allowed)
     {
         Assert.True(claims.GetProperty("active").GetBoolean());
