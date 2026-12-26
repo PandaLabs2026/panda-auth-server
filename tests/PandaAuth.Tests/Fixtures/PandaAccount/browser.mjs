@@ -1225,6 +1225,16 @@ async function identityAdmin(users = '/admin/identity/users') {
   }
   if (emailOnly) {
     await rendered(grantLabel);
+    if (identityGrant) {
+      const grant = `[...document.querySelectorAll('tbody button')].find(button =>
+        button.textContent.trim() === ${JSON.stringify(grantLabel)})`;
+      await fill('input[type=search]', 'browser-role-target@example.test');
+      await waitFor(() => evaluate(`${grant}?.matches(':disabled')`), 'pause grants on the preceding list');
+      await clickLabel('查询');
+      await waitFor(() => evaluate(`document.querySelectorAll('tbody tr').length === 1 &&
+        document.querySelector('tbody').innerText.includes('browser-role-target@example.test') &&
+        ${grant}?.matches(':enabled')`), 'grant on the filtered user');
+    }
     if (single) {
       // Expire the first bearer after the list loads, before the owner confirms.
       assert.equal(await evaluate("fetch('/__fixture/reject-session').then(r => r.status)"), 204);
