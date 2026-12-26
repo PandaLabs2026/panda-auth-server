@@ -46,15 +46,10 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
 
     private static NpgsqlConnectionStringBuilder SalesBrowserEndpoint()
     {
-        if (OperatingSystem.IsWindows() && !PostgresTestBoundary.SharedMode)
-        {
-            var local = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES"));
-            if (local.Host == "127.0.0.1" && local.Port == 43823 && local.Username == "m5auth" &&
-                local.Database == "postgres" && !string.IsNullOrEmpty(local.Password)) return local;
-            throw new InvalidOperationException("Requires the disposable local browser fixture");
-        }
         if (!OperatingSystem.IsLinux() || Environment.GetEnvironmentVariable("OASIS_ACCOUNT_BROWSER_JOINT") != "1" ||
             Environment.GetEnvironmentVariable("OASIS_ACCOUNT_JOINT") == "1" || Environment.GetEnvironmentVariable("OASIS_PG_TESTS") != "1" ||
+            Environment.GetEnvironmentVariable("OASIS_EDGE_BRIDGE") != "windows-dev-v1" ||
+            Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_SHARED_POSTGRES") is not null ||
             Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES") is not null || PostgresTestBoundary.SharedMode)
             throw new InvalidOperationException("Requires the owned browser fixture");
         return new NpgsqlConnectionStringBuilder
