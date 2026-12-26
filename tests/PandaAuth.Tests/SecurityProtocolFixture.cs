@@ -44,17 +44,52 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         Host = new Factory(connection, configure, settings, environmentName);
     }
 
+    private static NpgsqlConnectionStringBuilder SalesBrowserEndpoint()
+    {
+        if (OperatingSystem.IsWindows() && !PostgresTestBoundary.SharedMode)
+        {
+            var local = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES"));
+            if (local.Host == "127.0.0.1" && local.Port == 43823 && local.Username == "m5auth" &&
+                local.Database == "postgres" && !string.IsNullOrEmpty(local.Password)) return local;
+            throw new InvalidOperationException("Requires the disposable local browser fixture");
+        }
+        if (!OperatingSystem.IsLinux() || Environment.GetEnvironmentVariable("OASIS_ACCOUNT_BROWSER_JOINT") != "1" ||
+            Environment.GetEnvironmentVariable("OASIS_ACCOUNT_JOINT") == "1" || Environment.GetEnvironmentVariable("OASIS_PG_TESTS") != "1" ||
+            Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES") is not null || PostgresTestBoundary.SharedMode)
+            throw new InvalidOperationException("Requires the owned browser fixture");
+        return new NpgsqlConnectionStringBuilder
+        {
+            Host = "127.0.0.1", Port = 43823, Database = "postgres", Username = "m5auth",
+            SslMode = SslMode.Disable, Pooling = false, Timeout = 3
+        };
+    }
+
     internal static async Task<SecurityProtocolFixture> CreateAsync(Action<IServiceCollection>? configure = null,
         IReadOnlyDictionary<string, string>? settings = null, Action<Factory>? configureHost = null,
-        string? userId = null, string environmentName = "Development", string? targetMigration = null)
+        string? userId = null, string environmentName = "Development", string? targetMigration = null,
+        bool ownedSalesBrowser = false)
     {
-        var builder = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES"));
+        var builder = ownedSalesBrowser ? SalesBrowserEndpoint() :
+            new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("PANDA_AUTH_TEST_POSTGRES"));
         PostgresTestBoundary.ValidateEndpoint(builder, PostgresTestBoundary.SharedMode);
         if (builder.Database != "postgres") throw new InvalidOperationException("Disposable test admin database required.");
         var database = "panda_protocol_test_" + Guid.NewGuid().ToString("N");
         await using (var connection = new NpgsqlConnection(builder.ConnectionString))
         {
             await connection.OpenAsync();
+            if (ownedSalesBrowser)
+            {
+                await using var verify = new NpgsqlCommand("""
+                    SELECT current_user = 'm5auth' AND current_setting('server_version_num')::int / 10000 = 19
+                      AND rolcreatedb AND NOT (rolsuper OR rolcreaterole OR rolreplication OR rolbypassrls)
+                      AND NOT has_database_privilege(current_user, 'panda_account', 'CONNECT')
+                      AND NOT EXISTS (SELECT FROM pg_database WHERE datname LIKE 'oasis_test_%'
+                                      AND has_database_privilege(current_user, oid, 'CONNECT'))
+                    FROM pg_roles WHERE rolname = current_user
+                    """, connection);
+                if (await verify.ExecuteScalarAsync() is not true)
+                    throw new InvalidOperationException("Unexpected browser fixture role or database privileges");
+            }
             await using var command = new NpgsqlCommand($"CREATE DATABASE \"{database}\"", connection);
             await command.ExecuteNonQueryAsync();
         }
