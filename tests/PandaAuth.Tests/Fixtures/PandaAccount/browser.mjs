@@ -1302,6 +1302,15 @@ async function identityAdmin(users = '/admin/identity/users') {
     await rendered('应用授权已更新。');
     assert.equal(await evaluate('location.hash'), '');
   }
+  if (personalFirst) {
+    // Leave the admin directory mounted while a second tab signs out.
+    await command('Page.navigate', { url: origin + users });
+    await rendered('browser-role-target@example.test');
+    const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
+    activeTab = (await command('Target.attachToTarget', { targetId, flatten: true })).sessionId;
+    await command('Network.enable');
+    await command('Page.bringToFront');
+  }
   if (emailOnly && !migration) {
     await command('Page.navigate', { url: personal });
     await personalReady();
@@ -1324,8 +1333,9 @@ async function identityAdmin(users = '/admin/identity/users') {
     assert.equal(await complete('/me/security'), '/me/security');
     assert.equal(await cookieCount(), before, 'completed transactions must release temporary cookies');
     await personalReady();
-    await logoutPublic();
+    await signOutFromMenu(true);
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`), 'Me logout return');
+    assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/me/api/logout ')).length, 1);
   } else if (identityGrant) {
     await command('Page.navigate', { url: origin + users });
     await rendered('browser-role-target@example.test');
@@ -1349,7 +1359,14 @@ async function identityAdmin(users = '/admin/identity/users') {
   assert.equal(await evaluate(`fetch('/admin/api/identity/users').then(r => r.status)`), 401);
   if (emailOnly && !migration) {
     // A cleared BFF cookie alone cannot prove the issuer session was revoked.
-    await command('Page.navigate', { url: personalFirst ? admin : personal });
+    if (personalFirst) {
+      activeTab = undefined;
+      assert.equal(await evaluate('location.pathname'), users);
+      // Headless Shell keeps both tabs visible. Only simulate the focus
+      // event there. In a full browser, restore the actual background tab.
+      if (await evaluate('document.visibilityState === "hidden"')) await command('Page.bringToFront');
+      else await evaluate('window.dispatchEvent(new Event("focus"))');
+    } else await command('Page.navigate', { url: personal });
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
       location.pathname === '/login' && !!document.querySelector('form[action^="/login?flow="] input[name=Password]')`),
       'explicit sign-in after shared logout');
