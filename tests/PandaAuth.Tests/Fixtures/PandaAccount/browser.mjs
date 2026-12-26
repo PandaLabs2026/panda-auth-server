@@ -851,6 +851,40 @@ async function identityAdmin(users = '/admin/identity/users') {
   const switchAccount = emailOnly && journeyMode === 'identity-admin';
   const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
   const admin = origin + '/admin/challenge?returnUrl=' + encodeURIComponent(users);
+  async function submitAcrossReentry(mode, expectedMessage) {
+    // Pause only the original final POST. Use the same browser and the real challenge,
+    // without copying or injecting either session cookie.
+    let paused;
+    function observe(event) {
+      const item = JSON.parse(event.data);
+      if (item.method === 'Fetch.requestPaused') paused = item.params.requestId;
+    }
+    socket.addEventListener('message', observe);
+    try {
+      await command('Fetch.enable', { patterns: [{ urlPattern: origin + '/admin/api/identity/actions/complete' }] });
+      await submit('#action-totp');
+      await waitFor(() => paused, 'confirmed action before submit');
+      const switching = mode === 'switch-login';
+      const challenge = admin + (switching ? '&switchAccount=1' : '');
+      const changed = await evaluate(`(async () => {
+        const session = () => fetch('/admin/api/session').then(r => r.ok && r.json());
+        const before = await session();
+        const landing = await fetch(${JSON.stringify(challenge)});
+        if (!before.sessionStamp || !landing.ok) return false;
+        if (${switching}) return new URL(landing.url).pathname === '/login';
+        const after = await session();
+        return new URL(landing.url).pathname === ${JSON.stringify(users)} && after.email === before.email &&
+          !!after.sessionStamp && after.sessionStamp !== before.sessionStamp;
+      })()`);
+      assert.equal(changed, true, 'real account reentry before completion');
+      await command('Fetch.continueRequest', { requestId: paused });
+      await rendered(expectedMessage);
+      assert.equal(await evaluate("document.querySelector('main code') === null"), true);
+    } finally {
+      socket.removeEventListener('message', observe);
+      await command('Fetch.disable');
+    }
+  }
   const personalReady = () => waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
     location.pathname === '/me/security' &&
     fetch('/me/api/session').then(r => r.ok && r.json()).then(x => x.subject === ${JSON.stringify(platformSubject)})`),
@@ -1068,6 +1102,11 @@ async function identityAdmin(users = '/admin/identity/users') {
       assert.equal(await evaluate("document.querySelector('#action-password').required"), true);
       await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
       await fill('#action-password', password);
+      if (selfCloud && ['replace-admin', 'switch-login'].includes(process.env.CLOUD_BROWSER_CASE)) {
+        await submitAcrossReentry(process.env.CLOUD_BROWSER_CASE, '云控制台角色变更结果待核对。请勿重复提交');
+        assert.equal(await evaluate('location.hash'), '');
+        return;
+      }
       await submit('#action-totp');
       if (selfCloud && process.env.CLOUD_BROWSER_CASE !== 'original') {
         const status = process.env.CLOUD_BROWSER_CASE.endsWith('-shell')
@@ -1199,38 +1238,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
   await fill('#action-password', password);
   if (single && process.env.MIGRATION_REENTRY) {
-    // Pause only the original final POST. Use the same browser and the real challenge,
-    // without copying or injecting either session cookie.
-    let paused;
-    function observe(event) {
-      const item = JSON.parse(event.data);
-      if (item.method === 'Fetch.requestPaused') paused = item.params.requestId;
-    }
-    socket.addEventListener('message', observe);
-    try {
-      await command('Fetch.enable', { patterns: [{ urlPattern: origin + '/admin/api/identity/actions/complete' }] });
-      await submit('#action-totp');
-      await waitFor(() => paused, 'confirmed migration before submit');
-      const switching = process.env.MIGRATION_REENTRY === 'switch-login';
-      const challenge = admin + (switching ? '&switchAccount=1' : '');
-      const changed = await evaluate(`(async () => {
-        const session = () => fetch('/admin/api/session').then(r => r.ok && r.json());
-        const before = await session();
-        const landing = await fetch(${JSON.stringify(challenge)});
-        if (!before.sessionStamp || !landing.ok) return false;
-        if (${switching}) return new URL(landing.url).pathname === '/login';
-        const after = await session();
-        return new URL(landing.url).pathname === ${JSON.stringify(users)} && after.email === before.email &&
-          !!after.sessionStamp && after.sessionStamp !== before.sessionStamp;
-      })()`);
-      assert.equal(changed, true, 'real account reentry before migration');
-      await command('Fetch.continueRequest', { requestId: paused });
-      await rendered('迁移结果待核对。');
-      assert.equal(await evaluate("document.querySelector('main code') === null"), true);
-    } finally {
-      socket.removeEventListener('message', observe);
-      await command('Fetch.disable');
-    }
+    await submitAcrossReentry(process.env.MIGRATION_REENTRY, '迁移结果待核对。');
     return;
   }
   await submit('#action-totp');

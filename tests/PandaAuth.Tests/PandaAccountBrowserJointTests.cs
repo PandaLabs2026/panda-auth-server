@@ -137,6 +137,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [InlineData("new-login")]
     [InlineData("missing-shell")]
     [InlineData("new-shell")]
+    [InlineData("replace-admin")]
+    [InlineData("switch-login")]
     [InlineData("wrong-receipt")]
     [InlineData("lost-receipt")]
     public Task CloudRoleSelfAtAccount(string scenario) =>
@@ -749,7 +751,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 {
                     // Simulate the trusted split *only* in this isolated gateway. No login
                     // cookie reaches the workspace. No proof is read from an HTTP header.
-                    if (context.Request.Method == "POST" && context.Request.Path == "/account/security/admin-action/confirm")
+                    if (cloudCase is ("new-login" or "missing-login" or "new-shell" or "missing-shell") &&
+                        context.Request.Method == "POST" && context.Request.Path == "/account/security/admin-action/confirm")
                     {
                         var original = context.Request.Cookies;
                         context.Response.OnStarting(() => ChangeCloudBrowserAsync(context, original,
@@ -932,6 +935,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     {
                         Assert.Equal(2, completed.Length);
                         Assert.All(completed, line => Assert.EndsWith(" 200", line));
+                    }
+                    else if (cloudCase is "replace-admin" or "switch-login")
+                    {
+                        Assert.Contains(Assert.Single(completed).Split(' ')[^1], new[] { "401", "403", "409" });
+                        Assert.DoesNotContain(journey, line =>
+                            line.StartsWith("POST loopback:5200/admin-api/hosted-actions/redeem 200 ", StringComparison.Ordinal));
                     }
                     else if (cloudCase is "missing-shell" or "new-shell")
                     {
