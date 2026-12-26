@@ -531,9 +531,19 @@ public sealed class CloudControlRegistrationTests
     private static async Task<Dictionary<string,OpenIddictEntityFrameworkCoreApplication>> SnapshotAsync(PandaAuthDbContext db) =>
         (await db.Set<OpenIddictEntityFrameworkCoreApplication>().AsNoTracking().ToListAsync()).ToDictionary(row=>row.ClientId!);
 
-    internal static async Task PrepareAsync(IServiceProvider services)
+    private const string OperatorScope = "platform.application.operator";
+
+    internal static async Task PrepareAsync(IServiceProvider services, bool consoleCatalog = false)
     {
         var apps=services.GetRequiredService<IOpenIddictApplicationManager>();var scopes=services.GetRequiredService<IOpenIddictScopeManager>();
+        if (consoleCatalog)
+        {
+            foreach (var name in CloudConfigScopes.All)
+                await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = name,
+                    Resources = { CloudConfigScopes.Audience, CloudConfigScopes.IntrospectionClient } });
+            await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = OperatorScope,
+                Resources = { FirstPartyClients.OasisAdminOperatorIntrospector } });
+        }
         foreach(var name in PandaAuthScopes.FleetAll)
             await scopes.CreateAsync(new OpenIddictScopeDescriptor {Name=name,Resources={PandaAuthScopes.FleetApi}});
         await apps.CreateAsync(new OpenIddictApplicationDescriptor {ClientId=FirstPartyClients.FleetApi,ClientType=ClientTypes.Confidential,
@@ -552,6 +562,12 @@ public sealed class CloudControlRegistrationTests
                 foreach(var name in PandaAuthScopes.FleetAll)descriptor.Permissions.Add(Permissions.Prefixes.Scope+name);
             if(client is FirstPartyClients.CloudConsoleWeb or FirstPartyClients.FleetAdminWeb)
                 descriptor.Permissions.Add(Permissions.Scopes.Roles);
+            if (consoleCatalog && client == FirstPartyClients.CloudConsoleWeb)
+            {
+                descriptor.Permissions.Add(Permissions.Scopes.Email);
+                foreach (var name in CloudConfigScopes.All.Append(OperatorScope))
+                    descriptor.Permissions.Add(Permissions.Prefixes.Scope + name);
+            }
             if(client==FirstPartyClients.CloudOperationWeb)
                 descriptor.Permissions.Add(Permissions.Endpoints.Introspection);
             await apps.CreateAsync(descriptor);
