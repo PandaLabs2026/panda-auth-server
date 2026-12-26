@@ -184,6 +184,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, migration: true, single: true);
 
     [PostgresFact]
+    public Task SingleAdminLogoutWaitsForIssuerWithoutRepeatingMigration() =>
+        RunJointAsync(true, true, identityAdmin: true, migration: true, single: true, publicJourney: "logout-order");
+
+    [PostgresFact]
     public Task LegacyOperatorMigratesOnlyApprovedGrantThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, migration: true);
 
@@ -437,12 +441,34 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         {
             InnerHandler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false },
         });
+        var logoutOrder = single && publicJourney == "logout-order";
+        var logoutCalls = 0;
+        var localRefusal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<HttpResponseMessage> LogoutAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var attempt = Interlocked.Increment(ref logoutCalls);
+            if (attempt == 1)
+            {
+                await localRefusal.Task.WaitAsync(TimeSpan.FromSeconds(4), ct);
+                throw new HttpRequestException("Logout notification not delivered");
+            }
+            var result = await authTransport.SendAsync(request, ct);
+            Assert.Equal(HttpStatusCode.Redirect, result.StatusCode);
+            Assert.Equal("1", Assert.Single(result.Headers.GetValues("X-Panda-Sso-Revoked")));
+            if (attempt == 2)
+            {
+                result.Dispose();
+                throw new HttpRequestException("Logout acknowledgement lost");
+            }
+            return result;
+        }
+
         await using var admin = new WebApplicationFactory<AccountAdmin::Program>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment(Environments.Development).UseContentRoot(Required("PANDA_ACCOUNT_ADMIN_ROOT"));
             builder.UseSetting("Admin:RequireApplicationGrants", independent.ToString());
-            builder.UseSetting("Admin:SharedLogoutEnabled", independent.ToString());
-            if (independent) builder.UseSetting("Admin:IdentityWorkspaceInternalOrigin", "http://127.0.0.1:5213/");
+            builder.UseSetting("Admin:SharedLogoutEnabled", (independent || logoutOrder).ToString());
+            if (independent || logoutOrder) builder.UseSetting("Admin:IdentityWorkspaceInternalOrigin", "http://127.0.0.1:5213/");
             builder.UseSetting("Admin:PublicOrigin", AccountOrigin);
             builder.UseSetting("Admin:OperationsOrigin", billing.AbsoluteUri);
             builder.UseSetting("Admin:OperationsToken", isolatedOnly ? new string('f', 64) : Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
@@ -459,7 +485,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 services.ConfigureAll<HttpClientFactoryOptions>(options =>
                     options.HttpMessageHandlerBuilderActions.Add(http =>
                         http.AdditionalHandlers.Add(new RouteAuthBackchannel(authTransport, billing, cleanup: () => cleanupTransport,
-                            provisioningRead: provisioningRead))));
+                            provisioningRead: provisioningRead, logout: logoutOrder ? LogoutAsync : null))));
                 services.PostConfigure<OpenIdConnectOptions>("PandaAuth", options =>
                 {
                     options.Backchannel = adminBackchannel;
@@ -745,6 +771,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                               !pair.StartsWith("PandaAuth.MfaReconfiguration", StringComparison.Ordinal)));
                 }
                 await RelayAsync(context, transport, sameOrigin && host == loginHost);
+                if (logoutOrder && Volatile.Read(ref logoutCalls) == 1 && context.Request.Path == "/admin/api/session" &&
+                    context.Response.StatusCode == 401) localRefusal.TrySetResult();
                 journey.Enqueue($"{context.Request.Method} {host}{context.Request.Path} {context.Response.StatusCode}");
             }
             catch (Exception exception)
@@ -792,6 +820,24 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             await using var db = auth.Context();
             if (single)
             {
+                if (logoutOrder)
+                {
+                    Assert.True(localRefusal.Task.IsCompletedSuccessfully);
+                    Assert.Equal(3, logoutCalls);
+                    var batch = Assert.IsType<SingleAdminBatch>(release.Batch);
+                    var receipt = new
+                    {
+                        phase = "receipt",
+                        requestId = JsonSerializer.Deserialize<JsonElement>(batch.Request).GetProperty("requestId").GetString(),
+                        requestSha256 = batch.ApprovedSha256, owner = batch.Owner, excluded = batch.Excluded,
+                        current = JsonSerializer.Deserialize<JsonElement>(batch.CurrentOperatorsJson),
+                        baseline = JsonSerializer.Deserialize<JsonElement>(batch.Baseline)
+                    };
+                    using var output = new StringWriter();
+                    Assert.Equal(0, await ApplicationGrantAuditCommand.RunAsync(db.Database.GetConnectionString(),
+                        new StringReader(JsonSerializer.Serialize(receipt)), output, inspectSingle: true));
+                    Assert.True(JsonSerializer.Deserialize<JsonElement>(output.ToString()).GetProperty("receiptMatches").GetBoolean());
+                }
                 var rows = await db.ApplicationGrants.ToListAsync();
                 Assert.Equal(2, rows.Count);
                 Assert.All(rows, row => Assert.True(row.UserId == OperatorSubject && row.Enabled && row.Version == 1));
@@ -1054,6 +1100,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         };
         process.StartInfo.Environment["CLOUD_BROWSER_CASE"] = cloudCase;
         process.StartInfo.Environment["MIGRATION_EXPECT_UNKNOWN"] = single && publicJourney is ("wrong-receipt" or "lost-receipt") ? "1" : null;
+        process.StartInfo.Environment["MIGRATION_LOGOUT_ORDER"] = single && publicJourney == "logout-order" ? "1" : null;
         Assert.True(process.Start());
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
@@ -1075,7 +1122,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     }
 
     private sealed class RouteAuthBackchannel(HttpMessageInvoker auth, Uri billing, bool accountWeb = false,
-        Func<HttpMessageInvoker?>? cleanup = null, bool provisioningRead = false) : DelegatingHandler
+        Func<HttpMessageInvoker?>? cleanup = null, bool provisioningRead = false,
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? logout = null) : DelegatingHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -1100,7 +1148,11 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     throw new InvalidOperationException("Unexpected standalone Account session route.");
                 }
                 if (uri.Scheme == "https" && uri.Host == "auth.pandacloud.cc" && uri.IsDefaultPort)
+                {
+                    if (logout is not null && uri.AbsolutePath == "/connect/logout" && request.Method == HttpMethod.Post)
+                        return logout(request, cancellationToken);
                     return auth.SendAsync(request, cancellationToken);
+                }
                 if (uri.IsLoopback && uri.Port == billing.Port)
                 {
                     if (!provisioningRead) return base.SendAsync(request, cancellationToken);
