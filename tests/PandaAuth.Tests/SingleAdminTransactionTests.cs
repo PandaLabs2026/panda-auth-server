@@ -1,14 +1,18 @@
+using System.Data.Common;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Npgsql;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Admin;
+using PandaAuth.Server.Features.SessionState;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
@@ -19,13 +23,32 @@ namespace PandaAuth.Tests;
 
 public sealed class SingleAdminTransactionTests
 {
-    private sealed class Release(PandaAuthDbContext db, SingleAdminBatch? batch, bool withdraw) : ISingleAdminRelease
+    private sealed class Release(PandaAuthDbContext db, SingleAdminBatch? batch, bool withdraw,
+        Func<Task>? afterSave = null) : ISingleAdminRelease
     {
         public bool ObservedWrites { get; private set; }
         public async Task<SingleAdminBatch?> ReadApprovedAsync(CancellationToken ct)
         {
             ObservedWrites = await db.ApplicationGrants.AsNoTracking().CountAsync(ct) == 2;
+            if (ObservedWrites && afterSave is not null) await afterSave();
             return withdraw && ObservedWrites ? null : batch;
+        }
+    }
+
+    // Trigger another connection at the actual database commit, after all business checks.
+    private sealed class CommitProbe : DbTransactionInterceptor
+    {
+        public Func<Task>? BeforeCommit { get; set; }
+
+        public override async ValueTask<InterceptionResult> TransactionCommittingAsync(DbTransaction transaction,
+            TransactionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            if (BeforeCommit is { } probe && eventData.Context!.ChangeTracker.Entries<ApplicationGrant>().Any())
+            {
+                BeforeCommit = null;
+                await probe();
+            }
+            return result;
         }
     }
 
@@ -38,7 +61,13 @@ public sealed class SingleAdminTransactionTests
         OtherActor,
         OperatorDrift,
         ProofExpired,
-        WithdrawnBeforeCommit
+        WithdrawnBeforeCommit,
+        MissingLogin,
+        AmbiguousLogin,
+        LogoutDisabled,
+        RevokedAfterSave,
+        LogoutPending,
+        CommitFirst
     }
 
     private sealed class TestClock(DateTimeOffset current) : TimeProvider
@@ -49,6 +78,12 @@ public sealed class SingleAdminTransactionTests
 
     [PostgresTheory]
     [InlineData(WriteAttempt.Matches)]
+    [InlineData(WriteAttempt.MissingLogin)]
+    [InlineData(WriteAttempt.AmbiguousLogin)]
+    [InlineData(WriteAttempt.LogoutDisabled)]
+    [InlineData(WriteAttempt.RevokedAfterSave)]
+    [InlineData(WriteAttempt.LogoutPending)]
+    [InlineData(WriteAttempt.CommitFirst)]
     [InlineData(WriteAttempt.Missing)]
     [InlineData(WriteAttempt.OtherActor)]
     [InlineData(WriteAttempt.OperatorDrift)]
@@ -58,7 +93,8 @@ public sealed class SingleAdminTransactionTests
     [InlineData(WriteAttempt.WithdrawnBeforeCommit)]
     public async Task PersistedProofRequiresFreshMatchingApprovalInAnIndependentWriteScope(WriteAttempt writeAttempt)
     {
-        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        var probe = new CommitProbe();
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync(probe);
         await using var scope = fixture.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
         var clock = new TestClock(DateTimeOffset.UtcNow);
@@ -95,7 +131,10 @@ public sealed class SingleAdminTransactionTests
         config["Auth:ApplicationGrants:Migration:account-admin"] = owner.Id;
         config["Auth:ApplicationGrants:Migration:identity-admin"] = owner.Id;
         var now = clock.GetUtcNow().ToUnixTimeSeconds();
+        config[PandaAuthSessionApi.SharedLogoutEnabled] = "true";
+        var login = Guid.NewGuid().ToString("N");
         var actor = new ClaimsPrincipal(new ClaimsIdentity([
+            new Claim(PandaAuthClaims.SsoSessionId, login),
             new Claim("sub", owner.Id), new Claim("role", PandaAuthRoles.Admin),
             new Claim(PandaAuthClaims.SubjectType, PandaAuthClaims.SubjectTypes.Human),
             new Claim(PandaAuthClaims.SecurityVersion, AccountSecurityVersion.From(owner)),
@@ -120,7 +159,7 @@ public sealed class SingleAdminTransactionTests
             Assert.Equal(batch.ApprovedSha256, digest);
             operationId = Guid.NewGuid();
             var action = new HostedAdminAction(operationId, MfaOperations.AdminMigrateOwnGrants, owner.Id,
-                null, owner.Id, Guid.NewGuid().ToString("N"), new string('A', 64), new string('b', 43),
+                null, owner.Id, login, new string('A', 64), new string('b', 43),
                 MigrationDigest: digest);
             var stale = await migration.ConfirmAsync(action with { MigrationDigest = new string('0', 64) },
                 TestGrants.TotpCode(secret), password, default);
@@ -145,9 +184,33 @@ public sealed class SingleAdminTransactionTests
 
         await using var writerScope = fixture.Services.CreateAsyncScope();
         var writerDb = writerScope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
-        var release = new Release(writerDb, laterApproval, writeAttempt == WriteAttempt.WithdrawnBeforeCommit);
+        var revocations = new SessionRevocationService(db, clock);
+        const string partition = PandaAuthSessionApi.SsoPartition;
+        Task Logout() => revocations.RevokeAsync(partition, login, default);
+        if (writeAttempt == WriteAttempt.LogoutDisabled) config[PandaAuthSessionApi.SharedLogoutEnabled] = "false";
+        if (writeAttempt == WriteAttempt.MissingLogin)
+            ((ClaimsIdentity)actor.Identity!).RemoveClaim(actor.FindFirst(PandaAuthClaims.SsoSessionId)!);
+        if (writeAttempt == WriteAttempt.AmbiguousLogin)
+            ((ClaimsIdentity)actor.Identity!).AddClaim(new Claim(PandaAuthClaims.SsoSessionId, Guid.NewGuid().ToString("N")));
+        if (writeAttempt == WriteAttempt.CommitFirst)
+            probe.BeforeCommit = async () =>
+            {
+                // A different device can sign out; only this session waits for commit.
+                var other = Guid.NewGuid().ToString("N");
+                await revocations.RevokeAsync(partition, other, default);
+                Assert.True(await revocations.IsRevokedAsync(partition, other, default));
+                await using var tx = await db.Database.BeginTransactionAsync();
+                await db.Database.ExecuteSqlRawAsync("SET LOCAL lock_timeout = '250ms'");
+                var error = await Assert.ThrowsAsync<PostgresException>(Logout);
+                Assert.Equal(PostgresErrorCodes.LockNotAvailable, error.SqlState);
+                await tx.RollbackAsync();
+            };
+        await using var pending = writeAttempt == WriteAttempt.LogoutPending ? await db.Database.BeginTransactionAsync() : null;
+        if (pending is not null) await Logout();
+        var release = new Release(writerDb, laterApproval, writeAttempt == WriteAttempt.WithdrawnBeforeCommit,
+            writeAttempt == WriteAttempt.RevokedAfterSave ? Logout : null);
         var writer = new SingleAdminMigration(writerDb, config, release, Proofs(writerDb), clock);
-        var granted = writeAttempt == WriteAttempt.Matches;
+        var granted = writeAttempt is WriteAttempt.Matches or WriteAttempt.CommitFirst;
         var submittedActionId = writeAttempt == WriteAttempt.DifferentAction ? Guid.NewGuid() : operationId;
         if (writeAttempt == WriteAttempt.OtherActor)
         {
@@ -156,7 +219,15 @@ public sealed class SingleAdminTransactionTests
             identity.AddClaim(new Claim("sub", seed.Id));
         }
         Assert.Equal(granted, await writer.ApplyAsync(actor, proofId, submittedActionId, default));
-        Assert.Equal(granted || writeAttempt == WriteAttempt.WithdrawnBeforeCommit, release.ObservedWrites);
+        if (pending is not null) await pending.CommitAsync();
+        if (writeAttempt == WriteAttempt.CommitFirst)
+        {
+            Assert.Null(probe.BeforeCommit);
+            await Logout();
+            Assert.True(await revocations.IsRevokedAsync(partition, login, default));
+        }
+        if (granted || writeAttempt is WriteAttempt.WithdrawnBeforeCommit or WriteAttempt.RevokedAfterSave)
+            Assert.True(release.ObservedWrites);
         Assert.False(await writer.ApplyAsync(actor, proofId, operationId, default));
 
         await using var auditScope = fixture.Services.CreateAsyncScope();
@@ -176,6 +247,41 @@ public sealed class SingleAdminTransactionTests
         }
         Assert.All(audit, e => Assert.Equal(owner.Id, e.ActorUserId));
         Assert.All(audit, e => Assert.Equal(operationId, JsonSerializer.Deserialize<JsonElement>(e.Metadata!).GetProperty("hostedActionId").GetGuid()));
+
+        if (writeAttempt == WriteAttempt.Matches)
+        {
+            var receipt = new
+            {
+                phase = "receipt", requestId, requestSha256 = batch.ApprovedSha256, owner = owner.Id, excluded = seed.Id,
+                current = JsonSerializer.Deserialize<JsonElement>(batch.CurrentOperatorsJson),
+                baseline = JsonSerializer.Deserialize<JsonElement>(batch.Baseline)
+            };
+            async Task Inspect(object input, bool matches)
+            {
+                var output = new StringWriter();
+                var status = await ApplicationGrantAuditCommand.RunAsync(db.Database.GetConnectionString(),
+                    new StringReader(JsonSerializer.Serialize(input)), output, inspectSingle: true);
+                Assert.Equal(matches ? 0 : 2, status);
+                var result = JsonSerializer.Deserialize<JsonElement>(output.ToString());
+                Assert.Equal(matches, result.GetProperty("receiptMatches").GetBoolean());
+                Assert.Single(result.EnumerateObject());
+            }
+            await Inspect(receipt, true);
+            await Inspect(receipt with { requestId = Guid.NewGuid().ToString("N") }, false);
+            await Inspect(receipt with { requestSha256 = new string('0', 64) }, false);
+            var completed = Assert.Single(audit, e => e.EventType == "application.migration.completed");
+            var events = auditDb.SecurityEvents.Where(e => e.Id == completed.Id);
+            var changed = completed.Metadata!.Replace(operationId.ToString(), Guid.NewGuid().ToString());
+            await events.ExecuteUpdateAsync(update => update.SetProperty(e => e.Metadata, changed));
+            await Inspect(receipt, false);
+            await events.ExecuteUpdateAsync(update => update.SetProperty(e => e.Metadata, completed.Metadata));
+            var business = auditDb.ApplicationGrants.Where(g => g.ApplicationKey == ApplicationGrant.AccountAdmin);
+            await business.ExecuteUpdateAsync(update => update.SetProperty(g => g.Version, 3L));
+            await Inspect(receipt, false);
+            await business.ExecuteUpdateAsync(update => update.SetProperty(g => g.Version, 1L));
+            await events.ExecuteDeleteAsync();
+            await Inspect(receipt, false);
+        }
     }
 
     internal static async Task<SingleAdminBatch> CreateBatchAsync(PandaAuthDbContext db, string owner, string excluded, long now)
