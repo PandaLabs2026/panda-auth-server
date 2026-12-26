@@ -131,8 +131,17 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task PublicRoleChangesRequireTheOriginalLoginAtTheIssuer(bool loginAtIssuer) =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, roleLoginAtIssuer: loginAtIssuer);
 
-    [PostgresFact]
-    public Task CloudRoleSelfAtIssuer() => RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: true, publicJourney: "self-cloud");
+    [PostgresTheory]
+    [InlineData("original")]
+    [InlineData("missing-login")]
+    [InlineData("new-login")]
+    [InlineData("missing-shell")]
+    [InlineData("new-shell")]
+    [InlineData("wrong-receipt")]
+    [InlineData("lost-receipt")]
+    public Task CloudRoleSelfAtAccount(string scenario) =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "self-cloud", cloudCase: scenario);
+
     [PostgresFact]
     public Task IdentityOnlyOperatorGrantsBusinessAccessThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true);
@@ -203,7 +212,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task OrganizationQueriesDoNotRequireRecentMfa() =>
         RunJointAsync(true, false, publicJourney: "provisioning-read");
 
-    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null)
+    private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null, string? cloudCase = null)
     {
         var withdrawn = publicJourney switch
         {
@@ -213,6 +222,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         };
         var inline = publicJourney is "roles-inline" or "roles-expired" or "roles-defer";
         var selfCloud = publicJourney == "self-cloud";
+        var submission = selfCloud ? new AsyncLocal<CloudRoleBrowser?>() : null;
         var reader = new PandaRole { Name = selfCloud ? "cloud-admin" : "reader" };
         var drafts = publicJourney == "drafts";
         var provisioningRead = publicJourney == "provisioning-read";
@@ -259,7 +269,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             if (identityAdmin)
             {
                 services.AddSingleton<TimeProvider>(clock);
-                services.AddSingleton<IStartupFilter>(new LoopbackPeer());
+                services.AddSingleton<IStartupFilter>(new LoopbackPeer(submission));
             }
         }, new Dictionary<string, string>
         {
@@ -353,6 +363,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             }
         }
 
+        if (selfCloud) auth.Host.Server.PreserveExecutionContext = true;
         using var authTransport = new HttpMessageInvoker(auth.Host.Server.CreateHandler());
 #if ORGANIZATION_JOINT
 #if PRODUCT_SESSION_JOINT
@@ -491,7 +502,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             {
                 services.AddSingleton<IStartupFilter>(new LoopbackPeer());
                 services.ConfigureAll<HttpClientFactoryOptions>(options => options.HttpMessageHandlerBuilderActions.Add(
-                    http => http.AdditionalHandlers.Add(new IdentityBackchannel(authTransport, adminTransport!, journey, rejectedSession, single ? publicJourney : null))));
+                    http => http.AdditionalHandlers.Add(new IdentityBackchannel(authTransport, adminTransport!, journey, rejectedSession, single ? publicJourney : cloudCase))));
                 services.PostConfigure<OpenIdConnectOptions>("AccountIdentityWorkspaceOidc", options =>
                 {
                     options.Backchannel = adminBackchannel;
@@ -501,6 +512,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 });
             });
         }) : null;
+        if (selfCloud) workspace!.Server.PreserveExecutionContext = true;
         using var identityTransport = workspace is null ? null : new HttpMessageInvoker(workspace.Server.CreateHandler());
         cleanupTransport = identityTransport;
         if (publicJourney == "pending-user")
@@ -699,6 +711,39 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                         return Task.CompletedTask;
                     });
                 }
+                if (submission is not null && host == "account.pandacloud.cc")
+                {
+                    // Simulate the trusted split *only* in this isolated gateway. No login
+                    // cookie reaches the workspace. No proof is read from an HTTP header.
+                    if (context.Request.Method == "POST" && context.Request.Path == "/account/security/admin-action/confirm")
+                    {
+                        var original = context.Request.Cookies;
+                        context.Response.OnStarting(() => ChangeCloudBrowserAsync(context, original,
+                            auth.Host.Services, admin.Services, cloudCase!));
+                    }
+                    if (context.Request.Method == "POST" && context.Request.Path == "/admin/api/identity/actions/complete")
+                    {
+                        await using var scope = auth.Host.Services.CreateAsyncScope();
+                        var login = BrowserRequest(scope, context.Request.Cookies, LoginSessionService.Scheme, LoginSessionService.PublicScheme);
+                        var (_, ticket) = await scope.ServiceProvider.GetRequiredService<LoginSessionService>()
+                            .ForAuthorizationAsync(login, LoginSessionService.PublicScheme, PandaAuthAdminApi.ClientId, workspace: true);
+                        context.Request.EnableBuffering();
+                        using var body = await JsonDocument.ParseAsync(context.Request.Body);
+                        context.Request.Body.Position = 0;
+                        if (ticket.Succeeded)
+                            submission.Value = new CloudRoleBrowser(ticket.Principal!, body.RootElement.GetProperty("confirmation").GetGuid());
+                    }
+                    context.Request.Headers.Cookie = string.Join("; ", context.Request.Headers.Cookie.ToString()
+                        .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Where(pair => transport == authTransport
+                            ? !pair.StartsWith("__Host-PandaAccount", StringComparison.Ordinal) &&
+                              !pair.StartsWith("PandaAuth.Me", StringComparison.Ordinal) &&
+                              !pair.StartsWith(".AspNetCore.Correlation", StringComparison.Ordinal) &&
+                              !pair.StartsWith(".AspNetCore.OpenIdConnect", StringComparison.Ordinal)
+                            : !pair.StartsWith("PandaAuth.Login", StringComparison.Ordinal) &&
+                              !pair.StartsWith("PandaAuth.PublicLogin", StringComparison.Ordinal) &&
+                              !pair.StartsWith("PandaAuth.MfaReconfiguration", StringComparison.Ordinal)));
+                }
                 await RelayAsync(context, transport, sameOrigin && host == loginHost);
                 journey.Enqueue($"{context.Request.Method} {host}{context.Request.Path} {context.Response.StatusCode}");
             }
@@ -710,7 +755,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         await gateway.StartAsync();
         var port = new Uri(gateway.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()).Port;
-        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, roleLoginAtIssuer, publicJourney); }
+        try { await RunBrowserAsync(port, Convert.ToBase64String(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), unified, emailOnly, hostedSecurity, identityAdmin, organizations, personalFirst, oasisFirst, migration, cloud, made, devices, single, identityGrant, roleLoginAtIssuer, publicJourney, cloudCase); }
         catch
         {
             output.WriteLine(string.Join(Environment.NewLine, journey));
@@ -789,18 +834,52 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     Assert.Equal(1, await db.MfaChallenges.CountAsync(row => row.Purpose == "admin.hosted.prepared" && row.ConsumedAt == null));
                     Assert.False(await db.SecurityEvents.AnyAsync(e => e.EventType == "admin.hosted_action_confirmed"));
                 }
-                var changes = issuerSession || (inline && !deferred) ? 2 : 0;
+                var changes = selfCloud ? cloudCase switch
+                {
+                    "original" => 2,
+                    "lost-receipt" or "wrong-receipt" => 1,
+                    _ => 0,
+                } : issuerSession || (inline && !deferred) ? 2 : 0;
+                if (selfCloud)
+                {
+                    Assert.Equal(cloudCase == "original" ? 2 : 1, await db.SecurityEvents.CountAsync(e =>
+                        e.ActorUserId == OperatorSubject && e.EventType == "admin.hosted_action_confirmed"));
+                    Assert.DoesNotContain(journey, line => line.Contains("auth.pandacloud.cc/account/security/admin-action"));
+                    var completed = journey.Where(line => line.StartsWith(
+                        "POST account.pandacloud.cc/admin/api/identity/actions/complete ", StringComparison.Ordinal)).ToArray();
+                    output.WriteLine($"case={cloudCase} changes={changes} final={string.Join(",", completed)}");
+                    if (cloudCase == "original")
+                    {
+                        Assert.Equal(2, completed.Length);
+                        Assert.All(completed, line => Assert.EndsWith(" 200", line));
+                    }
+                    else if (cloudCase is "missing-shell" or "new-shell")
+                    {
+                        Assert.Empty(completed);
+                        // With no shell the protected return page redirects to login before
+                        // the SPA can submit. A replacement shell fails the workspace binding.
+                        Assert.Contains(cloudCase == "missing-shell"
+                            ? "GET account.pandacloud.cc/admin/identity/confirm 302"
+                            : "GET account.pandacloud.cc/admin/api/identity/actions/csrf 403", journey);
+                    }
+                    else
+                    {
+                        Assert.EndsWith(changes == 1 ? " 503" : " 403", Assert.Single(completed));
+                    }
+                }
                 Assert.Equal(changes, await db.AdminAuditLogs.CountAsync(row =>
                     row.TargetId == roleTarget && row.Action == AdminAuditAction.UserUpdateRoles));
                 Assert.Equal(changes, await db.SecurityEvents.CountAsync(e => e.ActorUserId == OperatorSubject &&
                     e.UserId == roleTarget && e.EventType == "user.roles_changed"));
-                if (selfCloud) Assert.Equal(new[] { "admin" }, await (from ur in db.UserRoles join r in db.Roles on ur.RoleId equals r.Id where ur.UserId == roleTarget select r.Name).ToArrayAsync());
+                if (selfCloud) Assert.Equal(changes == 1 ? new[] { "admin", "cloud-admin" } : new[] { "admin" },
+                    await (from ur in db.UserRoles join r in db.Roles on ur.RoleId equals r.Id
+                           where ur.UserId == roleTarget orderby r.Name select r.Name).ToArrayAsync());
                 else Assert.False(await db.UserRoles.AnyAsync(row => row.UserId == roleTarget));
                 var only = Assert.Single(await db.ApplicationGrants.ToListAsync());
                 Assert.Equal(OperatorSubject, only.UserId);
                 Assert.Equal(ApplicationGrant.IdentityAdmin, only.ApplicationKey);
                 Assert.True(only.Enabled && only.Version == 1);
-                if (!issuerSession && (!inline || deferred))
+                if (!selfCloud && !issuerSession && (!inline || deferred))
                     Assert.Contains("GET auth.pandacloud.cc/account/security/admin-action/details 401", journey);
                 return;
             }
@@ -953,7 +1032,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await response.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
     }
 
-    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single, bool identityGrant, bool? roleLoginAtIssuer, string? publicJourney)
+    private static async Task RunBrowserAsync(int port, string certificatePin, bool unified, bool emailOnly, bool hostedSecurity, bool identityAdmin, bool organizations, bool personalFirst, bool? oasisFirst, bool migration, bool cloud, bool made, bool devices, bool single, bool identityGrant, bool? roleLoginAtIssuer, string? publicJourney, string? cloudCase)
     {
         using var process = new Process
         {
@@ -973,6 +1052,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 },
             },
         };
+        process.StartInfo.Environment["CLOUD_BROWSER_CASE"] = cloudCase;
         process.StartInfo.Environment["MIGRATION_EXPECT_UNKNOWN"] = single && publicJourney is ("wrong-receipt" or "lost-receipt") ? "1" : null;
         Assert.True(process.Start());
         var output = process.StandardOutput.ReadToEndAsync();
@@ -1098,12 +1178,54 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         }
     }
 
-    private sealed class LoopbackPeer : IStartupFilter
+    private static DefaultHttpContext BrowserRequest(IServiceScope scope, IRequestCookieCollection cookies, params string[] names)
+    {
+        var local = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+        local.Request.Scheme = "https";
+        local.Request.Host = new HostString("account.pandacloud.cc");
+        local.Request.Headers.Cookie = string.Join("; ", names.Where(cookies.ContainsKey).Select(name => name + "=" + cookies[name]));
+        return local;
+    }
+
+    private static async Task ChangeCloudBrowserAsync(HttpContext context, IRequestCookieCollection cookies,
+        IServiceProvider auth, IServiceProvider admin, string scenario)
+    {
+        const string shell = "__Host-PandaAccountAdmin";
+        if (scenario is "missing-shell" or "missing-login")
+        {
+            var names = scenario == "missing-shell" ? new[] { shell } : new[] { LoginSessionService.Scheme, LoginSessionService.PublicScheme };
+            foreach (var name in names)
+                context.Response.Cookies.Delete(name, new CookieOptions { Secure = true, Path = "/" });
+        }
+        if (scenario == "new-shell")
+        {
+            await using var read = admin.CreateAsyncScope();
+            var current = await BrowserRequest(read, cookies, shell).AuthenticateAsync("PandaAccountAdmin");
+            Assert.True(current.Succeeded);
+            current.Properties!.Items["panda-account-admin.session-instance"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            await using var write = admin.CreateAsyncScope();
+            var next = BrowserRequest(write, cookies);
+            await next.SignInAsync("PandaAccountAdmin", current.Principal!, current.Properties);
+            context.Response.Headers.Append("Set-Cookie", next.Response.Headers.SetCookie);
+        }
+        if (scenario == "new-login")
+        {
+            await using var scope = auth.CreateAsyncScope();
+            var local = BrowserRequest(scope, cookies);
+            var user = await scope.ServiceProvider.GetRequiredService<UserService>().FindByIdAsync(OperatorSubject);
+            await scope.ServiceProvider.GetRequiredService<LoginSessionService>().SignInAsync(local, user!, false, emailLogin: true);
+            context.Response.Headers.Append("Set-Cookie", local.Response.Headers.SetCookie);
+        }
+    }
+
+    private sealed class LoopbackPeer(AsyncLocal<CloudRoleBrowser?>? submission = null) : IStartupFilter
     {
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
         {
             app.Use((context, downstream) =>
             {
+                if (submission?.Value is { } current && context.Request.Path == "/admin-api/hosted-actions/redeem")
+                    context.Features.Set(current);
                 context.Connection.RemoteIpAddress = IPAddress.Loopback;
                 return downstream(context);
             });

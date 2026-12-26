@@ -17,6 +17,9 @@ namespace PandaAuth.Server.Features.Admin;
 
 public sealed record HostedAdminConfirmation(string TotpCode, string? CurrentPassword);
 public sealed record HostedAdminRedemption(string Ticket, Guid Confirmation, string ShellSession);
+// Supplied only by trusted request processing. A bearer, a prior confirmation and
+// browser-supplied headers cannot establish which login is submitting now.
+internal sealed record CloudRoleBrowser(ClaimsPrincipal Login, Guid Confirmation);
 public sealed record HostedAdminRotation(string Ticket, string Rotation, string ShellSession);
 
 public sealed class HostedAdminActionController(HostedAdminActionTickets tickets, MfaChallengeStore challenges,
@@ -76,7 +79,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         }
         var id = await challenges.CreateAsync(Prepared, action.Actor, [], TimeSpan.FromMinutes(5), ct);
         var ticket = tickets.Seal(action with { Id = id });
-        return action.Operation == MfaOperations.AdminMigrateOwnGrants
+        return action.Operation == MfaOperations.AdminMigrateOwnGrants || action.Cloud is not null
             ? Ok(new { ticket, actionId = id }) : Ok(new { ticket });
     }
 
@@ -146,6 +149,12 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         if (!tickets.AdmitHostedOperations(HttpContext)) return NotFound();
         if (request is null || tickets.ReadForWorkspace(User, request.Ticket) is not { } action
             || request.ShellSession != action.ShellSession)
+            return StatusCode(403);
+
+        if (HostedCloudRole.IsOperation(action.Operation) &&
+            (HttpContext.Features.Get<CloudRoleBrowser>() is not { } current ||
+             current.Confirmation != request.Confirmation ||
+             tickets.Read(current.Login, request.Ticket)?.Id != action.Id))
             return StatusCode(403);
 
         var confirmed = await challenges.ConsumeAsync(request.Confirmation, Confirmed(action.Id), action.Actor, ct);

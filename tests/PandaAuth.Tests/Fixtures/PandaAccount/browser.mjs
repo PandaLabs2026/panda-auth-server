@@ -846,7 +846,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   const made = journeyMode === 'made-grant';
   const identityGrant = journeyMode === 'identity-grant';
   const grantLabel = identityGrant ? '授予身份管理' : single ? '核对并迁移本人权限' : made ? '授予PandaMade 管理台' : cloud ? '授予云控制台' : '授予业务运营';
-  const loginOrigin = emailOnly && !selfCloud && journeyMode !== 'roles-issuer' ? origin : issuer;
+  const loginOrigin = emailOnly && journeyMode !== 'roles-issuer' ? origin : issuer;
   const personalFirst = journeyMode === 'personal-first';
   const switchAccount = emailOnly && journeyMode === 'identity-admin';
   const personal = origin + '/me/login?continue=1&returnUrl=%2Fme%2Fsecurity';
@@ -1033,11 +1033,16 @@ async function identityAdmin(users = '/admin/identity/users') {
         }
         await clickLabel('前往安全确认');
       }
-      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(selfCloud ? origin : issuer)} &&
         location.pathname === '/account/security/admin-action' && !location.hash`), 'independent role confirmation');
       assert.equal(await evaluate("document.title"), "Panda Account | Panda Labs");
-      assert.equal(await evaluate("document.querySelector('.account .brand').innerText.trim()"), "Panda Account");
-      assert.equal(await evaluate(`!!document.querySelector('footer, [src^="/me/"], [href^="/me/"]')`), false);
+      if (selfCloud) {
+        assert.equal(await evaluate(`!!document.querySelector('.account .brand img[alt="Panda Account"][src="/me/pandaaccount-logo-horizontal.png"]')`), true);
+        assert.equal(await evaluate("!!document.querySelector('footer')"), false);
+      } else {
+        assert.equal(await evaluate("document.querySelector('.account .brand').innerText.trim()"), "Panda Account");
+        assert.equal(await evaluate(`!!document.querySelector('footer, [src^="/me/"], [href^="/me/"]')`), false);
+      }
       if (journeyMode === 'roles-account' || journeyMode === 'roles-defer') {
         await rendered('无法核验发起操作时的登录会话或权限，本页未提交操作');
         assert.equal(await evaluate("document.querySelector('#action-confirm').hidden"), true);
@@ -1057,12 +1062,21 @@ async function identityAdmin(users = '/admin/identity/users') {
       await fill('#action-totp', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
       await fill('#action-password', password);
       await submit('#action-totp');
+      if (selfCloud && process.env.CLOUD_BROWSER_CASE !== 'original') {
+        const status = process.env.CLOUD_BROWSER_CASE.endsWith('-shell')
+          ? '当前会话无法完成这次确认' : '云控制台角色变更结果待核对。请勿重复提交';
+        await rendered(status);
+        assert.equal(await evaluate('location.pathname'), '/admin/identity/confirm');
+        assert.equal(await evaluate('location.hash'), '');
+        assert.equal(await evaluate("!!document.querySelector('code')"), false);
+        return;
+      }
       await rendered(selfCloud ? '本人云控制台角色已变更，请重新登录。' : '角色变更已提交。');
       assert.equal(await evaluate('location.hash'), '');
       await command('Page.navigate', { url: origin + users });
       if (selfCloud) {
-        await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
-          location.pathname === '/account/login'`), 'previous session rejected after role change');
+        await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
+          location.pathname === '/login'`), 'previous session rejected after role change');
         await login(operatorLogin, password);
         await visible('input[name=Code]');
         await fill('input[name=Code]', await evaluate('fetch("/__fixture/login-code").then(r => r.json()).then(x => x.code)'));
@@ -1084,8 +1098,8 @@ async function identityAdmin(users = '/admin/identity/users') {
     if (selfCloud) {
       await command("Page.navigate", { url: personal });
       await personalReady();
-      assert.equal(network.filter(x => x.startsWith("POST " + issuer + "/account/login/email")).length, 3);
-      assert.equal(network.some(x => x.startsWith("POST " + origin + "/login")), false);
+      assert.equal(network.filter(x => x.startsWith("POST " + origin + "/login")).length, 3);
+      assert.equal(network.some(x => x.startsWith("POST " + issuer + "/account/login")), false);
       for (const path of ["/admin/api/session", "/admin/api/identity/users", "/me/api/session"])
         assert.equal(await evaluate(`fetch("${path}").then(r => r.status)`), 200, path);
       await evaluate(`(async () => {
@@ -1099,9 +1113,9 @@ async function identityAdmin(users = '/admin/identity/users') {
       for (const path of ['/admin/api/session','/admin/api/identity/users','/me/api/session'])
         assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 401, path);
       await command('Page.navigate', { url: personal });
-      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(issuer)} &&
-        location.pathname === '/account/login' && !!document.querySelector('input[name=Password]')`),
-        'issuer requires a new login after exit');
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
+        location.pathname === '/login' && !!document.querySelector('input[name=Password]')`),
+        'Account requires a new login after exit');
     }
     return;
   }
@@ -1584,7 +1598,7 @@ async function login(identifier, password, loginPath = '/account/login') {
   const credential = 'input[name=UserName]';
   await visible(credential);
   const action = await evaluate(`document.querySelector(${JSON.stringify(credential)}).form.getAttribute("action")`);
-  const accountLogin = emailOnly && !selfCloud && journeyMode !== 'roles-issuer' && (identityJourney || deviceJourney || productJourney || hostedSecurity ||
+  const accountLogin = emailOnly && journeyMode !== 'roles-issuer' && (identityJourney || deviceJourney || productJourney || hostedSecurity ||
     ['oasis-first', 'account-oasis'].includes(journeyMode));
   assert.equal(action, accountLogin ? '/login?flow=email'
     : emailOnly ? loginPath + '/email' : loginPath);
