@@ -562,15 +562,22 @@ public sealed class HostedAdminActionTests
     [InlineData("stale")]
     [InlineData("password")]
     [InlineData("event")]
+    [InlineData("no-current-browser")]
+    [InlineData("wrong-confirmation")]
+    [InlineData("logout-pending")]
+    [InlineData("logout-disabled")]
+    [InlineData("identity-regranted")]
+    [InlineData("invalid-totp")]
     public async Task DesignatedCloudRole(string scenario)
     {
         var clock = new ProtocolClock();
+        var peer = new LoopbackPeer();
         var owner = Guid.NewGuid().ToString("N");
         var cloud = new PandaRole { Name = "cloud-admin" };
         var callback = new Uri(AccountIdentityCallbackRegistrationCommand.LoginCallback);
         await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
         {
-            services.AddSingleton<IStartupFilter>(new LoopbackPeer());
+            services.AddSingleton<IStartupFilter>(peer);
             services.AddSingleton<TimeProvider>(clock);
 
         }, new Dictionary<string, string>
@@ -623,34 +630,55 @@ public sealed class HostedAdminActionTests
         Assert.Equal(HttpStatusCode.BadRequest, await Prepare(request with { Operation = MfaOperations.AdminUpdateRoles, Roles = [] }));
         using var prepared = await workspace.PostAsJsonAsync(path, request);
         Assert.Equal(HttpStatusCode.OK, prepared.StatusCode);
-        var ticket = (await prepared.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("ticket").GetString()!;
+        var preparedAction = await prepared.Content.ReadFromJsonAsync<JsonElement>();
+        var ticket = preparedAction.GetProperty("ticket").GetString()!;
+        Assert.NotEqual(Guid.Empty, preparedAction.GetProperty("actionId").GetGuid());
         browser.DefaultRequestHeaders.Add("X-Panda-Admin-Action", ticket);
         using var details = await browser.GetAsync("/account/security/admin-action/details");
         Assert.Equal(HttpStatusCode.OK, details.StatusCode);
         var view = await details.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(view.TryGetProperty("targetId", out _));
+        Assert.Equal(preparedAction.GetProperty("actionId").GetGuid(), view.GetProperty("actionId").GetGuid());
         Assert.True(view.GetProperty("passwordRequired").GetBoolean());
         Assert.Equal(op, view.GetProperty("operation").GetString());
         browser.DefaultRequestHeaders.Add("RequestVerificationToken", view.GetProperty("csrf").GetString());
         clock.Advance();
         using var confirmed = await browser.PostAsJsonAsync("/account/security/admin-action/confirm",
-            new HostedAdminConfirmation(fixture.CurrentTotpCode(clock.GetUtcNow()), scenario == "password" ? "" : fixture.AdminPassword));
-        if (scenario == "password")
+            new HostedAdminConfirmation(scenario == "invalid-totp" ? "invalid" : fixture.CurrentTotpCode(clock.GetUtcNow()),
+                scenario == "password" ? "" : fixture.AdminPassword));
+        if (scenario is "password" or "invalid-totp")
         {
             Assert.True((int)confirmed.StatusCode is >= 400 and < 500);
+            await using var rejected = fixture.Context();
+            Assert.False(await rejected.SecurityEvents.AnyAsync(e => e.EventType == "admin.hosted_action_confirmed"));
+            Assert.False(await rejected.UserRoles.AnyAsync(r => r.RoleId == cloud.Id));
             return;
         }
         Assert.Equal(HttpStatusCode.OK, confirmed.StatusCode);
         var location = new Uri((await confirmed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("location").GetString()!);
         var fragment = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(location.Fragment.TrimStart('#'));
         var redemption = new HostedAdminRedemption(ticket, Guid.ParseExact(fragment["confirmation"].ToString(), "N"), shell);
+        // Only the isolated issuer fixture can read this browser's cookie. A workspace
+        // request on its own must fail even with an otherwise valid confirmation.
+        peer.Confirmation = scenario == "wrong-confirmation" ? Guid.NewGuid() : redemption.Confirmation;
+        browser.DefaultRequestHeaders.Authorization = workspace.DefaultRequestHeaders.Authorization;
+        browser.DefaultRequestHeaders.Add("X-Panda-Identity-Workspace", Secret);
+        var submit = scenario == "no-current-browser" ? workspace : browser;
         async Task<HttpStatusCode> Redeem(HostedAdminRedemption input)
         {
-            using var response = await workspace.PostAsJsonAsync(path + "/redeem", input);
+            using var response = await submit.PostAsJsonAsync(path + "/redeem", input);
             return response.StatusCode;
         }
         Assert.Equal(HttpStatusCode.Forbidden, await Redeem(redemption with { ShellSession = new string('B', 64) }));
         if (scenario == "stale")
             setup.ServiceProvider.GetRequiredService<IConfiguration>()["IdentityWorkspace:CloudRoleRevision"] = "fixture-2";
+        if (scenario == "logout-disabled")
+            setup.ServiceProvider.GetRequiredService<IConfiguration>()[PandaAuthSessionApi.SharedLogoutEnabled] = "false";
+        if (scenario == "identity-regranted")
+        {
+            Assert.NotNull(await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, false, 1, "bootstrap", default));
+            Assert.NotNull(await store.ChangeAsync(actor.Id, ApplicationGrant.IdentityAdmin, true, 2, "bootstrap", default));
+        }
         if (scenario == "event")
         {
             await using var changed = fixture.Context();
@@ -658,8 +686,24 @@ public sealed class HostedAdminActionTests
             session.MfaEventVersion++;
             await changed.SaveChangesAsync();
         }
-        var applied = scenario is not ("stale" or "event");
-        Assert.Equal(applied ? HttpStatusCode.OK : HttpStatusCode.Conflict, await Redeem(redemption));
+        // Hold the same transaction lock as an in-flight logout on a separate connection.
+        // A conflict after the tentative role and audit writes must roll both back.
+        await using var concurrent = fixture.Context();
+        await using var logout = scenario == "logout-pending" ? await concurrent.Database.BeginTransactionAsync() : null;
+        if (logout is not null)
+        {
+            var hash = (await concurrent.AccountBrowserSessions.SingleAsync()).SessionIdHash;
+            await concurrent.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({hash}, 0))");
+        }
+        var applied = scenario is "add" or "remove";
+        var expected = scenario switch
+        {
+            "no-current-browser" or "wrong-confirmation" => HttpStatusCode.Forbidden,
+            "identity-regranted" => HttpStatusCode.Unauthorized,
+            _ => applied ? HttpStatusCode.OK : HttpStatusCode.Conflict,
+        };
+        Assert.Equal(expected, await Redeem(redemption));
+        if (logout is not null) await logout.RollbackAsync();
         var retry = await Redeem(redemption);
         Assert.True(retry is HttpStatusCode.Conflict or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden);
         await using var check = fixture.Context();
@@ -674,13 +718,21 @@ public sealed class HostedAdminActionTests
 
     private sealed class LoopbackPeer : IStartupFilter
     {
+        internal Guid Confirmation { get; set; }
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
         {
             // TestServer has no real TCP peer. The synthetic backend enters over loopback.
-            app.Use((context, downstream) =>
+            app.Use(async (context, downstream) =>
             {
                 context.Connection.RemoteIpAddress = IPAddress.Loopback;
-                return downstream(context);
+                if (Confirmation != Guid.Empty && context.Request.Path == "/admin-api/hosted-actions/redeem")
+                {
+                    var (_, login) = await context.RequestServices.GetRequiredService<LoginSessionService>()
+                        .ForAuthorizationAsync(context, LoginSessionService.PublicScheme, PandaAuthAdminApi.ClientId, workspace: true);
+                    if (login.Succeeded) context.Features.Set(new CloudRoleBrowser(login.Principal!, Confirmation,
+                        (_, instance, _) => Task.FromResult(instance == new string('A', 64))));
+                }
+                await downstream(context);
             });
             next(app);
         };

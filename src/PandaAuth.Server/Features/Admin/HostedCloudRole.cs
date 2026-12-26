@@ -31,6 +31,7 @@ internal sealed class HostedCloudRole(PandaAuthDbContext db, IConfiguration conf
     internal async Task<CloudRoleSnapshot?> CurrentAsync(string id, string login, CancellationToken ct)
     {
         if (!db.Database.IsNpgsql() ||
+            !config.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled) ||
             !config.GetValue<bool>("IdentityWorkspace:CloudRoleOnly") ||
             config["Auth:CloudAdminSubject"] != id ||
             config["IdentityWorkspace:CloudRoleId"] is not { Length: > 0 and <= 450 } roleId ||
@@ -60,7 +61,8 @@ internal sealed class HostedCloudRole(PandaAuthDbContext db, IConfiguration conf
         previous.Revision == current.Revision &&
         previous.RoleId == current.RoleId && previous.Original.SequenceEqual(current.Original);
 
-    internal async Task<bool> ApplyAsync(ClaimsPrincipal actor, HostedAdminAction action, Guid proof, CancellationToken ct)
+    internal async Task<bool> ApplyAsync(ClaimsPrincipal actor, HostedAdminAction action, Guid proof,
+        CloudRoleBrowser browser, CancellationToken ct)
     {
         var id = action.Actor;
         if (action.Cloud is not { } snapshot || !IsOperation(action.Operation) || action.Id == Guid.Empty ||
@@ -86,6 +88,9 @@ internal sealed class HostedCloudRole(PandaAuthDbContext db, IConfiguration conf
             await users.FindByIdAsync(id) is not { } user || !AccountSecurityVersion.Matches(actor, user))
             return false;
 
+        if (!await SessionRevocationService.TryKeepLoginUntilCommitAsync(db, action.LoginSession, clock, ct) ||
+            !await browser.SameShellAsync(id, action.ShellSession, ct)) return false;
+
         var result = action.Operation == MfaOperations.CloudSelfAdd
             ? await users.AddToRoleAsync(user, Role) : await users.RemoveFromRoleAsync(user, Role);
         if (!result.Succeeded) return false;
@@ -95,6 +100,8 @@ internal sealed class HostedCloudRole(PandaAuthDbContext db, IConfiguration conf
         await audit.RecordAsync(AdminAuditing.Entry(actor, AdminAuditAction.UserUpdateRoles, "user", id, detail, null), ct);
         await events.RecordAsync(new SecurityEventEntry("user.roles_changed", id, id, "user", id,
             MfaClaimTypes.Totp, detail, null, null, action.Id.ToString("N")), ct);
+        if (!await SessionRevocationService.TryKeepLoginUntilCommitAsync(db, action.LoginSession, clock, ct))
+            return false;
         await tx.CommitAsync(ct);
         return true;
     }

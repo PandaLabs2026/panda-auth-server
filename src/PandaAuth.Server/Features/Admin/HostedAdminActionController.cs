@@ -17,6 +17,12 @@ namespace PandaAuth.Server.Features.Admin;
 
 public sealed record HostedAdminConfirmation(string TotpCode, string? CurrentPassword);
 public sealed record HostedAdminRedemption(string Ticket, Guid Confirmation, string ShellSession);
+// Supplied only by trusted request processing. A bearer, a prior confirmation and
+// browser-supplied headers cannot establish which login is submitting now.
+// Only a trusted, request-local bridge may supply this feature. A cached decision
+// from before the management request cannot confirm the instance at the write.
+internal sealed record CloudRoleBrowser(ClaimsPrincipal Login, Guid Confirmation,
+    Func<string, string, CancellationToken, Task<bool>> SameShellAsync);
 public sealed record HostedAdminRotation(string Ticket, string Rotation, string ShellSession);
 
 public sealed class HostedAdminActionController(HostedAdminActionTickets tickets, MfaChallengeStore challenges,
@@ -76,7 +82,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         }
         var id = await challenges.CreateAsync(Prepared, action.Actor, [], TimeSpan.FromMinutes(5), ct);
         var ticket = tickets.Seal(action with { Id = id });
-        return action.Operation == MfaOperations.AdminMigrateOwnGrants
+        return action.Operation == MfaOperations.AdminMigrateOwnGrants || action.Cloud is not null
             ? Ok(new { ticket, actionId = id }) : Ok(new { ticket });
     }
 
@@ -85,6 +91,16 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
     public async Task<IActionResult> Details()
     {
         if (await BrowserActionAsync() is not { } action) return Unauthorized();
+
+        // Self-service has no selectable target. The original action survives a lost receipt.
+        if (HostedCloudRole.IsOperation(action.Operation))
+            return Ok(new
+            {
+                action.Operation,
+                actionId = action.Id,
+                passwordRequired = MfaOperations.RequiresPassword(action.Operation),
+                csrf = antiforgery.GetAndStoreTokens(HttpContext).RequestToken,
+            });
 
         return Ok(new
         {
@@ -148,6 +164,13 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
             || request.ShellSession != action.ShellSession)
             return StatusCode(403);
 
+        var current = HttpContext.Features.Get<CloudRoleBrowser>();
+        if (HostedCloudRole.IsOperation(action.Operation) &&
+            (current is null ||
+             current.Confirmation != request.Confirmation ||
+             tickets.Read(current.Login, request.Ticket)?.Id != action.Id))
+            return StatusCode(403);
+
         var confirmed = await challenges.ConsumeAsync(request.Confirmation, Confirmed(action.Id), action.Actor, ct);
         if (confirmed is null || !Guid.TryParseExact(Encoding.ASCII.GetString(confirmed.Value), "N", out var grant))
             return StatusCode(409);
@@ -160,7 +183,7 @@ public sealed class HostedAdminActionController(HostedAdminActionTickets tickets
         if (HostedCloudRole.IsOperation(action.Operation))
         {
             if (!await HttpContext.RequestServices.GetRequiredService<HostedCloudRole>()
-                .ApplyAsync(User, action, grant, ct)) return StatusCode(409);
+                .ApplyAsync(User, action, grant, current!, ct)) return StatusCode(409);
             return Ok(new { actionId = action.Id, action.Operation, action.TargetId, cloudRoleChanged = true });
         }
         return action.Operation == MfaOperations.AdminRotateSecret

@@ -187,10 +187,11 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         if (prepared?.Ticket is not { Length: > 0 and <= 16384 } ticket || !ticket.All(IsUrlCharacter))
             return Results.StatusCode(503);
 
-        if (operation == MigrateOwn && prepared.ActionId == Guid.Empty) return Results.StatusCode(503);
+        if (operation is MigrateOwn or CloudAdd or CloudRemove && prepared.ActionId == Guid.Empty)
+            return Results.StatusCode(503);
         pending.Set(PendingKey(binding.Session), new Pending(state, ticket, operation, target, roles, change, prepared.ActionId),
             TimeSpan.FromMinutes(5));
-        var origin = settings.GrantsOnly ? settings.PublicOrigin : settings.Issuer;
+        var origin = settings.GrantsOnly || settings.CloudRoleOnly ? settings.PublicOrigin : settings.Issuer;
         var location = new Uri(origin, "/account/security/admin-action#ticket=" + ticket);
         return Results.Ok(new { location = location.AbsoluteUri });
     }
@@ -234,7 +235,8 @@ internal sealed class HostedIdentityActions(WorkspaceSettings settings, AccountS
         // There is no follow-up write, credential or new authorization in this branch.
         if (cloud)
         {
-            if (!redeemed.CloudRoleChanged || redeemed.GrantId != Guid.Empty || redeemed.Roles is not null ||
+            if (!redeemed.CloudRoleChanged || redeemed.ActionId != prepared.ActionId ||
+                redeemed.GrantId != Guid.Empty || redeemed.Roles is not null ||
                 redeemed.Change is not null || redeemed.Rotation is not null || redeemed.Migrated)
                 return Results.StatusCode(503);
             return Results.Ok(new { auditReference = redeemed.ActionId, cloudRoleChanged = true });
