@@ -180,6 +180,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task IdentityAdminCreatesPendingAccountWithoutGrants() =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "pending-user");
 
+    [PostgresFact]
+    public Task IdentityAdminFiltersUsersWithoutChangingAccess() =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "user-search");
+
     private sealed class BrowserRelease : ISingleAdminRelease
     {
         internal SingleAdminBatch? Batch { get; set; }
@@ -379,6 +383,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 EmailConfirmed = independent || migration, UserName = "browser-role-target",
                 Audience = migration ? AccountAudience.Platform : AccountAudience.Public };
             Assert.True((await users.CreateAsync(target, auth.AdminPassword)).Succeeded);
+            if (publicJourney == "user-search")
+            {
+                var db = setup.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+                db.UserProfiles.Add(new UserProfile { UserId = target.Id, DisplayName = "张+用户 & 测试",
+                    Revision = Guid.NewGuid().ToString("N") });
+                await db.SaveChangesAsync();
+            }
             roleTarget = selfCloud ? OperatorSubject : target.Id;
             if (single)
             {
@@ -956,6 +967,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 Assert.False(await db.UserRoles.AnyAsync(row => row.UserId == roleTarget));
                 return;
             }
+            if (publicJourney == "user-search")
+            {
+                Assert.DoesNotContain(journey, line => line.StartsWith("POST account.pandacloud.cc/admin/api/identity/", StringComparison.Ordinal));
+                Assert.False(await db.UserRoles.AnyAsync(role => role.UserId == candidate));
+                Assert.False(await db.ApplicationGrants.AnyAsync(grant => grant.UserId == candidate));
+                return;
+            }
             if (publicJourney == "pending-user")
             {
                 var created = await db.Users.SingleAsync(u => u.Email == "new-user@example.test");
@@ -1209,7 +1227,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? publicJourney ?? "devices" : oasisFirst.HasValue ? publicJourney ?? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    publicJourney is "self-cloud" or "pending-user" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
+                    publicJourney is "self-cloud" or "pending-user" or "user-search" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },

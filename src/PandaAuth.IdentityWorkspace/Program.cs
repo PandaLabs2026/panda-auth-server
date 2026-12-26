@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using PandaAuth.IdentityWorkspace;
 using PandaAuth.Shared;
@@ -16,6 +17,7 @@ const string cookieScheme = "AccountIdentityWorkspace";
 const string oidcScheme = "AccountIdentityWorkspaceOidc";
 const string root = "/admin/identity";
 const string api = "/admin/api/identity";
+const string userFilterHeader = "X-Panda-User-Filter";
 const string cleanup = "/internal/identity/shell-revocations";
 
 var builder = WebApplication.CreateBuilder(args);
@@ -191,8 +193,27 @@ app.MapGet(api + "/{section}", async (string section, HttpContext context, Accou
         if (section == "session") app.Logger.LogWarning("Workspace session rejected before issuer check at shell binding");
         return Results.StatusCode(403);
     }
-    var response = await QueryAuthAsync(context, upstream + PageQuery(context.Request, section),
-        ticket.Properties?.GetTokenValue("access_token"));
+    var path = upstream + PageQuery(context.Request, section);
+    // Keep search terms out of browser URLs and OIDC return paths. Only forward
+    // the two supported fields to the existing issuer-side user search.
+    var filtered = context.Request.Headers.TryGetValue(userFilterHeader, out var filter);
+    if (filtered)
+    {
+        if (section != "users" || filter.Count != 1 || filter[0] is not { Length: > 0 and <= 3072 } raw)
+            return Results.BadRequest();
+        var terms = QueryHelpers.ParseQuery(raw);
+        if (terms.Count == 0) return Results.BadRequest();
+        foreach (var (name, values) in terms)
+        {
+            if (values.Count != 1 || values[0] is not { } value) return Results.BadRequest();
+            if (name == "query" && value.Length <= 254 && !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl))
+                path = QueryHelpers.AddQueryString(path, name, value.Trim());
+            else if (name == "status" && value is "Active" or "Frozen" or "Deleted")
+                path = QueryHelpers.AddQueryString(path, name, value);
+            else return Results.BadRequest();
+        }
+    }
+    var response = await QueryAuthAsync(context, path, ticket.Properties?.GetTokenValue("access_token"));
     if (section == "session" && response.Status is StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden)
     {
         // A fixed-lifetime store ignores renewals. Retaining this handle would discard
@@ -208,6 +229,7 @@ app.MapGet(api + "/{section}", async (string section, HttpContext context, Accou
         if (section == "session") app.Logger.LogWarning("Workspace session rejected after issuer check at shell binding");
         return Results.StatusCode(403);
     }
+    if (filtered) context.Response.Headers[userFilterHeader] = "applied";
     return Results.Bytes(response.Body!, "application/json");
 });
 if (settings.ActionChannelSecret is not null)
