@@ -1061,6 +1061,16 @@ async function identityAdmin(users = '/admin/identity/users') {
       if (selfCloud) {
         const label = adding ? '核对授予本人云控制台角色' : '核对撤销本人云控制台角色';
         await rendered(label);
+        if (process.env.CLOUD_BROWSER_CASE === 'original') {
+          // The filtered row is a different account. Neither role action may inherit that row.
+          await fill('input[type=search]', 'browser-role-target@example.test');
+          await clickLabel('查询');
+          await waitFor(() => evaluate(`document.querySelectorAll('tbody tr').length === 1 &&
+            document.querySelector('tbody').innerText.includes('browser-role-target@example.test')`),
+          'only the other user is visible');
+          assert.equal(await evaluate("document.querySelector('tbody button') === null"), true);
+          assert.equal(await evaluate("location.search"), '');
+        }
         assert.equal(await evaluate("document.body.innerText.includes('变更角色')"), false);
         assert.equal(await evaluate("fetch('/admin/api/identity/actions/user-roles', {method:'POST'}).then(r => r.status)"), 404);
         await clickLabel(label);

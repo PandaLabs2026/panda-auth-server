@@ -1156,6 +1156,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     {
                         Assert.Equal(2, completed.Length);
                         Assert.All(completed, line => Assert.EndsWith(" 200", line));
+                        // The directory showed only the other user for both confirmations.
+                        Assert.False(await db.UserRoles.AnyAsync(row => row.UserId == candidate));
+                        Assert.False(await db.AdminAuditLogs.AnyAsync(row => row.TargetId == candidate &&
+                            row.Action == AdminAuditAction.UserUpdateRoles));
+                        Assert.False(await db.SecurityEvents.AnyAsync(row => row.UserId == candidate &&
+                            row.EventType == "user.roles_changed"));
                     }
                     else if (cloudCase is "replace-admin" or "switch-login" or "during-reentry" or "regrant")
                     {
