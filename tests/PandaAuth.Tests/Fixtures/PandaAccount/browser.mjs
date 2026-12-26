@@ -1187,6 +1187,42 @@ async function identityAdmin(users = '/admin/identity/users') {
   assert.equal(await evaluate('location.hash'), '');
   assert.match(await evaluate('document.querySelector("main code")?.textContent ?? document.querySelector("code").textContent'), /^[a-f\d-]{36}$/i);
 
+  if (single && process.env.MIGRATION_LOGOUT_ORDER === '1') {
+    await evaluate(`(async () => {
+      const s = await fetch('/admin/api/session').then(r => r.json());
+      window.pendingExit = fetch('/admin/logout', { method: 'POST', redirect: 'manual',
+        body: new URLSearchParams({ [s.csrfName]: s.csrfToken }) })
+        .then(async r => [r.status, (await r.text()).includes('退出尚未完成')]);
+    })()`);
+    await waitFor(() => evaluate("fetch('/admin/api/session').then(r => r.status === 401)"), 'local logout before issuer reply');
+    assert.deepEqual(await evaluate('window.pendingExit'), [503, true]);
+    assert.equal(await evaluate("fetch('/admin/api/identity/users').then(r => r.status)"), 401);
+    for (const path of ['/admin/challenge', '/admin/login?signedOut=1', '/admin/callback/pandaauth']) {
+      assert.equal(await evaluate(`fetch('${path}', { redirect: 'manual' }).then(r => r.status)`), 503, path);
+    }
+    await command('Page.navigate', { url: admin });
+    await rendered('退出尚未完成');
+    const retry = await evaluate("new URLSearchParams(new FormData(document.querySelector('form'))).toString()");
+    const repeat = () => evaluate(`fetch('/admin/logout', { method: 'POST', redirect: 'manual',
+      body: new URLSearchParams(${JSON.stringify(retry)}) }).then(r => r.status)`);
+    assert.equal(await repeat(), 503, 'issuer committed but acknowledgement lost');
+    assert.equal(await evaluate("fetch('/admin/api/session').then(r => r.status)"), 401);
+    assert.equal(await evaluate("fetch('/admin/login?signedOut=1').then(r => r.status)"), 503);
+    await evaluate("document.querySelector('form').submit()");
+    await rendered('已退出管理台');
+    await command('Page.navigate', { url: admin });
+    await waitFor(() => evaluate("location.pathname === '/login'"), 'issuer login after revocation');
+    await login(operatorLogin, password);
+    await visible('input[name=Code]');
+    // Advance the fixture clock so this new login cannot reuse the migration TOTP.
+    await fill('input[name=Code]', await evaluate('fetch("/__fixture/action-code").then(r => r.json()).then(x => x.code)'));
+    await submit('input[name=Code]');
+    await waitFor(() => evaluate(`location.pathname === ${JSON.stringify(users)}`), 'new admin login');
+    assert.equal(await repeat(), 400, 'stale logout retry must not revoke a new login');
+    assert.equal(await evaluate("fetch('/admin/api/session').then(r => r.status)"), 200);
+    return;
+  }
+
   if (personalFirst || identityGrant) {
     const revoke = identityGrant ? '撤销身份管理' : '撤销业务运营';
     await command('Page.navigate', { url: origin + users });
