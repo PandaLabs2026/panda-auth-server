@@ -100,7 +100,7 @@ internal sealed class SingleAdminRelease(IConfiguration config, TimeProvider clo
                 live.Owner == live.Excluded || live.Operators.ValueKind != JsonValueKind.Object) return null;
             var operators = live.Operators.GetRawText();
             var map = ApplicationGrantAuditCommand.Operators(operators);
-            if (map.Count != 1 || !map.ContainsKey(live.Owner)) return null;
+            if (map.Count != 1 || map.GetValueOrDefault(live.Owner) is not ["read"]) return null;
             failure = Failure.None;
             return new(live.Owner, live.Excluded, pin.RequestDigest,
                 new("aliyun-fleet", ApplicationGrantAuditCommand.Issuer, live.ArtifactSha256, live.ConfigSha256),

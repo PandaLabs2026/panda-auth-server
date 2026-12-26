@@ -5,6 +5,8 @@ extern alias IdentityWorkspace;
 using System.Diagnostics;
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.TestHost;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -161,6 +163,13 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         public Task<SingleAdminBatch?> ReadApprovedAsync(CancellationToken ct) => Task.FromResult(Batch);
     }
 
+    [PostgresTheory]
+    [InlineData("close-shell")]
+    [InlineData("wrong-receipt")]
+    [InlineData("lost-receipt")]
+    public Task SingleAdminReceiptAfterCommit(string outcome) =>
+        RunJointAsync(true, true, identityAdmin: true, migration: true, single: true, publicJourney: outcome);
+
     [PostgresFact]
     public Task SingleAdminMigratesOwnApprovedGrantsThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, migration: true, single: true);
@@ -293,7 +302,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             [$"Auth:ApplicationGrants:Enforce:{ApplicationGrant.IdentityAdmin}"] = independent.ToString(),
             [LoginSessionService.AccountSsoKey] = sharedLogin.ToString(),
             [LoginSessionService.DeviceDetailsKey] = devices.ToString(),
-            [PandaAuthSessionApi.SharedLogoutEnabled] = sharedLogin.ToString(),
+            [PandaAuthSessionApi.SharedLogoutEnabled] = (sharedLogin || single).ToString(),
             ["Auth:EmailLogin:PublicEnabled"] = (emailOnly && !sharedLogin).ToString(),
             ["Auth:EmailLogin:PlatformEnabled"] = (emailOnly && !sharedLogin).ToString(),
             [AuthorizationController.SuppressLegacyNameKey] = emailOnly.ToString(),
@@ -497,7 +506,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             {
                 services.AddSingleton<IStartupFilter>(new LoopbackPeer());
                 services.ConfigureAll<HttpClientFactoryOptions>(options => options.HttpMessageHandlerBuilderActions.Add(
-                    http => http.AdditionalHandlers.Add(new IdentityBackchannel(authTransport, adminTransport!, journey, rejectedSession))));
+                    http => http.AdditionalHandlers.Add(new IdentityBackchannel(authTransport, adminTransport!, journey, rejectedSession, single ? publicJourney : null))));
                 services.PostConfigure<OpenIdConnectOptions>("AccountIdentityWorkspaceOidc", options =>
                 {
                     options.Backchannel = adminBackchannel;
@@ -773,6 +782,11 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 Assert.All(rows, row => Assert.True(row.UserId == OperatorSubject && row.Enabled && row.Version == 1));
                 Assert.Equal(1, await db.SecurityEvents.CountAsync(e =>
                     e.EventType == "application.migration.completed" && e.ActorUserId == OperatorSubject));
+                var submit = Assert.Single(journey, line =>
+                    line.StartsWith("POST account.pandacloud.cc/admin/api/identity/actions/complete ", StringComparison.Ordinal));
+                Assert.EndsWith(publicJourney is "wrong-receipt" or "lost-receipt" ? " 503" : " 200", submit);
+                Assert.Single(journey, line =>
+                    line.StartsWith("POST loopback:5200/admin-api/hosted-actions/redeem 200 ", StringComparison.Ordinal));
                 return;
             }
             if (withdrawn is not null)
@@ -989,6 +1003,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 },
             },
         };
+        process.StartInfo.Environment["MIGRATION_EXPECT_UNKNOWN"] = single && publicJourney is ("wrong-receipt" or "lost-receipt") ? "1" : null;
         Assert.True(process.Start());
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
@@ -1059,6 +1074,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     {
         private string? current;
         private string? rejected;
+        internal volatile bool ShellClosed;
 
         internal void RejectCurrent() => rejected = current ?? throw new InvalidOperationException("No workspace session");
         internal bool Denies(string? token)
@@ -1069,13 +1085,15 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     }
 
     private sealed class IdentityBackchannel(HttpMessageInvoker auth, HttpMessageInvoker admin, ConcurrentQueue<string> journey,
-        RejectedSession rejectedSession)
+        RejectedSession rejectedSession, string? outcome)
         : DelegatingHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (request.RequestUri is not { IsLoopback: true } uri)
                 throw new InvalidOperationException("Unexpected identity fixture origin.");
+            if (rejectedSession.ShellClosed && uri.Port == 5212 && uri.AbsolutePath == "/internal/admin/shell-session")
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
             if (uri.Port == 5200 && uri.AbsolutePath == PandaAuthAdminApi.Session &&
                 rejectedSession.Denies(request.Headers.Authorization?.Parameter))
                 return new HttpResponseMessage(HttpStatusCode.Unauthorized);
@@ -1088,6 +1106,24 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             var started = Stopwatch.GetTimestamp();
             var response = await backend.SendAsync(request, cancellationToken);
             journey.Enqueue($"{request.Method} loopback:{uri.Port}{uri.AbsolutePath} {(int)response.StatusCode} ({Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms)");
+            if (outcome is not null && uri.Port == 5200 && uri.AbsolutePath == "/admin-api/hosted-actions/redeem" &&
+                response.StatusCode == HttpStatusCode.OK)
+            {
+                // The issuer has already committed. Only the return trip is affected.
+                if (outcome == "close-shell") rejectedSession.ShellClosed = true;
+                if (outcome == "lost-receipt")
+                {
+                    response.Dispose();
+                    throw new HttpRequestException("Migration response lost");
+                }
+                if (outcome == "wrong-receipt")
+                {
+                    var receipt = await response.Content.ReadFromJsonAsync<JsonObject>(cancellationToken);
+                    receipt!["actionId"] = Guid.NewGuid();
+                    response.Content.Dispose();
+                    response.Content = JsonContent.Create(receipt);
+                }
+            }
             return response;
         }
     }
