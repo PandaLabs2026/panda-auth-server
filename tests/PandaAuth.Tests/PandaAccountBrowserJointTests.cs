@@ -178,6 +178,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task SingleAdminLogoutWaitsForIssuerWithoutRepeatingMigration() =>
         RunJointAsync(true, true, identityAdmin: true, migration: true, single: true, publicJourney: "logout-order");
 
+    [PostgresTheory]
+    [InlineData("replace-admin")]
+    [InlineData("switch-login")]
+    public Task SingleAdminReentryBeforeSubmitRejectsOriginalConfirmation(string reentry) =>
+        RunJointAsync(true, true, identityAdmin: true, migration: true, single: true, publicJourney: reentry);
+
     [PostgresFact]
     public Task LegacyOperatorMigratesOnlyApprovedGrantThroughAccount() =>
         RunJointAsync(unified: true, emailOnly: true, identityAdmin: true, migration: true);
@@ -431,6 +437,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             InnerHandler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false },
         });
         var logoutOrder = single && publicJourney == "logout-order";
+        var reentry = single && publicJourney is "replace-admin" or "switch-login";
+        var sharedLogout = independent || logoutOrder || reentry;
         var logoutCalls = 0;
         var localRefusal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         async Task<HttpResponseMessage> LogoutAsync(HttpRequestMessage request, CancellationToken ct)
@@ -456,8 +464,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         {
             builder.UseEnvironment(Environments.Development).UseContentRoot(Required("PANDA_ACCOUNT_ADMIN_ROOT"));
             builder.UseSetting("Admin:RequireApplicationGrants", independent.ToString());
-            builder.UseSetting("Admin:SharedLogoutEnabled", (independent || logoutOrder).ToString());
-            if (independent || logoutOrder) builder.UseSetting("Admin:IdentityWorkspaceInternalOrigin", "http://127.0.0.1:5213/");
+            builder.UseSetting("Admin:SharedLogoutEnabled", sharedLogout.ToString());
+            if (sharedLogout) builder.UseSetting("Admin:IdentityWorkspaceInternalOrigin", "http://127.0.0.1:5213/");
             builder.UseSetting("Admin:PublicOrigin", AccountOrigin);
             builder.UseSetting("Admin:OperationsOrigin", billing.AbsoluteUri);
             builder.UseSetting("Admin:OperationsToken", isolatedOnly ? new string('f', 64) : Required("ACCOUNT_TEST_OPERATIONS_TOKEN"));
@@ -775,6 +783,18 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             await using var db = auth.Context();
             if (single)
             {
+                if (reentry)
+                {
+                    var rejected = Assert.Single(journey, line =>
+                        line.StartsWith("POST account.pandacloud.cc/admin/api/identity/actions/complete ", StringComparison.Ordinal));
+                    Assert.Contains(rejected.Split(' ')[^1], new[] { "401", "403", "409" });
+                    Assert.DoesNotContain(journey, line =>
+                        line.StartsWith("POST loopback:5200/admin-api/hosted-actions/redeem 200 ", StringComparison.Ordinal));
+                    Assert.False(await db.ApplicationGrants.AnyAsync());
+                    Assert.False(await db.SecurityEvents.AnyAsync(e =>
+                        e.EventType == "application.migration.completed" || e.EventType == "application.granted"));
+                    return;
+                }
                 if (logoutOrder)
                 {
                     Assert.True(localRefusal.Task.IsCompletedSuccessfully);
@@ -1021,6 +1041,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         };
         process.StartInfo.Environment["MIGRATION_EXPECT_UNKNOWN"] = single && publicJourney is ("wrong-receipt" or "lost-receipt") ? "1" : null;
         process.StartInfo.Environment["MIGRATION_LOGOUT_ORDER"] = single && publicJourney == "logout-order" ? "1" : null;
+        process.StartInfo.Environment["MIGRATION_REENTRY"] = single && publicJourney is "replace-admin" or "switch-login" ? publicJourney : null;
         Assert.True(process.Start());
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
