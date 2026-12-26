@@ -549,7 +549,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             });
         });
         var shellProcess = separate ? new CloudProcess(false,
-            new RouteAuthBackchannel(authTransport, billing, cleanup: () => cleanupTransport)) : null;
+            new RouteAuthBackchannel(authTransport, billing)) : null;
         using var adminTransport = hostedSecurity || oasisLogin || devices ? null :
             new HttpMessageInvoker(shellProcess is null ? admin.Server.CreateHandler() : shellProcess);
         using var workspaceKeys = new FixtureDirectory();
@@ -611,6 +611,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         using var identityTransport = identityProcess is not null ? new HttpMessageInvoker(identityProcess) :
             workspace is null ? null : new HttpMessageInvoker(workspace.Server.CreateHandler());
         cleanupTransport = identityTransport;
+        await using var cleanupRelay = shellProcess?.StartCleanup(identityTransport!);
         if (publicJourney == "pending-user")
         {
             const string actionsPrefix = "/admin/api/identity/actions/";
