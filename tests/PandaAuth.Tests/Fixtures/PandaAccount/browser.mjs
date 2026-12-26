@@ -1189,6 +1189,8 @@ async function identityAdmin(users = '/admin/identity/users') {
       if (!selfCloud) assert.equal(await evaluate(`${target}.innerText.includes('无授权')`), true);
     }
     if (selfCloud) {
+      // Keep the signed-in Cloud directory mounted through logout in another tab.
+      await openLogoutTab();
       await command("Page.navigate", { url: personal });
       await personalReady();
       assert.equal(network.filter(x => x.startsWith("POST " + origin + "/login")).length, 3);
@@ -1206,6 +1208,14 @@ async function identityAdmin(users = '/admin/identity/users') {
 
       for (const path of ['/admin/api/session','/admin/api/identity/users','/me/api/session'])
         assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 401, path);
+      activeTab = undefined;
+      assert.equal(await evaluate('location.pathname'), users);
+      if (await evaluate('document.visibilityState === "hidden"')) await command('Page.bringToFront');
+      else await evaluate('window.dispatchEvent(new Event("focus"))');
+      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
+        location.pathname === '/login' && !!document.querySelector('form[action^="/login?flow="] input[name=Password]')`),
+        'Cloud directory requires sign-in on resume after logout');
+      assert.equal(await evaluate("!!document.querySelector('tbody tr, [aria-label=本人的云控制台角色]')"), false);
       await command('Page.navigate', { url: personal });
       await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
         location.pathname === '/login' && !!document.querySelector('input[name=Password]')`),
