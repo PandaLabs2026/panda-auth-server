@@ -154,6 +154,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     [InlineData("during-reentry")]
     [InlineData("new-login")]
     [InlineData("regrant")]
+    [InlineData("wrong-receipt")]
     [InlineData("lost-receipt")]
     [InlineData("replace-admin")]
     [InlineData("switch-login")]

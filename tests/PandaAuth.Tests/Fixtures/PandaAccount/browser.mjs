@@ -628,12 +628,12 @@ async function deviceSessions() {
   assert.equal(await evaluate('fetch("/me/api/devices").then(r => r.status)'), 401);
 }
 
-async function signOutFromMenu(account) {
+async function signOutFromMenu(account, profile = 'https://account.pandacloud.cc/me/profile') {
   const trigger = account ? 'button.account-avatar' : '[data-slot="sidebar-footer"] button';
   await visible(trigger);
   await evaluate(`document.querySelector(${JSON.stringify(trigger)})
     .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
-  if (!account) await visible('a[href="https://account.pandacloud.cc/me/profile"][target="_blank"]');
+  if (!account) await visible(`a[href="${profile}"][target="_blank"]`);
   await waitFor(() => evaluate(`(() => {
     const logout = [...document.querySelectorAll('[role="menuitem"]')].find(item =>
       /退出登录|log out|sign out/i.test(item.textContent));
@@ -1195,13 +1195,14 @@ async function identityAdmin(users = '/admin/identity/users') {
       assert.equal(network.some(x => x.startsWith("POST " + issuer + "/account/login")), false);
       for (const path of ["/admin/api/session", "/admin/api/identity/users", "/me/api/session"])
         assert.equal(await evaluate(`fetch("${path}").then(r => r.status)`), 200, path);
-      await evaluate(`(async () => {
-        const session = await fetch('/admin/api/session').then(r => r.json());
-        const form = document.createElement('form'); form.method = 'post'; form.action = '/admin/logout';
-        const input = document.createElement('input'); input.type = 'hidden'; input.name = session.csrfName; input.value = session.csrfToken;
-        form.append(input); document.body.append(form); form.submit();
-      })()`);
-      await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/admin/login'`), 'shared logout return');
+      // Return to the Cloud directory after the personal-center check. Use
+      // the real Admin menu and require an acknowledged exit on this origin.
+      await command('Page.navigate', { url: origin + users });
+      await rendered('核对授予本人云控制台角色');
+      await signOutFromMenu(false, '/me');
+      await rendered('已退出管理台');
+      assert.equal(await evaluate('location.origin + location.pathname'), origin + '/admin/login');
+      assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/admin/logout ')).length, 1);
 
       for (const path of ['/admin/api/session','/admin/api/identity/users','/me/api/session'])
         assert.equal(await evaluate(`fetch('${path}').then(r => r.status)`), 401, path);
@@ -1378,6 +1379,13 @@ async function identityAdmin(users = '/admin/identity/users') {
     await personalReady();
     await logoutPublic();
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`), 'Me logout return');
+  } else if (identityGrant) {
+    await command('Page.navigate', { url: origin + users });
+    await rendered('browser-role-target@example.test');
+    await signOutFromMenu(false, '/me');
+    await rendered('已退出管理台');
+    assert.equal(await evaluate('location.pathname'), '/admin/login');
+    assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/admin/logout ')).length, 1);
   } else {
     await evaluate(`(async () => {
       const session = await fetch('/admin/api/session').then(r => r.json());
