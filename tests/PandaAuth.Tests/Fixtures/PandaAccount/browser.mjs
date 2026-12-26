@@ -20,7 +20,7 @@ const selfCloud = journeyMode === 'self-cloud';
 const publicRoles = selfCloud || inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
 const orderRead = ['orders-identity', 'orders-business'].includes(journeyMode);
 const dualAdmission = orderRead || ['dual-identity', 'dual-business'].includes(journeyMode);
-const identityJourney = dualAdmission || publicRoles || ['pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
+const identityJourney = dualAdmission || publicRoles || ['user-search', 'pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
 const registrationPassword = 'Fixture!BrowserAccount1234';
@@ -920,6 +920,30 @@ async function identityAdmin(users = '/admin/identity/users') {
     })()`), 'new workspace after step-up');
     const current = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(s => s.sessionStamp)");
     assert(current && previous && current !== previous, 'expected a new shell session');
+  }
+  if (journeyMode === 'user-search') {
+    const usersApi = '/admin/api/identity/users';
+    const read = (filter, path = usersApi) => evaluate(`fetch(${JSON.stringify(path)}, {
+      headers: { 'X-Panda-User-Filter': ${JSON.stringify(filter)} }
+    }).then(async r => r.ok ? [r.status, r.headers.get('X-Panda-User-Filter'), (await r.json()).total] : [r.status])`);
+    const name = new URLSearchParams({ query: '张+用户 & 测试', status: 'Active' }).toString();
+    assert.deepEqual(await read(name), [200, 'applied', 1]);
+    assert.deepEqual(await read(name, usersApi + '?page=2'), [200, 'applied', 1]);
+    assert.deepEqual(await read('query=BROWSER-ROLE-TARGET%40example.test'), [200, 'applied', 1]);
+    assert.deepEqual(await read('status=Frozen'), [200, 'applied', 0]);
+    for (const invalid of ['status=invalid', 'query=a&query=b', 'pageSize=1', 'query=%0A', 'query=' + 'a'.repeat(255)])
+      assert.deepEqual(await read(invalid), [400]);
+    assert.deepEqual(await read(name, '/admin/api/identity/roles'), [400]);
+    await fill('input[type=search]', platformSubject);
+    await clickLabel('查询');
+    await waitFor(() => evaluate("document.querySelectorAll('tbody tr').length === 1 && document.querySelector('tbody').innerText.includes('security-admin@example.test')"), 'exact user ID');
+    await fill('input[type=search]', '张+用户 & 测试');
+    await clickLabel('查询');
+    await rendered('browser-role-target@example.test');
+    assert.equal(await evaluate("document.querySelectorAll('tbody tr').length"), 1);
+    await clickLabel('清除筛选');
+    await waitFor(() => evaluate("document.querySelectorAll('tbody tr').length > 1"), 'unfiltered users');
+    return;
   }
   if (journeyMode === 'pending-user') {
     await rendered("新建账号");
