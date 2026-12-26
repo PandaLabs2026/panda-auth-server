@@ -1146,6 +1146,22 @@ namespace PandaAuth.Server.Migrations
                         });
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.PublicAccountTimeZone", b =>
+                {
+                    b.Property<string>("UserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("character varying(450)");
+
+                    b.Property<string>("TimeZoneId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.HasKey("UserId");
+
+                    b.ToTable("panda_public_account_time_zones", (string)null);
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.PublicRegistrationChallenge", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1615,6 +1631,15 @@ namespace PandaAuth.Server.Migrations
                     b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
                         .WithOne()
                         .HasForeignKey("PandaAuth.Server.Domain.PublicAccountPreferences", "UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.PublicAccountTimeZone", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.PandaUser", null)
+                        .WithOne()
+                        .HasForeignKey("PandaAuth.Server.Domain.PublicAccountTimeZone", "UserId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
