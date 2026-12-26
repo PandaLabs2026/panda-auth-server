@@ -20,7 +20,7 @@ const selfCloud = journeyMode === 'self-cloud';
 const publicRoles = selfCloud || inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
 const orderRead = ['orders-identity', 'orders-business'].includes(journeyMode);
 const dualAdmission = orderRead || ['dual-identity', 'dual-business'].includes(journeyMode);
-const identityJourney = dualAdmission || publicRoles || ['pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
+const identityJourney = dualAdmission || publicRoles || ['user-search', 'pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
 const registrationPassword = 'Fixture!BrowserAccount1234';
@@ -627,12 +627,12 @@ async function deviceSessions() {
   assert.equal(await evaluate('fetch("/me/api/devices").then(r => r.status)'), 401);
 }
 
-async function signOutFromMenu(account) {
+async function signOutFromMenu(account, profile = 'https://account.pandacloud.cc/me/profile') {
   const trigger = account ? 'button.account-avatar' : '[data-slot="sidebar-footer"] button';
   await visible(trigger);
   await evaluate(`document.querySelector(${JSON.stringify(trigger)})
     .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
-  if (!account) await visible('a[href="https://account.pandacloud.cc/me/profile"][target="_blank"]');
+  if (!account) await visible(`a[href="${profile}"][target="_blank"]`);
   await waitFor(() => evaluate(`(() => {
     const logout = [...document.querySelectorAll('[role="menuitem"]')].find(item =>
       /退出登录|log out|sign out/i.test(item.textContent));
@@ -921,6 +921,30 @@ async function identityAdmin(users = '/admin/identity/users') {
     const current = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(s => s.sessionStamp)");
     assert(current && previous && current !== previous, 'expected a new shell session');
   }
+  if (journeyMode === 'user-search') {
+    const usersApi = '/admin/api/identity/users';
+    const read = (filter, path = usersApi) => evaluate(`fetch(${JSON.stringify(path)}, {
+      headers: { 'X-Panda-User-Filter': ${JSON.stringify(filter)} }
+    }).then(async r => r.ok ? [r.status, r.headers.get('X-Panda-User-Filter'), (await r.json()).total] : [r.status])`);
+    const name = new URLSearchParams({ query: '张+用户 & 测试', status: 'Active' }).toString();
+    assert.deepEqual(await read(name), [200, 'applied', 1]);
+    assert.deepEqual(await read(name, usersApi + '?page=2'), [200, 'applied', 1]);
+    assert.deepEqual(await read('query=BROWSER-ROLE-TARGET%40example.test'), [200, 'applied', 1]);
+    assert.deepEqual(await read('status=Frozen'), [200, 'applied', 0]);
+    for (const invalid of ['status=invalid', 'query=a&query=b', 'pageSize=1', 'query=%0A', 'query=' + 'a'.repeat(255)])
+      assert.deepEqual(await read(invalid), [400]);
+    assert.deepEqual(await read(name, '/admin/api/identity/roles'), [400]);
+    await fill('input[type=search]', platformSubject);
+    await clickLabel('查询');
+    await waitFor(() => evaluate("document.querySelectorAll('tbody tr').length === 1 && document.querySelector('tbody').innerText.includes('security-admin@example.test')"), 'exact user ID');
+    await fill('input[type=search]', '张+用户 & 测试');
+    await clickLabel('查询');
+    await rendered('browser-role-target@example.test');
+    assert.equal(await evaluate("document.querySelectorAll('tbody tr').length"), 1);
+    await clickLabel('清除筛选');
+    await waitFor(() => evaluate("document.querySelectorAll('tbody tr').length > 1"), 'unfiltered users');
+    return;
+  }
   if (journeyMode === 'pending-user') {
     await rendered("新建账号");
     assert.equal(await evaluate("[...document.querySelectorAll('th')].some(cell => cell.textContent.trim() === '操作')"), false);
@@ -1107,6 +1131,16 @@ async function identityAdmin(users = '/admin/identity/users') {
   }
   if (emailOnly) {
     await rendered(grantLabel);
+    if (identityGrant) {
+      const grant = `[...document.querySelectorAll('tbody button')].find(button =>
+        button.textContent.trim() === ${JSON.stringify(grantLabel)})`;
+      await fill('input[type=search]', 'browser-role-target@example.test');
+      await waitFor(() => evaluate(`${grant}?.matches(':disabled')`), 'pause grants on the preceding list');
+      await clickLabel('查询');
+      await waitFor(() => evaluate(`document.querySelectorAll('tbody tr').length === 1 &&
+        document.querySelector('tbody').innerText.includes('browser-role-target@example.test') &&
+        ${grant}?.matches(':enabled')`), 'grant on the filtered user');
+    }
     if (single) {
       // Expire the first bearer after the list loads, before the owner confirms.
       assert.equal(await evaluate("fetch('/__fixture/reject-session').then(r => r.status)"), 204);
@@ -1278,6 +1312,18 @@ async function identityAdmin(users = '/admin/identity/users') {
     await rendered('应用授权已更新。');
     assert.equal(await evaluate('location.hash'), '');
   }
+  // Leave the other application mounted while a second tab signs out.
+  async function openLogoutTab() {
+    const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
+    activeTab = (await command('Target.attachToTarget', { targetId, flatten: true })).sessionId;
+    await command('Network.enable');
+    await command('Page.bringToFront');
+  }
+  if (personalFirst) {
+    await command('Page.navigate', { url: origin + users });
+    await rendered('browser-role-target@example.test');
+    await openLogoutTab();
+  }
   if (emailOnly && !migration) {
     await command('Page.navigate', { url: personal });
     await personalReady();
@@ -1300,8 +1346,18 @@ async function identityAdmin(users = '/admin/identity/users') {
     assert.equal(await complete('/me/security'), '/me/security');
     assert.equal(await cookieCount(), before, 'completed transactions must release temporary cookies');
     await personalReady();
-    await logoutPublic();
+    await signOutFromMenu(true);
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`), 'Me logout return');
+    assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/me/api/logout ')).length, 1);
+  } else if (identityGrant) {
+    await visible('button.account-avatar');
+    await openLogoutTab();
+    await command('Page.navigate', { url: origin + users });
+    await rendered('browser-role-target@example.test');
+    await signOutFromMenu(false, '/me');
+    await rendered('已退出管理台');
+    assert.equal(await evaluate('location.pathname'), '/admin/login');
+    assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/admin/logout ')).length, 1);
   } else {
     await evaluate(`(async () => {
       const session = await fetch('/admin/api/session').then(r => r.json());
@@ -1318,7 +1374,23 @@ async function identityAdmin(users = '/admin/identity/users') {
   assert.equal(await evaluate(`fetch('/admin/api/identity/users').then(r => r.status)`), 401);
   if (emailOnly && !migration) {
     // A cleared BFF cookie alone cannot prove the issuer session was revoked.
-    await command('Page.navigate', { url: personalFirst ? admin : personal });
+    if (personalFirst || identityGrant) {
+      activeTab = undefined;
+      assert.equal(await evaluate('location.pathname'), personalFirst ? users : '/me/security');
+      // Headless Shell keeps both tabs visible. Only simulate the focus
+      // event there. In a full browser, restore the actual background tab.
+      if (await evaluate('document.visibilityState === "hidden"')) await command('Page.bringToFront');
+      else await evaluate('window.dispatchEvent(new Event("focus"))');
+      if (identityGrant) {
+        // Registration is enabled here. Follow the actual sign-in choice on the public entry page.
+        const signIn = `document.querySelector('a[href^="/me/login?continue=1&"]')`;
+        await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
+          location.pathname === '/me/login' && !!${signIn} && !document.querySelector('button.account-avatar')`),
+          'Me shows its public entry after admin logout');
+        assert.equal(await evaluate(`new URL(${signIn}.href).searchParams.get('returnUrl')`), '/me/security');
+        await evaluate(`${signIn}.click()`);
+      }
+    } else await command('Page.navigate', { url: personal });
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} &&
       location.pathname === '/login' && !!document.querySelector('form[action^="/login?flow="] input[name=Password]')`),
       'explicit sign-in after shared logout');
