@@ -14,23 +14,30 @@ public static class CloudControlRegistrationCommand
     public const string Audit = ConsoleArgument + "-audit";
     public const string Apply = ConsoleArgument + "-batch";
     public const string Recover = ConsoleArgument + "-recover";
+    private const string Health = "--register-cloud-control-console-executor-health";
+    private const string HealthAudit = Health + "-audit";
+    private const string HealthApply = Health + "-batch";
+    private const string HealthRecover = Health + "-recover";
     public static bool IsRequested(string[] args)=>args.Any(value=>value.StartsWith("--register-cloud-control",StringComparison.Ordinal));
     public static async Task<int> RunAsync(string[] args,IConfiguration configuration,IHostEnvironment environment,TextWriter output)
     {
-        var audit = args is [Audit];
+        var audit = args is [Audit or HealthAudit];
+        var health = args is [HealthAudit or HealthApply or HealthRecover];
         var consoleOnly = args is [ConsoleArgument or Audit or Apply or Recover];
-        if(!consoleOnly && args is not [Argument])
+        if(!consoleOnly && !health && args is not [Argument])
         {OperationalCommand.Write(output,new ConfigurationReport(1,false,[new("command","command_invalid")]));return 2;}
         try
         {
             var options=configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>()??new();
             if(options.Issuer!=CloudConfigScopes.Issuer || !audit && (!options.CloudControl.Enabled
-                || options.CloudControl.ConsoleReadAndCheckOnly!=consoleOnly))
+                || options.CloudControl.ConsoleReadAndCheckOnly!=consoleOnly
+                || options.CloudControl.ConsoleExecutorHealthOnly!=health))
             {OperationalCommand.Write(output,new ConfigurationReport(1,false,[new("Auth:CloudControl","cloud_control_registration_closed")]));return 2;}
             if (audit)
             {
                 options.CloudControl.Enabled = true;
-                options.CloudControl.ConsoleReadAndCheckOnly = true;
+                options.CloudControl.ConsoleReadAndCheckOnly = consoleOnly;
+                options.CloudControl.ConsoleExecutorHealthOnly = health;
             }
             else
             {
@@ -46,7 +53,8 @@ public static class CloudControlRegistrationCommand
             await using var lease=audit ? null : await DatabaseLease.AcquireAsync(connection);
             if(!audit && (await scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>().Database.GetPendingMigrationsAsync()).Any())
                 throw new InvalidOperationException("CLOUD_CONTROL_SCHEMA_NOT_READY");
-            var batch = args is [Apply or Recover] ? ConsoleBatch.Open(configuration, args[0] == Recover) : null;
+            var batch = args is [Apply or Recover or HealthApply or HealthRecover]
+                ? ConsoleBatch.Open(configuration, args[0] is Recover or HealthRecover) : null;
             var counts = await CloudControlRegistration.ApplyOnlyAsync(scope.ServiceProvider,options,audit,batch);
             if (audit || batch != null)
             {
