@@ -627,12 +627,12 @@ async function deviceSessions() {
   assert.equal(await evaluate('fetch("/me/api/devices").then(r => r.status)'), 401);
 }
 
-async function signOutFromMenu(account) {
+async function signOutFromMenu(account, profile = 'https://account.pandacloud.cc/me/profile') {
   const trigger = account ? 'button.account-avatar' : '[data-slot="sidebar-footer"] button';
   await visible(trigger);
   await evaluate(`document.querySelector(${JSON.stringify(trigger)})
     .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
-  if (!account) await visible('a[href="https://account.pandacloud.cc/me/profile"][target="_blank"]');
+  if (!account) await visible(`a[href="${profile}"][target="_blank"]`);
   await waitFor(() => evaluate(`(() => {
     const logout = [...document.querySelectorAll('[role="menuitem"]')].find(item =>
       /退出登录|log out|sign out/i.test(item.textContent));
@@ -1326,6 +1326,13 @@ async function identityAdmin(users = '/admin/identity/users') {
     await personalReady();
     await logoutPublic();
     await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === '/me/signed-out'`), 'Me logout return');
+  } else if (identityGrant) {
+    await command('Page.navigate', { url: origin + users });
+    await rendered('browser-role-target@example.test');
+    await signOutFromMenu(false, '/me');
+    await rendered('已退出管理台');
+    assert.equal(await evaluate('location.pathname'), '/admin/login');
+    assert.equal(network.filter(x => x.startsWith('POST ' + origin + '/admin/logout ')).length, 1);
   } else {
     await evaluate(`(async () => {
       const session = await fetch('/admin/api/session').then(r => r.json());
