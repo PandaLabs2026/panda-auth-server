@@ -77,6 +77,36 @@ public sealed class SelfProfileService(PandaAuthDbContext db, SecurityEventWrite
         return result;
     }
 
+    internal async Task<string?> ReadTimeZoneAsync(string actorId, CancellationToken ct)
+    {
+        var result = await (
+            from user in db.Users.AsNoTracking()
+            where user.Id == actorId && user.Status == UserStatus.Active && user.Audience == AccountAudience.Public
+            join zone in db.PublicAccountTimeZones.AsNoTracking() on user.Id equals zone.UserId into zones
+            from zone in zones.DefaultIfEmpty()
+            select new { TimeZone = zone == null ? null : zone.TimeZoneId }
+        ).SingleOrDefaultAsync(ct);
+        if (result is null) throw Denied();
+        return result.TimeZone;
+    }
+
+    internal async Task WriteTimeZoneAsync(string actorId, string? zone, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (await LockActorAsync(actorId, ct) != AccountAudience.Public) throw Denied();
+        var existing = await db.PublicAccountTimeZones.SingleOrDefaultAsync(row => row.UserId == actorId, ct);
+        if (zone is null)
+        {
+            if (existing is not null) db.PublicAccountTimeZones.Remove(existing);
+        }
+        else if (existing is null)
+            db.PublicAccountTimeZones.Add(new PublicAccountTimeZone { UserId = actorId, TimeZoneId = zone });
+        else
+            existing.TimeZoneId = zone;
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+    }
+
     internal async Task<string?> ReadLanguageAsync(string actorId, CancellationToken ct)
     {
         var result = await (

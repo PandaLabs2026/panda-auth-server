@@ -14,6 +14,66 @@ namespace PandaAuth.Tests;
 
 public sealed class SelfProfileServiceTests
 {
+    [Theory]
+    [InlineData("Asia/Shanghai")]
+    [InlineData("America/New_York")]
+    [InlineData("UTC")]
+    [InlineData(null)]
+    public void Time_zone_accepts_region_utc_or_explicit_device_default(string? zone)
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(new ProfileTimeZoneDto(zone));
+        Assert.Equal(zone, SelfProfileInput.ParseTimeZone(json));
+    }
+
+    [Theory]
+    [InlineData("{}", 400)]
+    [InlineData("null", 400)]
+    [InlineData("{\"timeZone\":123}", 400)]
+    [InlineData("{\"timeZone\":null,\"userId\":\"other\"}", 400)]
+    [InlineData("{\"timeZone\":null,\"timeZone\":\"UTC\"}", 400)]
+    [InlineData("{\"timeZone\":\"\"}", 422)]
+    [InlineData("{\"timeZone\":\"PST\"}", 422)]
+    [InlineData("{\"timeZone\":\"+08:00\"}", 422)]
+    [InlineData("{\"timeZone\":\"Eastern Standard Time\"}", 422)]
+    [InlineData("{\"timeZone\":\"Invalid/Region\"}", 422)]
+    [InlineData("{\"timeZone\":\"../UTC\"}", 422)]
+    public void Time_zone_rejects_ambiguous_or_unsupported_input(string json, int status)
+    {
+        Assert.Equal(status, Assert.Throws<ProfileInputException>(() => SelfProfileInput.ParseTimeZone(json)).StatusCode);
+    }
+
+    [PostgresFact]
+    public async Task Time_zone_is_private_and_independent_of_language_and_profile()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var first = fixture.Services.CreateAsyncScope();
+        var db = first.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser { Audience = AccountAudience.Public };
+        var other = new PandaUser { Audience = AccountAudience.Public };
+        var platform = new PandaUser { Audience = AccountAudience.Platform };
+        db.Users.AddRange(user, other, platform);
+        await db.SaveChangesAsync();
+        var service = Service(db);
+        Assert.Null(await service.ReadTimeZoneAsync(user.Id, default));
+        await service.WriteTimeZoneAsync(user.Id, "Asia/Shanghai", default);
+        Assert.Null(await service.ReadLanguageAsync(user.Id, default));
+        await using var second = fixture.Services.CreateAsyncScope();
+        var another = Service(second.ServiceProvider.GetRequiredService<PandaAuthDbContext>());
+        Assert.Equal("Asia/Shanghai", await another.ReadTimeZoneAsync(user.Id, default));
+        Assert.Null(await another.ReadTimeZoneAsync(other.Id, default));
+        await another.WriteLanguageAsync(user.Id, "en", default);
+        await another.WriteTimeZoneAsync(user.Id, "America/New_York", default);
+        Assert.Equal("America/New_York", await service.ReadTimeZoneAsync(user.Id, default));
+        await service.WriteTimeZoneAsync(user.Id, null, default);
+        Assert.Null(await another.ReadTimeZoneAsync(user.Id, default));
+        Assert.Equal("en", await another.ReadLanguageAsync(user.Id, default));
+        Assert.Empty(await db.UserProfiles.ToListAsync());
+        Assert.Equal(403, (await Assert.ThrowsAsync<ProfileOperationException>(
+            () => service.WriteTimeZoneAsync(platform.Id, "UTC", default))).StatusCode);
+        Assert.Equal(403, (await Assert.ThrowsAsync<ProfileOperationException>(
+            () => service.ReadTimeZoneAsync(platform.Id, default))).StatusCode);
+    }
+
     private static SelfProfileService Service(PandaAuthDbContext db)
         => new(db, new SecurityEventWriter(db, TimeProvider.System), TimeProvider.System);
 
