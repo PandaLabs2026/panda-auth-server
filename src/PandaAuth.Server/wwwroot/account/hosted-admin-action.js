@@ -46,7 +46,14 @@
         name = (change.enabled ? "授予" : "撤销") + apps[change.applicationKey] + "准入权限";
       }
       document.getElementById("action-name").textContent = name;
-      document.getElementById("action-target").textContent = detail.targetId;
+      const selfCloud = detail.operation === "admin.cloud.self-add" || detail.operation === "admin.cloud.self-remove";
+      if (selfCloud) {
+        if (detail.passwordRequired !== true || typeof detail.actionId !== "string" ||
+            !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(detail.actionId) ||
+            detail.actionId === "00000000-0000-0000-0000-000000000000") throw new Error();
+        document.getElementById("action-target-label").textContent = "操作号";
+      }
+      document.getElementById("action-target").textContent = selfCloud ? detail.actionId : detail.targetId;
       if (detail.operation === "admin.users.update-roles") {
         if (!Array.isArray(detail.roles) || !detail.targetId) throw new Error();
         document.getElementById("action-target-label").textContent = "目标账号 ID";
@@ -66,7 +73,9 @@
         event.preventDefault();
         void confirm(detail.csrf);
       }, { once: true });
-      status.textContent = password.required
+      status.textContent = selfCloud
+        ? "请保存操作号，再输入当前密码和认证器验证码。若未收到结果，请凭此号核对，勿重复提交。"
+        : password.required
         ? "请核对操作和目标，输入当前密码和认证器验证码确认授权。"
         : "请核对操作和目标，输入认证器验证码确认授权。";
       form.hidden = false;

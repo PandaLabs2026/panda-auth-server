@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -124,6 +125,96 @@ public sealed class CloudControlProtocolTests
         }
     }
 
+    [PostgresFact]
+    public async Task ExecutorHealthConsoleGetsOnlyTheFiveScopesOnFleetApi()
+    {
+        await using var fixture = await Fixture.CreateAsync(consoleBrowser:true, consoleOnly:true, registration: async connection =>
+        {
+            var folder = Directory.CreateTempSubdirectory();
+            try
+            {
+                var config = CloudControlRegistrationTests.HealthConfig(connection, folder.FullName);
+                Assert.Equal(0, await CloudControlRegistrationTests.Registration(CloudControlRegistrationTests.Health + "-batch", config));
+            }
+            finally { folder.Delete(true); }
+        });
+        using var browser = fixture.Browser();
+        const string client = FirstPartyClients.CloudConsoleWeb;
+        string[] allowed = ["cloud.resources.read","cloud.health.check","cloud.resources.manage","fleet.platform.operate","fleet.approve"];
+        var token = await fixture.TokenAsync(browser, client, allowed);
+        AssertIdentity(await fixture.InspectAsync(browser, token.Access), client, fixture.Subject, allowed);
+        foreach (var denied in new[] { "fleet.server.manage","fleet.allocate","fleet.apply","fleet.retire","fleet.purge","cloud.resources.summary.read" })
+        {
+            using var response = await browser.GetAsync(Fixture.AuthorizationRequest(client, [denied]));
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Null(response.Headers.Location);
+        }
+    }
+
+    [PostgresFact]
+    public async Task ConsoleHealthPreservesTheInteractiveReaderAcrossRegistrationAndRecovery()
+    {
+        var folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            IConfiguration? config = null;
+            await using var fixture = await Fixture.CreateAsync(consoleBrowser: true, consoleOnly: true,
+                consoleCatalog: true, registration: connection =>
+                {
+                    config = CloudControlRegistrationTests.HealthConfig(connection, folder.FullName);
+                    return Task.CompletedTask;
+                });
+            Assert.NotNull(config);
+            using var browser = fixture.Browser();
+            const string client = FirstPartyClients.CloudConsoleWeb;
+            // Pin the interactive Console requests independently of the server's evolving scope catalog.
+            // The request helper adds openid and profile for both.
+            string[] reader = ["email", "roles", "cloud.config.read", "cloud.config.values.read",
+                "cloud.config.create", "cloud.config.approve", "cloud.config.execute", "platform.application.operator",
+                "cloud.resources.read", "cloud.health.check"];
+            string[] health = [..reader, "cloud.resources.manage", "fleet.platform.operate", "fleet.approve"];
+            Task<int> Register(string suffix) =>
+                CloudControlRegistrationTests.Registration(CloudControlRegistrationTests.Health + suffix, config);
+            async Task<string> Check(string[] scopes)
+            {
+                var token = await fixture.TokenAsync(browser, client, scopes, offlineAccess: false);
+                var result = await fixture.InspectAsync(browser, token.Access);
+                Assert.True(result.GetProperty("active").GetBoolean());
+                Assert.Equal(PandaMadeScopes.CloudIssuer, result.GetProperty("iss").GetString());
+                Assert.InRange(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - result.GetProperty("auth_time").GetInt64(), 0, 120);
+                Assert.Equal(client, result.GetProperty("client_id").GetString());
+                Assert.True(result.GetProperty("sub").GetString() == fixture.Subject);
+                Assert.Equal("human", result.GetProperty("subject_type").GetString());
+                Assert.Equal(new[] { "openid", "profile" }.Concat(scopes).Order(),
+                    result.GetProperty("scope").GetString()!.Split(' ').Order());
+                Assert.Equal(new[] { FirstPartyClients.FleetApi, CloudConfigScopes.Audience,
+                        CloudConfigScopes.IntrospectionClient, FirstPartyClients.OasisAdminOperatorIntrospector }.Order(),
+                    result.GetProperty("aud").EnumerateArray().Select(x => x.GetString()).Order());
+                return token.Access;
+            }
+            async Task RefuseHealth()
+            {
+                using var response = await browser.GetAsync(Fixture.AuthorizationRequest(client, health, offlineAccess: false));
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+                Assert.Null(response.Headers.Location);
+            }
+
+            await Check(reader);
+            await RefuseHealth();
+            Assert.Equal(0, await Register("-batch"));
+            var receipt = await File.ReadAllBytesAsync(Assert.Single(folder.GetFiles()).FullName);
+            config["PANDA_AUTH_CONSOLE_RECEIPT_SHA256"] = Convert.ToHexStringLower(SHA256.HashData(receipt));
+            var issued = await Check(health);
+            Assert.Equal(0, await Register("-recover"));
+            await RefuseHealth();
+            // Registration recovery governs new requests. Account for previously issued tokens separately.
+            await fixture.RevokeAsync(client);
+            Assert.False((await fixture.InspectAsync(browser, issued)).GetProperty("active").GetBoolean());
+            await Check(reader);
+        }
+        finally { folder.Delete(true); }
+    }
+
     private static void AssertIdentity(JsonElement claims,string client,string subject,string[] allowed)
     {
         Assert.True(claims.GetProperty("active").GetBoolean());
@@ -149,13 +240,13 @@ public sealed class CloudControlProtocolTests
         private Fixture(AuthQualityPostgresFixture database,string connection,string subject,bool consoleOnly)
         {this.database=database;Subject=subject;factory=new(connection,consoleOnly);}
         internal static async Task<Fixture> CreateAsync(bool consoleBrowser=false, Func<string,Task>? registration=null,
-            bool consoleOnly=false)
+            bool consoleOnly=false, bool consoleCatalog=false)
         {
             var database=await AuthQualityPostgresFixture.CreateAsync();
             try
             {
                 await using var scope=database.Services.CreateAsyncScope();
-                await CloudControlRegistrationTests.PrepareAsync(scope.ServiceProvider);
+                await CloudControlRegistrationTests.PrepareAsync(scope.ServiceProvider, consoleCatalog);
                 var db=scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();var connection=db.Database.GetConnectionString()!;
                 await CloudControlRegistration.ApplyOnlyAsync(scope.ServiceProvider,new AuthOptions
                     {Issuer=PandaMadeScopes.CloudIssuer,CloudControl=new(){Enabled=true,ConsoleReadAndCheckOnly=consoleOnly}});
@@ -185,14 +276,14 @@ public sealed class CloudControlProtocolTests
         }
         internal HttpClient Browser()=>factory.CreateClient(new WebApplicationFactoryClientOptions
             {BaseAddress=new Uri(PandaMadeScopes.CloudIssuer),AllowAutoRedirect=false,HandleCookies=true});
-        internal static string AuthorizationRequest(string client,IEnumerable<string> scopes,Uri? callback=null)=>
+        internal static string AuthorizationRequest(string client,IEnumerable<string> scopes,Uri? callback=null,bool offlineAccess=true)=>
             "/connect/authorize?client_id="+client+"&redirect_uri="+Uri.EscapeDataString((callback??Callback(client)).AbsoluteUri)+
-            "&response_type=code&scope="+Uri.EscapeDataString("openid profile offline_access "+string.Join(' ',scopes))+
+            "&response_type=code&scope="+Uri.EscapeDataString("openid profile "+(offlineAccess?"offline_access ":"")+string.Join(' ',scopes))+
             "&state=cloud-control-state&nonce=cloud-control-nonce&code_challenge_method=S256&code_challenge="+
             Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(SHA256.HashData(Encoding.ASCII.GetBytes(Verifier)));
-        internal async Task<(string Access,string Refresh,string? Scope)> TokenAsync(HttpClient browser,string client,IEnumerable<string> scopes)
+        internal async Task<(string Access,string Refresh,string? Scope)> TokenAsync(HttpClient browser,string client,IEnumerable<string> scopes,bool offlineAccess=true)
         {
-            var authorize=AuthorizationRequest(client,scopes);
+            var authorize=AuthorizationRequest(client,scopes,offlineAccess:offlineAccess);
             using var redirect=await browser.GetAsync(authorize);
             Assert.Equal(HttpStatusCode.Redirect,redirect.StatusCode);
             var location=redirect.Headers.Location!;
@@ -220,8 +311,9 @@ public sealed class CloudControlProtocolTests
             }));
             Assert.Equal(HttpStatusCode.OK,exchange.StatusCode);
             using var json=JsonDocument.Parse(await exchange.Content.ReadAsStringAsync());
+            if (!offlineAccess) Assert.False(json.RootElement.TryGetProperty("refresh_token", out _));
             return (json.RootElement.GetProperty("access_token").GetString()!,
-                json.RootElement.GetProperty("refresh_token").GetString()!,
+                offlineAccess ? json.RootElement.GetProperty("refresh_token").GetString()! : "",
                 json.RootElement.TryGetProperty("scope",out var scope) ? scope.GetString() : null);
         }
         internal async Task<JsonElement> InspectAsync(HttpClient browser,string token,string clientId="fleet-api")
