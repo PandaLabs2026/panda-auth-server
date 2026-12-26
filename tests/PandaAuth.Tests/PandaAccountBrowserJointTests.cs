@@ -161,44 +161,40 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     private sealed class BrowserRelease : ISingleAdminRelease
     {
         internal SingleAdminBatch? Batch { get; set; }
-        internal Func<CancellationToken, Task>? BeforeApply { get; set; }
+        public Task<SingleAdminBatch?> ReadApprovedAsync(CancellationToken ct) => Task.FromResult(Batch);
+    }
 
+    // Only the migration fixture has an in-memory approval. Use its existing in-transaction
+    // rechecks to observe revocation from a separate connection. This does not serialize logout.
+    private sealed class BrowserSubmitRelease(BrowserRelease approval, PandaAuthDbContext db,
+        SessionRevocationService sessions, Func<string?> login, Func<CancellationToken, Task>? logout,
+        bool afterSave) : ISingleAdminRelease
+    {
         public async Task<SingleAdminBatch?> ReadApprovedAsync(CancellationToken ct)
         {
-            if (BeforeApply is { } revoke)
+            if (logout is not null && (!afterSave || db.ChangeTracker.Entries<ApplicationGrant>().Any()))
             {
-                BeforeApply = null;
-                await revoke(ct);
+                await logout(ct);
+                logout = null;
             }
-            return Batch;
+            if (db.Database.CurrentTransaction is not null &&
+                (login() is not { } sid || await sessions.IsRevokedAsync(PandaAuthSessionApi.SsoPartition, sid, ct)))
+                return null;
+            return await approval.ReadApprovedAsync(ct);
         }
     }
 
-    [PostgresFact]
-    public Task M2BrowserMissingLogin() => BrowserSubmitAsync("missing-login");
-
-    [PostgresFact]
-    public Task M2BrowserOriginal() => BrowserSubmitAsync("original");
-
-    [PostgresFact]
-    public Task M2BrowserMissingShell() => BrowserSubmitAsync("missing-shell");
-
-    [PostgresFact]
-    public Task M2BrowserNewLoginSameOwner() => BrowserSubmitAsync("new-login");
-
-    [PostgresFact]
-    public Task M2BrowserNewShellSameOwner() => BrowserSubmitAsync("new-shell");
-
-    [PostgresFact]
-    public Task M2BrowserWithdrawnApproval() => BrowserSubmitAsync("withdrawn");
-
-    [PostgresFact]
-    public Task M2BrowserRevokedLogin() => BrowserSubmitAsync("revoked");
-
-    [PostgresFact]
-    public Task M2BrowserLogoutDuringApply() => BrowserSubmitAsync("late-logout");
-
-    private Task BrowserSubmitAsync(string scenario) =>
+    [PostgresTheory]
+    [InlineData("original")]
+    [InlineData("missing-login")]
+    [InlineData("missing-shell")]
+    [InlineData("new-login")]
+    [InlineData("new-shell")]
+    [InlineData("withdrawn")]
+    [InlineData("revoked")]
+    [InlineData("late-logout")]
+    [InlineData("after-save")]
+    public Task M2BrowserSubmit(string scenario) =>
         RunJointAsync(true, true, identityAdmin: true, migration: true, single: true, publicJourney: scenario);
 
     [PostgresFact]
@@ -250,6 +246,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var salesDecision = publicJourney is "sales-administrator" or "sales-administrator-decline";
         var release = new BrowserRelease();
         var confirmed = false;
+        string? submittedLogin = null;
+        Func<CancellationToken, Task>? signOut = null;
         // Experiment only. This delegate is local to the current TestServer request.
         // It is not a wire protocol, nor can an incoming header supply a verdict.
         var migrationCheck = single && publicJourney is not null
@@ -287,7 +285,11 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         await using var auth = await SecurityProtocolFixture.CreateAsync(services =>
         {
             if (inline) services.AddSingleton(new ReviewedRole(reader.Id, "reader", "fixture-v1"));
-            if (single) services.AddSingleton<ISingleAdminRelease>(release);
+            if (migrationCheck is not null)
+                services.AddScoped<ISingleAdminRelease>(provider => new BrowserSubmitRelease(release,
+                    provider.GetRequiredService<PandaAuthDbContext>(), provider.GetRequiredService<SessionRevocationService>(),
+                    () => submittedLogin, signOut, publicJourney == "after-save"));
+            else if (single) services.AddSingleton<ISingleAdminRelease>(release);
             services.RemoveAll<IEmailSender>();
             services.AddSingleton<IEmailSender>(mail);
             services.RemoveAll<IPwnedPasswordChecker>();
@@ -643,10 +645,11 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                         if (login.Principal is not { } browser ||
                             tickets.Read(browser, input.Ticket) is not { Operation: MfaOperations.AdminMigrateOwnGrants } action ||
                             action.MigrationDigest != digest || action.ShellSession != input.ShellSession) return false;
-                        if (publicJourney == "late-logout")
-                            release.BeforeApply = async ct =>
+                        submittedLogin = action.LoginSession;
+                        if (publicJourney is "late-logout" or "after-save")
+                            signOut = async ct =>
                             {
-                                // After both checks, inside ApplyAsync, before the grant transaction.
+                                // Independent Auth request between the two checks and commit.
                                 await using var logout = auth.Host.Services.CreateAsyncScope();
                                 var request = CookieRequest(logout, cookies, LoginSessionService.Scheme);
                                 await logout.ServiceProvider.GetRequiredService<LoginSessionService>().SignOutAsync(request);
@@ -787,7 +790,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     context.Request.Headers.Cookie = string.Join("; ", context.Request.Headers.Cookie.ToString()
                         .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                         .Where(pair => issuer
-                            ? !pair.StartsWith("__Host-PandaAccount", StringComparison.Ordinal)
+                            ? !pair.StartsWith("__Host-PandaAccount", StringComparison.Ordinal) &&
+                              !pair.StartsWith("PandaAuth.Me", StringComparison.Ordinal) &&
+                              !pair.StartsWith(".AspNetCore.Correlation", StringComparison.Ordinal) &&
+                              !pair.StartsWith(".AspNetCore.OpenIdConnect", StringComparison.Ordinal)
                             : !pair.StartsWith("PandaAuth.Login", StringComparison.Ordinal) &&
                               !pair.StartsWith("PandaAuth.PublicLogin", StringComparison.Ordinal) &&
                               !pair.StartsWith("PandaAuth.MfaReconfiguration", StringComparison.Ordinal)));
@@ -846,7 +852,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     Assert.Equal(1, await db.SecurityEvents.CountAsync(e => e.EventType == "admin.hosted_action_confirmed"));
                     Assert.Contains($"login cookie {publicJourney != "missing-login"} valid {publicJourney is not ("missing-login" or "revoked")}", journey);
                     Assert.Contains($"shell cookie {publicJourney != "missing-shell"}", journey);
-                    if (publicJourney == "late-logout") Assert.Contains("revocation committed", journey);
+                    if (publicJourney is "late-logout" or "after-save") Assert.Contains("revocation committed", journey);
                     const string submit = "POST account.pandacloud.cc/admin/api/identity/actions/complete ";
                     var result = Assert.Single(journey, line => line.StartsWith(submit, StringComparison.Ordinal));
                     const string redeem = "POST loopback:5200/admin-api/hosted-actions/redeem ";
@@ -856,20 +862,26 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                         e.EventType == "application.granted" || e.EventType == "application.migration.completed").ToListAsync();
                     output.WriteLine($"case={publicJourney} complete={result[submit.Length..]} redeem={string.Join(",", redeemed)} " +
                         $"grants={rows.Count} audit={audit.Count} requests={audit.Select(e => e.CorrelationId).Distinct().Count()}");
-                    if (publicJourney == "original") Assert.Equal(submit + "200", result);
-                    else Assert.Contains(result[submit.Length..], new[] { "401", "403", "409" });
+                    if (publicJourney != "original")
+                    {
+                        Assert.Contains(result[submit.Length..], new[] { "401", "403", "409" });
+                        if (publicJourney is "withdrawn" or "late-logout" or "after-save")
+                            Assert.Equal(["409"], redeemed);
+                        else Assert.Empty(redeemed);
+                        Assert.Empty(rows);
+                        Assert.Empty(audit);
+                        return;
+                    }
+                    Assert.Equal(submit + "200", result);
+                    Assert.Equal(["200"], redeemed);
+                    Assert.Single(audit.Select(e => e.CorrelationId).Distinct());
+                    Assert.Equal(3, audit.Count);
+                    Assert.All(audit, e => Assert.Equal(OperatorSubject, e.ActorUserId));
+                    Assert.Equal(new[] { ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin },
+                        rows.Select(row => row.ApplicationKey).Order(StringComparer.Ordinal));
                 }
-                if (migrationCheck is not null && publicJourney != "original")
-                {
-                    Assert.True(rows.Count == 0, $"Rejected action created {rows.Count} grants");
-                    Assert.False(await db.SecurityEvents.AnyAsync(e =>
-                        e.EventType == "application.migration.completed" || e.EventType == "application.granted"));
-                    return;
-                }
-                Assert.Equal(new[] { ApplicationGrant.AccountAdmin, ApplicationGrant.IdentityAdmin },
-                    rows.Select(row => row.ApplicationKey).Order(StringComparer.Ordinal));
+                Assert.Equal(2, rows.Count);
                 Assert.All(rows, row => Assert.True(row.UserId == OperatorSubject && row.Enabled && row.Version == 1));
-                Assert.Equal(2, await db.SecurityEvents.CountAsync(e => e.EventType == "application.granted" && e.ActorUserId == OperatorSubject));
                 Assert.Equal(1, await db.SecurityEvents.CountAsync(e =>
                     e.EventType == "application.migration.completed" && e.ActorUserId == OperatorSubject));
                 return;

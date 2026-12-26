@@ -1180,6 +1180,7 @@ async function identityAdmin(users = '/admin/identity/users') {
   if (single && process.env.M2_BROWSER_CASE && process.env.M2_BROWSER_CASE !== "original") {
     await waitFor(() => evaluate("location.pathname === '/admin/identity/confirm' && document.querySelector('main [role=alert], main code') !== null"), 'migration result');
     assert.equal(await evaluate("document.querySelector('main code') !== null"), false, 'unexpected successful migration');
+    assert.equal(await evaluate('location.hash'), '');
     return;
   }
   await rendered(emailOnly ? '应用授权已更新。' : '角色变更已提交。');
