@@ -50,7 +50,7 @@ RUN --mount=type=cache,id=panda-auth-server-build-slot,target=/run/build-slot,sh
     && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=45 --error-on=any update \
     && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=45 install -y --no-install-recommends --only-upgrade \
         apt=2.8.4ubuntu0.1 libapt-pkg6.0t64=2.8.4ubuntu0.1 \
-        libc6=2.39-0ubuntu8.13 libc-bin=2.39-0ubuntu8.13 \
+        libc6=2.39-0ubuntu8.14 libc-bin=2.39-0ubuntu8.14 \
         login=1:4.13+dfsg1-4ubuntu3.4 passwd=1:4.13+dfsg1-4ubuntu3.4 \
     && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=45 install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
