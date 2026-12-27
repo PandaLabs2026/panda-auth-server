@@ -559,6 +559,8 @@ static async Task RunServerAsync(string[] args)
     }
 
     builder.Services.AddSingleton(TimeProvider.System);
+    TeamNoticeDelivery.Register(builder.Services, builder.Configuration, builder.Environment.IsDevelopment(),
+        authOptions.Issuer);
     builder.Services.AddScoped<AccountVerificationService>();
     builder.Services.AddScoped<PublicRegistrationService>();
     // login_logs / admin_audit_logs 保留策略：后台按天删除超期审计记录（Auth:Audit:RetentionDays，默认 90 天）。

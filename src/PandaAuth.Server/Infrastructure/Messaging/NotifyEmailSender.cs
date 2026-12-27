@@ -75,24 +75,40 @@ public sealed class NotifyEmailSender : IEmailSender
         SendTemplateAsync(email, "profile-contact-verification", TokenVariables(token), ct,
             $"auth-profile-contact:{deliveryId:N}", privateContact: true);
 
+    internal Task SendTeamNoticeAsync(string email, string kind, Guid deliveryId, string language, CancellationToken ct)
+        => SendTemplateAsync(email, kind switch
+        {
+            "invitation" => "team-invitation",
+            "transferRequested" => "team-transfer-requested",
+            "ownershipChanged" => "team-ownership-changed",
+            _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+        }, null, ct, $"auth-team:{deliveryId:N}", privateContact: true, language: language, verifyReceipt: true);
+
+    private sealed record Acceptance(Guid MessageId, string Status, bool Replayed);
+    private static readonly System.Text.Json.JsonSerializerOptions ReceiptJson = new(System.Text.Json.JsonSerializerDefaults.Web)
+    {
+        AllowDuplicateProperties = false, PropertyNameCaseInsensitive = false, RespectRequiredConstructorParameters = true,
+    };
+
     private Task SendTemplateAsync(
         string email,
         string templateKey,
         IReadOnlyDictionary<string, string>? variables,
-        CancellationToken ct, string? deliveryKey = null, bool privateContact = false)
+        CancellationToken ct, string? deliveryKey = null, bool privateContact = false,
+        string? language = null, bool verifyReceipt = false)
     {
         var payload = new
         {
             tenantId = _options.NotifyTenantId,
             product = "panda-auth",
             templateKey,
-            locale = AccountPageText.PreferredLocale(_context?.HttpContext?.Request),
+            locale = language ?? AccountPageText.PreferredLocale(_context?.HttpContext?.Request),
             to = email,
             variables = variables ?? new Dictionary<string, string>(StringComparer.Ordinal),
             idempotencyKey = deliveryKey ?? BuildIdempotencyKey(email, templateKey, ""),
         };
 
-        return PostAsync("/v1/messages", payload, email, $"template:{templateKey}", ct, privateContact);
+        return PostAsync("/v1/messages", payload, email, $"template:{templateKey}", ct, privateContact, verifyReceipt);
     }
 
     private static Dictionary<string, string> TokenVariables(string token) =>
@@ -114,7 +130,8 @@ public sealed class NotifyEmailSender : IEmailSender
         await PostAsync("/v1/messages/raw", payload, email, subject, ct);
     }
 
-    private async Task PostAsync(string path, object payload, string email, string subjectForLog, CancellationToken ct, bool privateContact = false)
+    private async Task PostAsync(string path, object payload, string email, string subjectForLog, CancellationToken ct,
+        bool privateContact = false, bool verifyReceipt = false)
     {
         Exception? lastError = null;
         foreach (var baseUrl in _urls)
@@ -159,6 +176,13 @@ public sealed class NotifyEmailSender : IEmailSender
                         (int)response.StatusCode);
                     throw new InvalidOperationException($"Notify API returned {(int)response.StatusCode}.");
                 }
+
+                if (verifyReceipt && (response.StatusCode != HttpStatusCode.Accepted ||
+                    response.Content.Headers.ContentType?.MediaType != "application/json" ||
+                    await response.Content.ReadFromJsonAsync<Acceptance>(ReceiptJson, ct) is not { } accepted ||
+                    accepted.MessageId == Guid.Empty ||
+                    accepted.Status is not ("pending" or "leased" or "retrying" or "delivered" or "unknown")))
+                    throw new InvalidOperationException("Notify acceptance is unconfirmed.");
             }
 
             _logger.LogInformation("Notify transactional delivery accepted email={Email} subject={Subject}", privateContact ? "[profile-contact]" : MaskEmail(email), subjectForLog);
