@@ -12,7 +12,8 @@ const registerSecurity = journeyMode === 'public-rotation-lost' || journeyMode =
 const recoveryPeer = ['recovery-peer', 'rotation-peer'].includes(journeyMode);
 const salesDecision = ['sales-administrator', 'sales-administrator-decline'].includes(journeyMode);
 const hostedSecurity = recoveryPeer || registerSecurity || journeyMode === 'hosted-security' || salesDecision;
-const productJourney = ['exit-account', 'exit-oasis', 'exit-bamboo'].includes(journeyMode);
+const entryJourney = journeyMode.startsWith('bamboo-');
+const productJourney = entryJourney || ['exit-account', 'exit-oasis', 'exit-bamboo'].includes(journeyMode);
 const deviceJourney = ['devices', 'devices-menu', 'devices-sign-out', 'devices-second', 'devices-middle', 'devices-all'].includes(journeyMode);
 const chinese = journeyMode === 'public-security-zh';
 const inlineRoles = ['roles-inline', 'roles-expired', 'roles-defer'].includes(journeyMode);
@@ -230,7 +231,7 @@ try {
       network.push(item.params.errorText);
   });
   await command('Network.enable');
-  if (hostedSecurity) await command('Page.enable');
+  if (hostedSecurity || entryJourney) await command('Page.enable');
   if (registerSecurity || recoveryPeer) {
     // Use opposite browser and Account preferences only for the language journeys.
     const explicit = ['public-security', 'public-security-zh', 'recovery-peer'].includes(journeyMode);
@@ -243,10 +244,14 @@ try {
     });
   }
   const localeKey = hostedSecurity || deviceJourney ? 'panda.me.lang' : 'i18n-locale';
-  await command('Page.addScriptToEvaluateOnNewDocument', {
+  if (!entryJourney) await command('Page.addScriptToEvaluateOnNewDocument', {
     source: `localStorage.setItem(${JSON.stringify(localeKey)}, "${chinese ? 'zh-CN' : 'en'}")`,
   });
-  if (productJourney) {
+  if (entryJourney) {
+    const { bambooEntry } = await import('./bamboo-entry.mjs');
+    await bambooEntry({ journeyMode, command, socket, evaluate, visible, waitFor, fill, submit, clickLabel,
+      origin, issuer, registrationEmail, registrationPassword });
+  } else if (productJourney) {
     await sharedProducts(journeyMode.slice(5));
   } else if (deviceJourney) {
     await deviceSessions();
@@ -534,8 +539,14 @@ try {
     await registerAndSubscribe();
   }
 } catch (error) {
-  console.error(network.join("\n"));
-  throw error;
+  if (entryJourney) {
+    // No request target, form data or raw browser diagnostics on this lane.
+    console.error("Bamboo browser assertion failed");
+    process.exitCode = 1;
+  } else {
+    console.error(network.join("\n"));
+    throw error;
+  }
 } finally {
   socket?.close();
   await new Promise(resolve => {

@@ -42,6 +42,9 @@ public sealed class AccountEntryFlowTests
             ["Auth:AccountEntry:ClientId"] = Client, ["Auth:AccountEntry:RedirectUri"] = Callback,
             ["Auth:AccountEntry:DisplayName"] = "Bamboo",
             ["Auth:EmailLogin:BambooWebEnabled"] = "true",
+            [AccountAdmission.UnifiedConfigurationKey] = "true",
+            [LoginSessionService.AccountSsoKey] = "true",
+            [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
             [PublicRegistrationController.EnabledConfiguration] = "true",
             ["Auth:PublicRegistration:ClientAllowlist"] = Client
         });
@@ -188,6 +191,156 @@ public sealed class AccountEntryFlowTests
         using var expired = await Submit(browser, "/register", next, ("Email", Email));
         Assert.Equal(HttpStatusCode.Gone, expired.StatusCode);
         Assert.Null(mail.Address);
+    }
+
+    private const string Member = "security-admin@example.test";
+
+    private static Task<HttpResponseMessage> SignIn(HttpClient browser, string html, string name, string password) =>
+        Submit(browser, "/login", html, ("Entry.UserName", name), ("Entry.Password", password),
+            ("Entry.ReturnUrl", "https://outside.invalid/"), ("Entry.Continuation", "untrusted"));
+
+    [PostgresFact]
+    public async Task SwitchToLoginUsesMfaAndConsumesExactlyOneMatchingAuthorization()
+    {
+        var mail = new RegistrationMail();
+        await using var fixture = await Fixture(mail);
+        await fixture.EnableTotpAsync();
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(true));
+        var signUp = await Page(browser, "/register");
+        using var switchToLogin = await Submit(browser, "/register", signUp, ("EntryAction", "login"));
+        Assert.True(switchToLogin.Headers.Location?.OriginalString == "/login");
+        using var obsolete = await Submit(browser, "/register", signUp, ("Email", Email));
+        Assert.Equal(HttpStatusCode.Conflict, obsolete.StatusCode);
+        Assert.Null(mail.Address);
+        using var wrong = await SignIn(browser, await Page(browser, "/login"), Member, "wrong");
+        Assert.Equal(HttpStatusCode.OK, wrong.StatusCode);
+        var retry = await wrong.Content.ReadAsStringAsync();
+        Assert.DoesNotContain("outside.invalid", retry);
+        using var accepted = await SignIn(browser, retry, Member, fixture.AdminPassword);
+        Assert.True(accepted.Headers.Location?.OriginalString == "/verify");
+        Assert.False(accepted.Headers.Contains("Set-Cookie"));
+        var challenge = await Page(browser, "/verify");
+        using var invalid = await Submit(browser, "/verify", challenge, ("Code", "invalid"));
+        Assert.Equal(HttpStatusCode.OK, invalid.StatusCode);
+        var verify = await invalid.Content.ReadAsStringAsync();
+        var contenders = await Task.WhenAll(Enumerable.Range(0, 2)
+            .Select(_ => Submit(browser, "/verify", verify, ("Code", fixture.CurrentTotpCode()))));
+        using var winner = Assert.Single(contenders, r => r.StatusCode == HttpStatusCode.Redirect);
+        using var stale = Assert.Single(contenders, r => r.StatusCode == HttpStatusCode.Conflict);
+        Assert.False(winner.Headers.Contains("Set-Cookie"));
+        var target = winner.Headers.Location!.OriginalString;
+        Assert.StartsWith("/connect/authorize?", target);
+        Assert.DoesNotContain("outside.invalid", target);
+        var parallel = await Task.WhenAll(browser.GetAsync(target), browser.GetAsync(target));
+        using var result = Assert.Single(parallel, r => r.Headers.Location?.IsAbsoluteUri == true);
+        using var denied = Assert.Single(parallel, r => r.Headers.Location?.IsAbsoluteUri != true);
+        Assert.True(result.Headers.Location!.GetLeftPart(UriPartial.Path) == Callback &&
+            QueryHelpers.ParseQuery(result.Headers.Location.Query).ContainsKey("code"));
+        Assert.True(denied.Headers.Location?.OriginalString is "/entry-error" or "/login");
+    }
+
+    [PostgresFact]
+    public async Task RecoveryRetainsNoCredentialsAndAlwaysRequiresFreshLogin()
+    {
+        var mail = new RegistrationMail();
+        await using var fixture = await Fixture(mail);
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(false));
+        using var forgot = await Submit(browser, "/login", await Page(browser, "/login"), ("EntryAction", "forgot"));
+        Assert.True(forgot.Headers.Location?.OriginalString == "/forgot-password");
+        var emailPage = await Page(browser, "/forgot-password");
+        using var recovery = await Submit(browser, "/forgot-password", emailPage, ("Email", Member));
+        Assert.True(recovery.Headers.Location?.OriginalString == "/recovery");
+        Assert.Equal(Member, mail.Address);
+        Assert.False(string.IsNullOrWhiteSpace(mail.Proof));
+        var reset = await Page(browser, "/recovery");
+        Assert.DoesNotContain(mail.Proof!, reset);
+        Assert.DoesNotContain(Member, reset);
+        using var wrong = await Submit(browser, "/recovery", reset, ("Token", "wrong"), ("NewPassword", Password));
+        Assert.Equal(HttpStatusCode.OK, wrong.StatusCode);
+        var retry = await wrong.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(Password, retry);
+        using var done = await Submit(browser, "/recovery", retry, ("Token", mail.Proof!), ("NewPassword", Password));
+        Assert.True(done.Headers.Location?.OriginalString == "/login");
+        using var old = await SignIn(browser, await Page(browser, "/login"), Member, fixture.AdminPassword);
+        Assert.Equal(HttpStatusCode.OK, old.StatusCode);
+        using var login = await SignIn(browser, await old.Content.ReadAsStringAsync(), Member, Password);
+        Assert.True(login.Headers.Location?.OriginalString.StartsWith("/connect/authorize?", StringComparison.Ordinal) == true);
+        using var resumed = await browser.GetAsync(login.Headers.Location);
+        Assert.True(resumed.Headers.Location?.GetLeftPart(UriPartial.Path) == Callback);
+    }
+
+    [PostgresFact]
+    public async Task IsolatedEntryDoesNotReuseOrReplaceAnExistingSharedSignIn()
+    {
+        var mail = new RegistrationMail();
+        await using var fixture = await Fixture(mail, "Shared");
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(false));
+        using var signIn = await SignIn(browser, await Page(browser, "/login"), Member, fixture.AdminPassword);
+        Assert.True(signIn.Headers.Location?.OriginalString.StartsWith("/connect/authorize?", StringComparison.Ordinal) == true);
+        Assert.Contains(signIn.Headers.GetValues("Set-Cookie"), value => value.StartsWith(LoginSessionService.PublicScheme + "=", StringComparison.Ordinal));
+        using var resume = await browser.GetAsync(signIn.Headers.Location);
+        Assert.True(resume.Headers.Location?.GetLeftPart(UriPartial.Path) == Callback);
+        var config = fixture.Host.Services.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>();
+        config["Auth:AccountEntry:Mode"] = "Isolated";
+        using var isolated = await browser.GetAsync(Request(true, "isolated-state"));
+        Assert.True(isolated.Headers.Location?.OriginalString == "/register");
+        using var sent = await Submit(browser, "/register", await Page(browser, "/register"), ("Email", Email));
+        using var complete = await Submit(browser, "/register", await sent.Content.ReadAsStringAsync(),
+            ("Proof", mail.Proof!), ("Password", Password));
+        Assert.False(complete.Headers.Contains("Set-Cookie"));
+        using var finish = await browser.GetAsync(complete.Headers.Location);
+        Assert.True(finish.Headers.Location?.GetLeftPart(UriPartial.Path) == Callback);
+        using var silent = await browser.GetAsync(Request(false, "not-shared", "none"));
+        Assert.Equal("login_required", QueryHelpers.ParseQuery(silent.Headers.Location!.Query)["error"].ToString());
+        config["Auth:AccountEntry:Mode"] = "Shared";
+        using var original = await browser.GetAsync(Request(false, "still-shared", "none"));
+        var query = QueryHelpers.ParseQuery(original.Headers.Location!.Query);
+        Assert.True(query.ContainsKey("code"));
+        using var tokens = await browser.PostAsync("/connect/token", Form(
+            ("client_id", Client), ("client_secret", SecurityProtocolFixture.Secret),
+            ("grant_type", "authorization_code"), ("code", query["code"].ToString()),
+            ("redirect_uri", Callback), ("code_verifier", Verifier)));
+        tokens.EnsureSuccessStatusCode();
+        var payload = await tokens.Content.ReadFromJsonAsync<JsonElement>();
+        var identity = JsonSerializer.Deserialize<JsonElement>(
+            WebEncoders.Base64UrlDecode(payload.GetProperty("id_token").GetString()!.Split('.')[1]));
+        Assert.Equal(fixture.UserId, identity.GetProperty("sub").GetString());
+    }
+
+    [PostgresFact]
+    public async Task MissingStoreOrChangedPolicyNeverFallsBackToAnIssuerForm()
+    {
+        await using var fixture = await Fixture(new RegistrationMail());
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(false));
+        var login = await Page(browser, "/login");
+        var config = fixture.Host.Services.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>();
+        config["Auth:AccountEntry:Mode"] = "Shared";
+        using var changed = await SignIn(browser, login, Member, fixture.AdminPassword);
+        Assert.Equal(HttpStatusCode.Gone, changed.StatusCode);
+        config["Auth:AccountEntry:Mode"] = "Isolated";
+        await using var db = fixture.Context();
+        await db.Database.ExecuteSqlRawAsync("ALTER TABLE panda_account_entries RENAME TO paused_entries");
+        try
+        {
+            using var blocked = await browser.GetAsync("/account/entry/login");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, blocked.StatusCode);
+            using var fresh = Browser(fixture);
+            using var unavailable = await fresh.GetAsync(Request(true));
+            Assert.True(unavailable.Headers.Location?.OriginalString == "/entry-error");
+            using var error = await fresh.GetAsync("/account/entry/entry-error");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, error.StatusCode);
+            Assert.DoesNotContain("entry-state", await error.Content.ReadAsStringAsync());
+        }
+        finally { await db.Database.ExecuteSqlRawAsync("ALTER TABLE paused_entries RENAME TO panda_account_entries"); }
+        using var resume = await SignIn(browser, login, Member, fixture.AdminPassword);
+        Assert.True(resume.Headers.Location?.OriginalString.StartsWith("/connect/authorize?", StringComparison.Ordinal) == true);
+        await db.Users.Where(u => u.Id == fixture.UserId).ExecuteUpdateAsync(q => q.SetProperty(u => u.SecurityStamp, "changed"));
+        using var revoked = await browser.GetAsync(resume.Headers.Location);
+        Assert.True(revoked.Headers.Location?.OriginalString is "/login" or "/entry-error");
     }
 
     private static async Task<string> Page(HttpClient browser, string path)

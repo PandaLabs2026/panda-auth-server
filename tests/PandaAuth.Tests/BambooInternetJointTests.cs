@@ -329,17 +329,17 @@ public sealed class BambooInternetJointTests
     }
 
     internal static async Task<WebApplication> BrowserHostAsync(SecurityProtocolFixture auth,
-        string frontend, string keyPath, HttpClient backchannel)
+        string frontend, string keyPath, HttpClient backchannel, bool shared = true, bool entry = false)
     {
         const string client = "bamboo-web";
         const string secret = "synthetic-bamboo-joint-test-registration-secret";
         var database = FixtureDatabase();
         await RegisterAsync(auth, client, secret);
-        return BuildHost(auth, database, client, secret, true, frontend, keyPath, backchannel, new SessionFaults());
+        return BuildHost(auth, database, client, secret, shared, frontend, keyPath, backchannel, new SessionFaults(), entry);
     }
 
     private static WebApplication BuildHost(SecurityProtocolFixture auth, NpgsqlConnectionStringBuilder bambooDb,
-        string client, string secret, bool unified, string frontend, string keyPath, HttpClient backchannel, SessionFaults faults)
+        string client, string secret, bool unified, string frontend, string keyPath, HttpClient backchannel, SessionFaults faults, bool entry = false)
     {
         const string issuer = "https://auth.pandacloud.cc/";
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
@@ -351,8 +351,9 @@ public sealed class BambooInternetJointTests
             ["Knowledge:ClientId"] = client, ["Knowledge:ClientSecret"] = secret,
             ["Knowledge:VerifyCurrentInvitationEmail"] = "true",
             ["Knowledge:AccountSsoEnabled"] = unified.ToString(),
+            ["Knowledge:AccountBrowserEntryEnabled"] = entry ? "true" : null,
         });
-        if (unified)
+        if (unified || entry)
         {
             builder.Configuration["Knowledge:EntitlementOrigin"] = "https://entitlement.example.invalid";
             builder.Configuration["Knowledge:EntitlementToken"] = FreePlan.Token;

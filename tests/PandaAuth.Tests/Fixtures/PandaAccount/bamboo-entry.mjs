@@ -1,0 +1,171 @@
+// Keep full URL, form, proof, and history inspection inside this isolated process.
+export async function bambooEntry({ journeyMode, command, socket, evaluate, visible, waitFor, fill, submit,
+  clickLabel, origin, issuer, registrationEmail, registrationPassword }) {
+  const product = 'https://bamboo.pandacloud.cc';
+  const control = journeyMode.startsWith('bamboo-control-');
+  const shared = journeyMode.endsWith('-shared');
+  const language = shared ? 'en' : 'zh-CN';
+  const forms = ['/login', '/register', '/forgot-password', '/recovery', '/verify', '/entry-error'];
+  const fixed = ['/', '/account/register', '/account/login', '/connect/authorize', '/callback/pandaauth',
+    '/documents', '/account/entry-failed', '/account/public/register', ...forms];
+  let stage = 'start';
+  let violation = false;
+  let authorizations = 0;
+  let callbacks = 0;
+  let issuerRequests = 0;
+  let opened = 0;
+  let historyChecks = 0;
+  const events = [];
+  function check(value) { if (!value) throw new Error('Bamboo browser assertion'); }
+  function inspect(url, document, committed, status) {
+    if (!url.startsWith('http')) return;
+    const parsed = new URL(url);
+    const { origin: site, pathname, search, hash } = parsed;
+    if (site === issuer) issuerRequests++;
+    if (!control && site !== origin && site !== product) violation = true;
+    if (!document) return;
+    const path = fixed.includes(pathname) ? pathname : '/other';
+    if (events.length < 50) events.push([site === product ? 'Bamboo' : site === origin ? 'Account' : 'other', path, status]);
+    if (control) return;
+    if (site === origin && forms.includes(pathname)) {
+      if (hash || search) violation = true;
+    } else if (site === origin && pathname === '/connect/authorize') {
+      if (committed || hash) violation = true;
+      if (status === 'request') authorizations++;
+    } else if (site === product && pathname === '/callback/pandaauth') {
+      if (committed || hash) violation = true;
+      if (status === 'request') callbacks++;
+    } else if (site !== product || search || hash) violation = true;
+  }
+  function observe(event) {
+    const { method, params } = JSON.parse(event.data);
+    if (method === 'Network.requestWillBeSent') {
+      const { request, type, redirectResponse } = params;
+      inspect(request.url, type === 'Document', false, 'request');
+      if (request.method === 'POST' && request.url === product + '/api/internet/workspaces/personal') opened++;
+      if (redirectResponse && type === 'Document') {
+        const location = redirectResponse.headers.location || redirectResponse.headers.Location;
+        if (location) inspect(new URL(location, redirectResponse.url).href, true, false, redirectResponse.status);
+      }
+    }
+    if (method === 'Page.frameNavigated' && !params.frame.parentId) inspect(params.frame.url, true, true, 'document');
+  }
+  async function history() {
+    const navigation = await command('Page.getNavigationHistory');
+    for (const item of navigation.entries) inspect(item.url, true, true, 'history');
+    historyChecks++;
+    check(!violation && !issuerRequests);
+    return navigation;
+  }
+  async function width(viewport) {
+    await command('Emulation.setDeviceMetricsOverride', { width: viewport, height: 850, deviceScaleFactor: 1, mobile: false });
+    check(await evaluate('document.documentElement.scrollWidth <= window.innerWidth'));
+  }
+  async function form(path) {
+    stage = path;
+    await waitFor(() => evaluate('location.href === ' + JSON.stringify(origin + path) +
+      ' && document.readyState === "complete" && document.forms.length > 0'), 'clean form');
+    check(await evaluate('document.documentElement.lang === ' + JSON.stringify(language)));
+    check(await evaluate('Array.from(document.forms).every(f => f.method === "post" && f.action === location.href && ' +
+      'f.elements.EntryStamp && f.elements.__RequestVerificationToken && !f.elements.Intent && !f.elements.Continuation && !f.elements.ReturnUrl)'));
+    check(await evaluate('!document.documentElement.innerHTML.includes("auth.pandacloud.cc") && ' +
+      '!document.cookie.includes("PandaEntry-") && !localStorage.length && !sessionStorage.length'));
+    await history();
+  }
+  const press = selector => evaluate('document.querySelector(' + JSON.stringify(selector) + ').click()');
+  const action = name => press('button[name=EntryAction][value=' + name + ']');
+  async function home() {
+    stage = 'home';
+    await waitFor(() => evaluate('location.href === ' + JSON.stringify(product + '/') +
+      ' && document.querySelector("form button")?.form.getAttribute("action") === "/account/register"'), 'home');
+  }
+  socket.addEventListener('message', observe);
+  try {
+    await command('Network.setExtraHTTPHeaders', { headers: { 'Accept-Language': language } });
+    await command('Page.navigate', { url: product + '/' });
+    await home();
+    await clickLabel('免费开始写作');
+    if (control) {
+      stage = 'legacy-control';
+      await waitFor(() => evaluate('location.origin === ' + JSON.stringify(shared ? origin : issuer) +
+        ' && location.search.length > 512 && new URLSearchParams(location.search).has("intent")'), 'old registration');
+      check(shared ? !issuerRequests : issuerRequests > 0);
+      console.log('Bamboo browser checks passed', journeyMode, 'legacy landing detected');
+      return;
+    }
+    await form('/register');
+    await width(320);
+    await command('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', windowsVirtualKeyCode: 9 });
+    await command('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', windowsVirtualKeyCode: 9 });
+    check(await evaluate('document.activeElement?.tagName === "INPUT"'));
+    await command('Page.reload', { ignoreCache: true });
+    await waitFor(() => evaluate('performance.getEntriesByType("navigation")[0]?.type === "reload"'), 'reload');
+    await form('/register');
+    await action('login');
+    await form('/login');
+    await width(390);
+    await fill('#identifier', registrationEmail);
+    await fill('#password', 'incorrect');
+    await submit('#password');
+    await visible('[role=alert]');
+    await form('/login');
+    await action('forgot');
+    await form('/forgot-password');
+    await fill('#email', registrationEmail);
+    await submit('#email');
+    await form('/recovery');
+    await action('login');
+    await form('/login');
+    await action('cancel');
+    await home();
+    check(!opened);
+    await press('a[href="/account/login"]');
+    await form('/login');
+    stage = 'history-back';
+    const previous = await history();
+    await command('Page.navigateToHistoryEntry', { entryId: previous.entries[previous.currentIndex - 1].id });
+    await home();
+    await history();
+    const next = await command('Page.getNavigationHistory');
+    await command('Page.navigateToHistoryEntry', { entryId: next.entries[next.currentIndex + 1].id });
+    await form('/login');
+    await action('cancel');
+    await home();
+
+    await clickLabel('免费开始写作');
+    await form('/register');
+    await width(1280);
+    await fill('#email', registrationEmail);
+    await submit('#email');
+    stage = 'registration-code';
+    await visible('input[name=Proof]');
+    await form('/register');
+    const proof = await evaluate('fetch("/__fixture/mail").then(r => r.json()).then(m => m.proof)');
+    check(!!proof);
+    await fill('#code', proof);
+    await fill('#password', registrationPassword);
+    await submit('#password');
+    stage = 'personal-offer';
+    await waitFor(() => evaluate('location.origin === ' + JSON.stringify(product) +
+      ' && document.body?.innerText.includes("创建个人空间") && document.body?.innerText.includes("Bamboo Free")'), 'personal offer');
+    check(!opened && callbacks === 1);
+    check(await evaluate('fetch("/api/internet/session").then(r => r.json()).then(s => !s.workspaces.length && s.needsOpening)'));
+    await width(320);
+    await history();
+    await clickLabel('创建个人空间');
+    stage = 'workspace';
+    await waitFor(() => evaluate('location.pathname === "/documents" && document.body?.innerText.includes("个人空间")'), 'workspace');
+    check(opened === 1 && authorizations >= 4);
+    check(await evaluate('fetch("/api/internet/session").then(r => r.json()).then(s => s.workspaces.length === 1 && !s.needsOpening)'));
+    await history();
+    const { cookies } = await command('Network.getCookies', { urls: [origin + '/'] });
+    check(!cookies.some(c => c.name.startsWith('__Host-PandaEntry-')));
+    check(cookies.some(c => c.name === 'PandaAuth.PublicLogin.v1') === shared);
+    console.log('Bamboo browser checks passed', journeyMode, { authorizations, callbacks, opened, issuerRequests, historyChecks });
+  } catch {
+    console.error('Bamboo entry stage', stage, { violation, issuerRequests, authorizations, callbacks, opened, historyChecks }, events.slice(-7));
+    throw new Error('Bamboo entry check failed');
+  } finally {
+    socket.removeEventListener('message', observe);
+  }
+}
