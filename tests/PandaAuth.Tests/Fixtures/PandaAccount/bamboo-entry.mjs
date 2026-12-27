@@ -111,6 +111,47 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
     await command('Network.setExtraHTTPHeaders', { headers: { 'Accept-Language': language } });
     await command('Page.navigate', { url: product + '/' });
     await home();
+    if (journeyMode === 'bamboo-entry-mfa') {
+      await press('a[href="/account/login"]');
+      await form('/login');
+      await action('forgot');
+      await form('/forgot-password');
+      const member = 'security-admin@example.test';
+      const replacement = registrationPassword + 'Reset9';
+      await fill('#email', member);
+      await submit('#email');
+      await form('/recovery');
+      await width(320);
+      const reset = await evaluate('fetch("/__fixture/mail").then(r => r.json()).then(m => m.proof)');
+      check(!!reset && await evaluate(expression(code => !document.documentElement.innerHTML.includes(code), reset)));
+      await fill('#code', reset);
+      await fill('#password', replacement);
+      await submit('#password');
+      await form('/login');
+      check(!callbacks && !opened);
+      await fill('#identifier', member);
+      await fill('#password', replacement);
+      await submit('#password');
+      await form('/verify');
+      await width(390);
+      await fill('#code', 'invalid');
+      await submit('#code');
+      await visible('[role=alert]');
+      await form('/verify');
+      check(!callbacks && !opened);
+      const code = await evaluate('fetch("/__fixture/mail").then(r => r.json()).then(m => m.totp)');
+      check(!!code);
+      await fill('#code', code);
+      await submit('#code');
+      stage = 'verified-return';
+      await waitFor(() => evaluate('location.origin === ' + JSON.stringify(product) +
+        ' && document.body?.innerText.includes("创建个人空间")'), 'verified identity');
+      check(callbacks === 1 && !opened);
+      check(await evaluate('fetch("/api/internet/session").then(r => r.json()).then(s => !s.workspaces.length && s.needsOpening)'));
+      await history();
+      console.log('Bamboo browser checks passed', journeyMode, { authorizations, callbacks, opened, issuerRequests, historyChecks });
+      return;
+    }
     await clickLabel('免费开始写作');
     if (control) {
       stage = 'legacy-control';

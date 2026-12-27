@@ -54,7 +54,14 @@ https://{host}.pandacloud.cc:{port} {{{tls}
 """
     (root / "Caddyfile").write_text("{\nadmin off\nauto_https off\nlog {\noutput discard\n}\n}\n" + site)
     os.environ.update(XDG_CONFIG_HOME=str(root), XDG_DATA_HOME=str(root), GOMAXPROCS="2")
-    os.execv("/usr/bin/caddy", ["caddy", "run", "--config", str(root / "Caddyfile")])
+    # The two registered Linux builders install their system Caddy in different prefixes.
+    for binary in (Path("/usr/bin/caddy"), Path("/usr/local/bin/caddy")):
+        if binary.is_file() and os.access(binary, os.X_OK):
+            info = binary.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError("Expected a system Caddy binary")
+            os.execv(binary, ["caddy", "run", "--config", str(root / "Caddyfile")])
+    raise RuntimeError("System Caddy is unavailable")
 
 
 if __name__ == "__main__":

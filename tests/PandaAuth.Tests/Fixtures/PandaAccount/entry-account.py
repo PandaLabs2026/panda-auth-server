@@ -52,6 +52,13 @@ def verify(port, token, allowed):
         raise RuntimeError("Unexpected Account entitlement response")
 
 
+def verify_journeys(directory):
+    expected = {"bamboo-control-legacy", "bamboo-control-shared", "bamboo-entry",
+                "bamboo-entry-shared", "bamboo-entry-mfa"}
+    if {p.name for p in directory.iterdir() if p.is_file()} != expected:
+        raise RuntimeError("Incomplete Bamboo browser coverage")
+
+
 def main():
     socket = cluster()
     subprocess.run(PSQL, check=True, input=b"""
@@ -90,10 +97,15 @@ CREATE DATABASE panda_account;
             verify(port, service["Catalogue__ServiceToken"], False)
             verify(port, token, True)
             print("Isolated Account Free entitlement and credential separation verified", flush=True)
-            return subprocess.run((sys.executable, "-IB", "scripts/verify_server.py", "test", "--filter",
-                "FullyQualifiedName~PandaAccountBrowserJointTests.BambooEntryUsesPairedAccountSite"),
-                cwd=ROOT, env=dict(os.environ, PANDA_ENTRY_ACCOUNT_ORIGIN=f"http://127.0.0.1:{port}",
-                                   PANDA_ENTRY_ACCOUNT_TOKEN=token)).returncode
+            with tempfile.TemporaryDirectory(dir=socket) as receipts:
+                result = subprocess.run((sys.executable, "-IB", "scripts/verify_server.py", "test", "--filter",
+                    "FullyQualifiedName~PandaAccountBrowserJointTests.BambooEntryUsesPairedAccountSite"),
+                    cwd=ROOT, env=dict(os.environ, PANDA_ENTRY_ACCOUNT_ORIGIN=f"http://127.0.0.1:{port}",
+                                       PANDA_ENTRY_ACCOUNT_TOKEN=token, PANDA_ENTRY_RESULTS=receipts))
+                if result.returncode:
+                    return result.returncode
+                verify_journeys(Path(receipts))
+                return 0
         finally:
             server.terminate()
             try:

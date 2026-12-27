@@ -29,6 +29,7 @@ public sealed partial class PandaAccountBrowserJointTests
     [InlineData(false, true, "bamboo-control-shared")]
     [InlineData(true, false, "bamboo-entry")]
     [InlineData(true, true, "bamboo-entry-shared")]
+    [InlineData(true, false, "bamboo-entry-mfa")]
     public async Task BambooEntryUsesPairedAccountSite(bool entry, bool shared, string journey)
     {
         const string client = "bamboo-web";
@@ -55,6 +56,8 @@ public sealed partial class PandaAccountBrowserJointTests
             [PublicRegistrationController.EnabledConfiguration] = "true",
             ["Auth:PublicRegistration:ClientAllowlist"] = client
         });
+        var recovery = journey == "bamboo-entry-mfa";
+        if (recovery) await auth.EnableTotpAsync(administrator: false);
         using var root = new FixtureDirectory();
         using var keys = new FixtureDirectory();
         using var channel = auth.Host.CreateClient(new WebApplicationFactoryClientOptions
@@ -77,7 +80,11 @@ public sealed partial class PandaAccountBrowserJointTests
             {
                 case "account.pandacloud.cc" when request.Path == "/__fixture/mail":
                     context.Response.Headers.CacheControl = "no-store";
-                    await context.Response.WriteAsJsonAsync(new { proof = mail.Proof });
+                    await context.Response.WriteAsJsonAsync(new
+                    {
+                        proof = mail.Proof,
+                        totp = recovery ? auth.CurrentTotpCode() : null
+                    });
                     break;
                 case "account.pandacloud.cc" when request.Path == "/me/pandaaccount-logo-horizontal.png":
                     context.Response.ContentType = "image/png";
@@ -148,5 +155,8 @@ public sealed partial class PandaAccountBrowserJointTests
             await bridge.StopAsync();
             await bamboo.StopAsync();
         }
+        // The runner checks the actual completed journeys, independently of test discovery.
+        var receipt = Path.Combine(Required("PANDA_ENTRY_RESULTS"), journey);
+        using var completed = new FileStream(receipt, FileMode.CreateNew, FileAccess.Write);
     }
 }

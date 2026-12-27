@@ -16,7 +16,7 @@ if [[ $# == 1 && ( $1 == bamboo || $1 == bamboo-entry ) ]]; then
     if [[ $1 == bamboo-entry ]]; then
         export PandaAccountBrowserJoint=true
         [[ "$PANDA_ACCOUNT_TEST_NODE" == /* && -x "$PANDA_ACCOUNT_TEST_NODE" ]]
-        [[ "$PANDA_ACCOUNT_TEST_CHROMIUM" == /* && -x "$PANDA_ACCOUNT_TEST_CHROMIUM" && -x /usr/bin/caddy ]]
+        [[ "$PANDA_ACCOUNT_TEST_CHROMIUM" == /* && -x "$PANDA_ACCOUNT_TEST_CHROMIUM" && ( -x /usr/bin/caddy || -x /usr/local/bin/caddy ) ]]
         export PANDA_ACCOUNT_PAIR_ROOT="$(cd ../panda-account && pwd -P)"
         export PANDA_BAMBOO_INTERNET_DIST="$(cd ../panda-bamboo-webapp/frontend/dist && pwd -P)"
         export PANDA_ACCOUNT_TEST_LOGO="$(cd ../panda-account-web/frontend/public && pwd -P)/pandaaccount-logo-horizontal.png"
