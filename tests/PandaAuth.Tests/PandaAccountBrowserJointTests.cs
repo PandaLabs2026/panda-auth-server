@@ -194,6 +194,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
     public Task IdentityAdminFiltersUsersWithoutChangingAccess() =>
         RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "user-search");
 
+    [PostgresFact]
+    public Task AdminCanSignOutAfterTwoTabsOpenTheFirstSession() =>
+        RunJointAsync(true, true, identityAdmin: true, roleLoginAtIssuer: false, publicJourney: "admin-tabs");
+
     private sealed class BrowserRelease : ISingleAdminRelease
     {
         internal SingleAdminBatch? Batch { get; set; }
@@ -672,9 +676,29 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var expirePreview = publicJourney switch { "roles-expired" => 1, "pending-user" => 3, _ => 0 };
         int edgeCalls = 0;
         int cloudPrepareAttempts = 0;
+        var twoTabs = publicJourney == "admin-tabs";
+        var secondRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstTabReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int tabReads = 0;
         gateway.Run(async context =>
         {
             var host = context.Request.Host.Host;
+            if (twoTabs && host == "account.pandacloud.cc")
+            {
+                // Dispatch both reads with the original cookies. Let the first tab consume its
+                // response before the second can replace the browser's antiforgery cookie.
+                if (context.Request.Path == "/admin/api/session")
+                {
+                    var read = Interlocked.Increment(ref tabReads);
+                    if (read == 1) await secondRead.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                    if (read == 2)
+                    {
+                        secondRead.TrySetResult();
+                        await firstTabReady.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                    }
+                }
+                if (context.Request.Path == "/admin/api/identity/session") firstTabReady.TrySetResult();
+            }
             if (host == "account.pandacloud.cc" && context.Request.Path ==
                 (publicJourney == "pending-user" ? "/admin/api/identity/actions/users" : "/admin/api/identity/actions/user-roles/preview")
                 && Interlocked.Decrement(ref expirePreview) == 0)
@@ -1096,6 +1120,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 Assert.False(await db.UserRoles.AnyAsync(row => row.UserId == roleTarget));
                 return;
             }
+            if (twoTabs)
+            {
+                Assert.Equal(2, journey.Count(line => line == "GET account.pandacloud.cc/admin/api/session 200"));
+                Assert.Single(journey, line => line == "POST account.pandacloud.cc/admin/logout 302");
+                return;
+            }
             if (publicJourney == "user-search")
             {
                 Assert.DoesNotContain(journey, line => line.StartsWith("POST account.pandacloud.cc/admin/api/identity/", StringComparison.Ordinal));
@@ -1363,7 +1393,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                     unified ? OperatorSubject : string.Empty,
                     emailOnly ? "email" : "legacy",
                     devices ? publicJourney ?? "devices" : oasisFirst.HasValue ? publicJourney ?? (oasisFirst.Value ? "oasis-first" : "account-oasis") :
-                    publicJourney is "self-cloud" or "pending-user" or "user-search" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
+                    publicJourney is "admin-tabs" or "self-cloud" or "pending-user" or "user-search" or "orders-identity" or "orders-business" or "dual-identity" or "dual-business" or "roles-inline" or "roles-expired" or "roles-defer" ? publicJourney :
                     roleLoginAtIssuer.HasValue ? (roleLoginAtIssuer.Value ? "roles-issuer" : "roles-account") :
                     identityGrant ? "identity-grant" : single ? "single-admin" : migration ? "grant-migration" : made ? "made-grant" : cloud ? "cloud-grant" : personalFirst ? "personal-first" : organizations ? "organizations" : identityAdmin ? "identity-admin" : publicJourney ?? (hostedSecurity ? "hosted-security" : string.Empty),
                 },
