@@ -109,11 +109,13 @@ public sealed class BambooInternetJointTests
                 faults.MissingAcknowledgment = true;
                 using var unconfirmed = await MutateAsync(owner, HttpMethod.Post, "/account/logout", new { });
                 Assert.Equal(HttpStatusCode.ServiceUnavailable, unconfirmed.StatusCode);
+                Assert.False(unconfirmed.Headers.Contains("X-Panda-Sso-Revoked"));
                 faults.MissingAcknowledgment = false;
                 using var retry = await owner.GetAsync("/api/internet/session");
                 Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
                 using var loggedOut = await MutateAsync(owner, HttpMethod.Post, "/account/logout", new { });
                 loggedOut.EnsureSuccessStatusCode();
+                Assert.Equal("1", Assert.Single(loggedOut.Headers.GetValues("X-Panda-Sso-Revoked")));
                 using var anonymous = await owner.GetAsync("/api/internet/session");
                 Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
 
@@ -124,7 +126,7 @@ public sealed class BambooInternetJointTests
 
                 using var freshAuth = AuthClient(true);
                 await SignInExistingAsync(freshAuth);
-                using var opened = await MutateAsync(owner, HttpMethod.Post, "/api/internet/workspaces/personal", new { });
+                using var opened = await MutateAsync(owner, HttpMethod.Post, "/api/internet/workspaces/personal", new { }, auth.UserId);
                 opened.EnsureSuccessStatusCode();
                 var session = await owner.GetFromJsonAsync<JsonElement>("/api/internet/session");
                 Assert.Equal(auth.UserId, session.GetProperty("subject").GetString());
@@ -222,11 +224,12 @@ public sealed class BambooInternetJointTests
                 InnerHandler = bamboo.GetTestServer().CreateHandler(),
             }) { BaseAddress = new Uri(bambooOrigin) };
 
-            static async Task<HttpResponseMessage> MutateAsync(HttpClient browser, HttpMethod method, string path, object body)
+            static async Task<HttpResponseMessage> MutateAsync(HttpClient browser, HttpMethod method, string path, object body, string? expected = null)
             {
                 var token = (await browser.GetFromJsonAsync<JsonElement>("/api/internet/antiforgery")).GetProperty("token").GetString();
                 using var request = new HttpRequestMessage(method, path) { Content = JsonContent.Create(body) };
                 request.Headers.Add("X-CSRF-TOKEN", token);
+                if (expected is not null) request.Headers.Add("X-Expected-Subject", expected);
                 return await browser.SendAsync(request);
             }
 
@@ -263,8 +266,17 @@ public sealed class BambooInternetJointTests
                 Assert.Equal(HttpStatusCode.Redirect, grant.StatusCode);
                 using var callback = await browser.GetAsync(grant.Headers.Location);
                 Assert.Equal(HttpStatusCode.Redirect, callback.StatusCode);
-                Assert.Equal("/documents", callback.Headers.Location?.OriginalString);
+                Assert.Equal(unified ? "/" : "/documents", callback.Headers.Location?.OriginalString);
                 var session = await browser.GetFromJsonAsync<JsonElement>("/api/internet/session");
+                if (unified)
+                {
+                    Assert.True(session.GetProperty("needsOpening").GetBoolean());
+                    Assert.Empty(session.GetProperty("workspaces").EnumerateArray());
+                    using var open = await MutateAsync(browser, HttpMethod.Post, "/api/internet/workspaces/personal",
+                        new { }, session.GetProperty("subject").GetString());
+                    open.EnsureSuccessStatusCode();
+                    session = await browser.GetFromJsonAsync<JsonElement>("/api/internet/session");
+                }
                 Assert.False(session.GetProperty("needsOpening").GetBoolean());
                 return Assert.Single(session.GetProperty("workspaces").EnumerateArray()).GetProperty("id").GetGuid();
             }
@@ -340,6 +352,14 @@ public sealed class BambooInternetJointTests
             ["Knowledge:VerifyCurrentInvitationEmail"] = "true",
             ["Knowledge:AccountSsoEnabled"] = unified.ToString(),
         });
+        if (unified)
+        {
+            builder.Configuration["Knowledge:EntitlementOrigin"] = "https://entitlement.example.invalid";
+            builder.Configuration["Knowledge:EntitlementToken"] = FreePlan.Token;
+            builder.Services.PostConfigure<Microsoft.Extensions.Http.HttpClientFactoryOptions>(
+                "BambooEntitlement", options => options.HttpMessageHandlerBuilderActions.Add(
+                    handler => handler.PrimaryHandler = new FreePlan()));
+        }
         builder.Services.PostConfigure<Microsoft.Extensions.Http.HttpClientFactoryOptions>(
             "BambooInvitationIdentity", options => options.HttpMessageHandlerBuilderActions.Add(
                 handler => handler.PrimaryHandler = new SessionTransport(auth.Host.Server.CreateHandler(), faults)));
@@ -353,6 +373,24 @@ public sealed class BambooInternetJointTests
         var factory = typeof(BambooHost::Program).Assembly.GetType("InternetKnowledgeHost", throwOnError: true)!;
         return (WebApplication)factory.GetMethod("Build", BindingFlags.NonPublic | BindingFlags.Static)!
             .Invoke(null, [builder])!;
+    }
+
+    // This fixture exercises Auth and the product only. The Account meter
+    // and the real plan endpoint are exercised by the separate paired run.
+    private sealed class FreePlan : HttpMessageHandler
+    {
+        internal const string Token = "isolated-bamboo-entitlement-fixture-92";
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("https://entitlement.example.invalid/v1/bamboo/entitlement", request.RequestUri!.AbsoluteUri);
+            Assert.Equal("Bearer " + Token, request.Headers.Authorization?.ToString());
+            Assert.NotEmpty(Assert.Single(request.Headers.GetValues("X-Account-Subject")));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new { tier = "free", expiresAt = (DateTimeOffset?)null })
+            });
+        }
     }
 
     private sealed class SessionFaults
