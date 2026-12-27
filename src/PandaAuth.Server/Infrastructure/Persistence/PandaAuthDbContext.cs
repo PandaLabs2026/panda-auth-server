@@ -6,6 +6,7 @@ namespace PandaAuth.Server.Infrastructure.Persistence;
 public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
     : DbContext(options)
 {
+    internal DbSet<AccountEntryRecord> AccountEntries => Set<AccountEntryRecord>();
     internal DbSet<ApplicationGrant> ApplicationGrants => Set<ApplicationGrant>();
     public DbSet<PandaUser> Users => Set<PandaUser>();
     public DbSet<PublicRegistrationChallenge> PublicRegistrationChallenges => Set<PublicRegistrationChallenge>();
@@ -269,6 +270,15 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.ToTable("admin_notification_cursors");
             entity.HasKey(x => x.AdminUserId);
             entity.Property(x => x.AdminUserId).HasMaxLength(450);
+        });
+
+        builder.Entity<AccountEntryRecord>(entity =>
+        {
+            entity.ToTable("panda_account_entries");
+            entity.HasKey(r => r.IdHash);
+            entity.Property(r => r.IdHash).HasMaxLength(64);
+            entity.Property(r => r.Version).IsConcurrencyToken();
+            entity.HasIndex(r => r.ExpiresAt);
         });
 
         builder.Entity<AccountBrowserSession>(entity =>

@@ -26,6 +26,26 @@ public sealed class LoginMfaChallengeController(
     SecurityEventWriter? securityEvents = null,
     AccountSecurityNotices? notices = null) : Controller
 {
+    [HttpGet("~/account/entry/verify")]
+    [AccountEntryStep]
+    public Task<IActionResult> EntryVerify(CancellationToken ct) => Index("/login", ct);
+
+    [HttpPost("~/account/entry/verify")]
+    [ValidateAntiForgeryToken]
+    [AccountEntryStep]
+    public Task<IActionResult> EntryVerify([FromForm] string? code, CancellationToken ct) =>
+        Request.Form["EntryAction"] == "recovery"
+            ? AssertRecoveryCode(new LoginMfaChallengeRecoveryRequest { Code = code ?? "" }, ct)
+            : AssertTotp(new LoginMfaChallengeTotpRequest { Code = code ?? "" }, ct);
+
+    private IActionResult Expired()
+    {
+        if (AccountEntryFlow.Current(HttpContext) is not { } entry) return Redirect("/account/login");
+        if (HttpMethods.IsGet(Request.Method)) return StatusCode(StatusCodes.Status410Gone);
+        entry.Mfa = null;
+        return LocalRedirect(entry.Path = "/login");
+    }
+
     [HttpGet]
     public async Task<IActionResult> Index(string? returnUrl, CancellationToken cancellationToken)
     {
@@ -33,7 +53,7 @@ public sealed class LoginMfaChallengeController(
         var user = await ResolveChallengeUserAsync(challenge, cancellationToken);
         if (user is null)
         {
-            return Redirect("/account/login");
+            return Expired();
         }
         returnUrl = challenge!.ReturnUrl ?? returnUrl;
         var model = await ChallengeModelAsync(user.Id, returnUrl, cancellationToken);
@@ -55,7 +75,7 @@ public sealed class LoginMfaChallengeController(
         var user = await ResolveChallengeUserAsync(challenge, cancellationToken);
         if (user is null)
         {
-            return Redirect("/account/login");
+            return Expired();
         }
         var returnUrl = challenge!.ReturnUrl ?? request.ReturnUrl;
         if (!ModelState.IsValid || string.IsNullOrWhiteSpace(request.Code))
@@ -85,7 +105,7 @@ public sealed class LoginMfaChallengeController(
         var user = await ResolveChallengeUserAsync(challenge, cancellationToken);
         if (user is null)
         {
-            return Redirect("/account/login");
+            return Expired();
         }
         var returnUrl = challenge!.ReturnUrl ?? request.ReturnUrl;
         if (!ModelState.IsValid || string.IsNullOrWhiteSpace(request.Code))

@@ -15,6 +15,27 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
     internal const string ResultCookie = "PandaAuth.PublicRegistration.v1";
     internal const string EnabledConfiguration = "Auth:PublicRegistration:Enabled";
 
+    [HttpGet("~/account/entry/register")]
+    [AccountEntryStep]
+    public Task<IActionResult> EntryRegister(CancellationToken ct) =>
+        Index(AccountEntryFlow.Current(HttpContext)!.Registration, ct);
+
+    [HttpPost("~/account/entry/register")]
+    [ValidateAntiForgeryToken]
+    [AccountEntryStep]
+    public Task<IActionResult> EntryRegister([Bind("Email,Proof,Password")] PublicRegistrationForm posted, CancellationToken ct)
+    {
+        var entry = AccountEntryFlow.Current(HttpContext)!;
+        ModelState.Remove(nameof(PublicRegistrationForm.Intent));
+        var resend = Request.Form["EntryAction"] == "resend";
+        var form = new PublicRegistrationForm
+        {
+            Intent = entry.Registration!, Challenge = entry.Challenge,
+            Email = resend ? entry.Address : posted.Email, Proof = posted.Proof, Password = posted.Password
+        };
+        return form.Challenge.HasValue && !resend ? Complete(form, ct) : Send(form, ct);
+    }
+
     [HttpGet]
     public async Task<IActionResult> Index(string? intent, CancellationToken ct)
     {
@@ -43,6 +64,11 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
 
         var registration = HttpContext.RequestServices.GetRequiredService<PublicRegistrationService>();
         var challenge = await registration.BeginAsync(transaction.Id, form.Email, ct);
+        if (AccountEntryFlow.Current(HttpContext) is { } entry)
+        {
+            entry.Challenge = challenge;
+            entry.Address = form.Email;
+        }
         ModelState.Clear();
         return Page(transaction, new PublicRegistrationForm { Intent = form.Intent, Challenge = challenge });
     }
@@ -68,6 +94,13 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
             ModelState.Clear();
             ModelState.AddModelError(string.Empty, new AccountPageText(Request).T("无法完成注册。请检查验证码和密码，或返回登录。"));
             return Page(transaction, new PublicRegistrationForm { Intent = form.Intent, Challenge = challenge });
+        }
+
+        if (AccountEntryFlow.Current(HttpContext) is { } entry)
+        {
+            await HttpContext.RequestServices.GetRequiredService<LoginSessionService>()
+                .SignInAsync(HttpContext, account, false, emailLogin: true);
+            return LocalRedirect(entry.ReturnUrl);
         }
 
         var result = new PublicRegistrationResult(challenge, account.Id, transaction.ClientId, transaction.Nonce, transaction.StateHash);

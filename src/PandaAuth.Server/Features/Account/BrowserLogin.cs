@@ -13,6 +13,8 @@ public static class BrowserLogin
     // and its destination is fixed independently of request data.
     internal static IActionResult Complete(Controller controller, string? returnUrl)
     {
+        if (AccountEntryFlow.Current(controller.HttpContext) is { Ticket: not null } entry)
+            return controller.LocalRedirect(entry.ReturnUrl);
         var local = controller.Url.IsLocalUrl(returnUrl) ? returnUrl! : "/me/";
         if (local is "/me" or "/me/" or "/public/me" or "/public/me/")
         {

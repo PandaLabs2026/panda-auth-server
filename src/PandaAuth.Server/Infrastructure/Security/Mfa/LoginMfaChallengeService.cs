@@ -1,3 +1,4 @@
+using PandaAuth.Server.Features.Account;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
@@ -46,6 +47,11 @@ public sealed class LoginMfaChallengeService(IDataProtectionProvider protection,
     private void Issue(HttpContext context, LoginMfaChallenge challenge)
     {
         var payload = _protector.Protect(JsonSerializer.Serialize(challenge, PayloadOptions));
+        if (AccountEntryFlow.Current(context) is { } entry)
+        {
+            entry.Mfa = payload;
+            return;
+        }
         Cookies.AppendResponseCookie(context, CookieName, payload, new CookieOptions
         {
             HttpOnly = true,
@@ -61,7 +67,7 @@ public sealed class LoginMfaChallengeService(IDataProtectionProvider protection,
     /// <summary>读取并校验 pending 挑战；cookie 缺失、无法解保护或超期均返回 null（fail-closed）。</summary>
     public LoginMfaChallenge? Read(HttpContext context)
     {
-        var payload = Cookies.GetRequestCookie(context, CookieName);
+        var payload = AccountEntryFlow.Current(context) is { } entry ? entry.Mfa : Cookies.GetRequestCookie(context, CookieName);
         if (string.IsNullOrEmpty(payload))
             return null;
         LoginMfaChallenge? challenge;
@@ -84,11 +90,19 @@ public sealed class LoginMfaChallengeService(IDataProtectionProvider protection,
         return challenge;
     }
 
-    public void Clear(HttpContext context) => Cookies.DeleteCookie(context, CookieName, new CookieOptions
+    public void Clear(HttpContext context)
     {
-        HttpOnly = true,
-        SameSite = SameSiteMode.Lax,
-        Secure = context.Request.IsHttps,
-        Path = "/account",
-    });
+        if (AccountEntryFlow.Current(context) is { } entry)
+        {
+            entry.Mfa = null;
+            return;
+        }
+        Cookies.DeleteCookie(context, CookieName, new CookieOptions
+        {
+            HttpOnly = true,
+            SameSite = SameSiteMode.Lax,
+            Secure = context.Request.IsHttps,
+            Path = "/account",
+        });
+    }
 }
