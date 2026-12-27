@@ -208,7 +208,7 @@ public sealed partial class OrganizationProtocolJointTests
         }
     }
 
-    private sealed class Registry(string subject) : HttpMessageHandler
+    private sealed class Registry(string subject, TimeProvider clock) : HttpMessageHandler
     {
         internal int Writes;
         internal int Reads;
@@ -232,7 +232,7 @@ public sealed partial class OrganizationProtocolJointTests
             Assert.Equal(HttpMethod.Post, request.Method);
             Assert.Equal(path + "/profile", request.RequestUri!.AbsolutePath);
             Assert.True(long.TryParse(Assert.Single(request.Headers.GetValues("X-Account-Mfa-At")), out var time));
-            Assert.InRange(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - time, 0, 300);
+            Assert.InRange(clock.GetUtcNow().ToUnixTimeSeconds() - time, 0, 300);
             var body = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
             var id = body.GetProperty("requestId").GetGuid();
             Assert.NotEqual(Guid.Empty, id);
@@ -251,7 +251,7 @@ public sealed partial class OrganizationProtocolJointTests
         private readonly CookieContainer cookies = new();
 
         internal async Task<HttpResponseMessage> Send(string path, Ticket? ticket = null,
-            bool write = false, bool includeProof = true)
+            bool write = false, bool includeProof = true, Dictionary<string, string>? form = null)
         {
             var uri = new Uri(Account, path);
             Assert.Equal(Account.Host, uri.Host);
@@ -263,7 +263,8 @@ public sealed partial class OrganizationProtocolJointTests
             if (write)
             {
                 request.Headers.Add("Origin", Account.GetLeftPart(UriPartial.Authority));
-                if (includeProof) request.Headers.Add("X-CSRF-Token", ticket!.CsrfToken);
+                if (form is not null) request.Content = new FormUrlEncodedContent(form);
+                else if (includeProof) request.Headers.Add("X-CSRF-Token", ticket!.CsrfToken);
                 if (path == Detail + "/profile")
                     request.Content = JsonContent.Create(new
                     {
@@ -282,6 +283,12 @@ public sealed partial class OrganizationProtocolJointTests
             using var challenge = await Send("/org/login?returnUrl=" + Uri.EscapeDataString(Target));
             Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
             var address = challenge.Headers.Location!;
+            VerifyChallenge(address);
+            return address;
+        }
+
+        private static void VerifyChallenge(Uri address)
+        {
             Assert.True(address.GetLeftPart(UriPartial.Path) == new Uri(Account, PandaAuthEndpoints.Authorization).AbsoluteUri);
             var query = QueryHelpers.ParseQuery(address.Query);
             Assert.Equal(OrganizationClient.Id, query["client_id"].ToString());
@@ -289,6 +296,32 @@ public sealed partial class OrganizationProtocolJointTests
             Assert.Equal(OpenIddictConstants.CodeChallengeMethods.Sha256, query["code_challenge_method"].ToString());
             Assert.True(OrganizationClient.ExactScopes(query["scope"].ToString().Split(' ')));
             Assert.False(query.ContainsKey("client_secret"));
+        }
+
+        internal Browser SeparateJar() => new(center, auth);
+
+        internal async Task<Uri> Renew(Ticket expired)
+        {
+            const string path = "/org/reauthenticate";
+            var form = new Dictionary<string, string> { ["revision"] = expired.Revision, ["returnUrl"] = Target };
+            using var missing = await Send(path, write: true, form: form);
+            Assert.Equal(HttpStatusCode.Forbidden, missing.StatusCode);
+            form["__RequestVerificationToken"] = expired.CsrfToken;
+            form["revision"] = "old";
+            using var stale = await Send(path, write: true, form: form);
+            Assert.Equal(HttpStatusCode.BadRequest, stale.StatusCode);
+            form["revision"] = expired.Revision;
+            form["returnUrl"] = "/me/organizations";
+            using var invalid = await Send(path, write: true, form: form);
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            form["returnUrl"] = Target;
+            using var start = await Send(path, write: true, form: form);
+            Assert.Equal(HttpStatusCode.Redirect, start.StatusCode);
+            var address = start.Headers.Location!;
+            VerifyChallenge(address);
+            Assert.Equal("login", QueryHelpers.ParseQuery(address.Query)["prompt"].ToString());
+            using var replay = await Send(path, write: true, form: form);
+            Assert.Equal(HttpStatusCode.Unauthorized, replay.StatusCode);
             return address;
         }
 
@@ -321,9 +354,9 @@ public sealed partial class OrganizationProtocolJointTests
             Assert.Equal(HttpStatusCode.Unauthorized, session.StatusCode);
         }
 
-        internal async Task<Uri> Authorize(SignIn? signIn)
+        internal async Task<Uri> Authorize(SignIn? signIn, Uri? challenge = null)
         {
-            var address = await Challenge();
+            var address = challenge ?? await Challenge();
             var query = QueryHelpers.ParseQuery(address.Query);
             using var redirect = await auth.GetAsync(address);
             Assert.Equal(HttpStatusCode.Redirect, redirect.StatusCode);
@@ -334,9 +367,9 @@ public sealed partial class OrganizationProtocolJointTests
             return result;
         }
 
-        internal async Task<Ticket> Enter(SignIn? signIn = null)
+        internal async Task<Ticket> Enter(SignIn? signIn = null, Uri? challenge = null)
         {
-            var redirect = await Authorize(signIn);
+            var redirect = await Authorize(signIn, challenge);
             using var reply = await Send(redirect.PathAndQuery);
             Assert.Equal(HttpStatusCode.Redirect, reply.StatusCode);
             Assert.Equal(Target, reply.Headers.Location?.OriginalString);
@@ -348,8 +381,10 @@ public sealed partial class OrganizationProtocolJointTests
         }
     }
 
-    [Fact]
-    public async Task Code_exchange_online_checks_logout_and_new_login_remain_bound_to_one_session()
+    private sealed record Scenario(Browser First, SignIn Login,
+        LoginClock Clock, Registry Registry, Availability Health, PersonalBrowser Personal);
+
+    private static async Task WithHosts(Func<Scenario, Task> run)
     {
         var clock = new LoginClock();
         var secret = RandomNumberGenerator.GetBytes(20);
@@ -378,7 +413,8 @@ public sealed partial class OrganizationProtocolJointTests
         builder.Configuration["Registry:Token"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var health = new Availability();
         Center.ConfigureJoint(builder, credential, () => new Backchannel(issuer.GetTestServer(), health));
-        using var registry = new Registry(user.Id);
+        builder.Services.AddSingleton<TimeProvider>(clock);
+        using var registry = new Registry(user.Id, clock);
         builder.Services.AddHttpClient("registry").ConfigurePrimaryHttpMessageHandler(() => registry);
         await using var site = Center.Build(builder);
         Assert.IsType<TestServer>(site.Services.GetRequiredService<IServer>());
@@ -397,8 +433,45 @@ public sealed partial class OrganizationProtocolJointTests
         }) { BaseAddress = Account };
         var personal = new PersonalBrowser(me, issuerClient, user.Id);
         var first = new Browser(siteClient, issuerClient);
-        var other = new Browser(siteClient, issuerClient);
         var signedIn = new SignIn(user.Email!, password, secret, clock);
+        await run(new Scenario(first, signedIn, clock, registry, health, personal));
+    }
+
+    [Fact]
+    public Task Expired_mfa_requires_a_fresh_login_and_an_explicit_new_write() =>
+        WithHosts(async scenario =>
+        {
+            var (first, signedIn, clock, registry, _, _) = scenario;
+            var ticket = await first.Enter(signedIn);
+            var write = Detail + "/profile";
+            using var detail = await first.Send(Detail, ticket);
+            Assert.Equal(HttpStatusCode.OK, detail.StatusCode);
+            clock.Now = clock.Now.AddMinutes(6);
+            using var expired = await first.Send(write, ticket, true);
+            Assert.Equal((HttpStatusCode)428, expired.StatusCode);
+            Assert.Equal(0, registry.Writes);
+
+            var address = await first.Renew(ticket);
+            using var missing = await first.Send("/org/api/session");
+            Assert.Equal(HttpStatusCode.Unauthorized, missing.StatusCode);
+            var current = await first.Enter(signedIn, address);
+            Assert.False(ticket.Revision == current.Revision);
+            using var stale = await first.Send(write, ticket, true);
+            Assert.Equal(HttpStatusCode.Unauthorized, stale.StatusCode);
+            Assert.Equal(0, registry.Writes);
+            using var confirmed = await first.Send(write, current, true);
+            Assert.Equal(HttpStatusCode.OK, confirmed.StatusCode);
+            Assert.Equal(1, registry.Writes);
+        });
+
+    [Fact]
+    public Task Code_exchange_online_checks_logout_and_new_login_remain_bound_to_one_session() =>
+        WithHosts(CheckSharedSession);
+
+    private static async Task CheckSharedSession(Scenario scenario)
+    {
+        var (first, signedIn, clock, registry, health, personal) = scenario;
+        var other = first.SeparateJar();
         await first.RejectWrongAddressAndCancel();
         await personal.Enter(signedIn, canManage: true);
         var ticket = await first.Enter();
@@ -418,9 +491,9 @@ public sealed partial class OrganizationProtocolJointTests
         Assert.Equal(1, registry.Writes);
 
         // A different cookie jar cannot redeem the code. Its original flow must also fail after SSO logout.
-        var pending = new Browser(siteClient, issuerClient);
+        var pending = first.SeparateJar();
         var callback = await pending.Authorize(null);
-        await new Browser(siteClient, issuerClient).Interrupted(callback.PathAndQuery);
+        await first.SeparateJar().Interrupted(callback.PathAndQuery);
         health.FailLogout = true;
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await first.Send("/org/logout", ticket, true)).StatusCode);
         health.FailLogout = false;
