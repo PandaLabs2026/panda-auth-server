@@ -17,6 +17,7 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
   let opened = 0;
   let entitlementFailures = 0;
   let historyChecks = 0;
+  const checkedForms = new Set();
   const events = [];
   const expression = (fn, args) => '(' + fn.toString() + ')(' + JSON.stringify(args) + ')';
   function check(value) { if (!value) throw new Error('Bamboo browser assertion'); }
@@ -56,6 +57,20 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
         if (location) inspect(new URL(location, redirectResponse.url).href, true, false, redirectResponse.status);
       }
     }
+    if (!control && method === 'Network.responseReceived' && params.type === 'Document') {
+      const { response } = params;
+      const path = new URL(response.url);
+      if (path.origin === origin && forms.includes(path.pathname)) {
+        const headers = Object.fromEntries(Object.entries(response.headers).map(([key, value]) => [key.toLowerCase(), value]));
+        const policy = headers['content-security-policy'] || '';
+        const protectedForm = response.status === 200 && !response.fromServiceWorker &&
+          headers['cache-control']?.includes('no-store') && headers['referrer-policy'] === 'no-referrer' &&
+          headers['x-frame-options'] === 'DENY' && ["default-src 'self'", "script-src 'none'",
+            "worker-src 'none'", "frame-ancestors 'none'"].every(rule => policy.includes(rule));
+        if (!protectedForm) violation = true;
+        else checkedForms.add(path.pathname);
+      }
+    }
     if (method === 'Network.responseReceived' && params.response.url === product + '/api/internet/entitlement' &&
         params.response.status === 503) entitlementFailures++;
     if (method === 'Page.frameNavigated' && !params.frame.parentId) inspect(params.frame.url, true, true, 'document');
@@ -75,7 +90,9 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
     stage = path;
     await waitFor(() => evaluate('location.href === ' + JSON.stringify(origin + path) +
       ' && document.readyState === "complete" && document.forms.length > 0'), 'clean form');
+    check(checkedForms.has(path));
     check(await evaluate('document.documentElement.lang === ' + JSON.stringify(language)));
+    check(await evaluate('!document.scripts.length && !navigator.serviceWorker?.controller && !document.referrer.includes("?")'));
     check(await evaluate('Array.from(document.forms).every(f => f.method === "post" && f.action === location.href && ' +
       'f.elements.EntryStamp && f.elements.__RequestVerificationToken && !f.elements.Intent && !f.elements.Continuation && !f.elements.ReturnUrl)'));
     check(await evaluate('!document.documentElement.innerHTML.includes("auth.pandacloud.cc") && ' +
