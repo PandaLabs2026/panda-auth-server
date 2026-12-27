@@ -1,9 +1,18 @@
+using System.Security.Claims;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using OpenIddict.Abstractions;
+using OpenIddict.Server;
+using OpenIddict.Server.AspNetCore;
 using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.SessionState;
 using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Server.Infrastructure.Security.Mfa;
+using PandaAuth.Shared;
 using Xunit;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 
@@ -11,6 +20,95 @@ namespace PandaAuth.Tests;
 
 public sealed class OrganizationClientTests
 {
+    [Theory]
+    [InlineData(AccountAudience.Public)]
+    [InlineData(AccountAudience.Platform)]
+    public async Task Shared_login_preserves_the_same_session_through_exchange_and_revokes_it_only(AccountAudience audience)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [LoginSessionService.AccountSsoKey] = "true",
+            [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
+            [AccountAdmission.UnifiedConfigurationKey] = "true"
+        }).Build();
+        using var provider = TestUserStoreHost.Create(configuration: config);
+        var users = provider.GetRequiredService<UserService>();
+        var user = new PandaUser { Audience = audience, UserName = "member", Email = "member@example.test", EmailConfirmed = true };
+        Assert.True((await users.CreateAsync(user)).Succeeded);
+        await provider.GetRequiredService<IOpenIddictApplicationManager>().CreateAsync(
+            OrganizationClient.Descriptor(new string('x', 48)));
+
+        string cookie;
+        using (var scope = provider.CreateScope())
+        {
+            var login = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+            login.Request.Scheme = "https";
+            login.Request.Host = new HostString("localhost");
+            await scope.ServiceProvider.GetRequiredService<LoginSessionService>()
+                .SignInWithMfaAsync(login, user, MfaClaimTypes.Totp, emailLogin: true);
+            cookie = login.Response.Headers.SetCookie.Single()!.Split(';')[0];
+        }
+        var controller = TestUserStoreHost.CreateAuthorizationController(provider);
+        var context = controller.HttpContext;
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("localhost");
+        context.Request.Headers.Cookie = cookie;
+        context.Features.Set(new OpenIddictServerAspNetCoreFeature
+        {
+            Transaction = new OpenIddictServerTransaction { Request = new OpenIddictRequest
+            {
+                ClientId = OrganizationClient.Id, ResponseType = ResponseTypes.Code,
+                RedirectUri = OrganizationClient.Callback, State = "state", Nonce = "nonce",
+                CodeChallengeMethod = CodeChallengeMethods.Sha256, CodeChallenge = new string('x', 43),
+                Scope = "openid profile"
+            } }
+        });
+        var code = Assert.IsType<SignInResult>(await controller.Authorize()).Principal!;
+        Assert.True(OrganizationClient.HasPublicIdentity(code));
+        Assert.True(AccountEmailLogin.Satisfied(config, OrganizationClient.Id, code, user));
+        var sid = Assert.Single(code.FindAll(PandaAuthClaims.SsoSessionId)).Value;
+        var access = await controller.CreatePrincipalAsync(user, code.GetScopes(), code, Claims.AuthenticationTime,
+            AccountAudience.Public, client: OrganizationClient.Id);
+        access.SetPresenters([OrganizationClient.Id]);
+        Assert.True(OrganizationClient.HasPublicIdentity(access));
+        Assert.Equal(sid, Assert.Single(access.FindAll(PandaAuthClaims.SsoSessionId)).Value);
+        Assert.Empty(access.FindAll(Claims.Email));
+        Assert.Empty(access.FindAll(Claims.Role));
+        foreach (var name in new[] { MfaClaimTypes.Method, MfaClaimTypes.VerifiedAt })
+        {
+            var claim = Assert.Single(access.FindAll(name));
+            Assert.Equal(Assert.Single(code.FindAll(name)).Value, claim.Value);
+            Assert.Contains(Destinations.IdentityToken, claim.GetDestinations());
+            Assert.Contains(Destinations.AccessToken, claim.GetDestinations());
+        }
+        var revocations = provider.GetRequiredService<SessionRevocationService>();
+        var guard = new RejectRevokedSsoSession(revocations, users, config, provider);
+        async Task Check(ClaimsPrincipal ticket, bool authorizationCode, bool denied)
+        {
+            var authentication = new OpenIddictServerEvents.ProcessAuthenticationContext(new OpenIddictServerTransaction
+            {
+                Request = new OpenIddictRequest { ClientId = OrganizationClient.Id,
+                    GrantType = authorizationCode ? GrantTypes.AuthorizationCode : null }
+            });
+            if (authorizationCode) authentication.AuthorizationCodePrincipal = ticket;
+            else authentication.AccessTokenPrincipal = ticket;
+            await guard.HandleAsync(authentication);
+            Assert.Equal(denied, authentication.IsRejected);
+            if (denied) Assert.Equal(authorizationCode ? Errors.InvalidGrant : Errors.InvalidToken, authentication.Error);
+        }
+        await Check(code, true, false);
+        await Check(access, false, false);
+        var other = await TestUserStoreHost.AuthenticatedPrincipalAsync(provider, user, emailLogin: true);
+        var second = await controller.CreatePrincipalAsync(user, code.GetScopes(), other,
+            audience: AccountAudience.Public, client: OrganizationClient.Id);
+        second.SetPresenters([OrganizationClient.Id]);
+        Assert.NotEqual(sid, Assert.Single(second.FindAll(PandaAuthClaims.SsoSessionId)).Value);
+        await revocations.RevokeAsync(PandaAuthSessionApi.SsoPartition, sid, default);
+        await Check(code, true, true);
+        await Check(access, false, true);
+        await Check(second, false, false);
+    }
+
     [Fact]
     public void Descriptor_is_a_confidential_public_identity_without_registration_or_refresh()
     {

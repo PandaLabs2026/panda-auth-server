@@ -1,6 +1,8 @@
+using System.Security.Claims;
 using System.Text.Json;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Domain;
+using PandaAuth.Shared;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 
 namespace PandaAuth.Server.Infrastructure.Security;
@@ -40,6 +42,12 @@ internal static class OrganizationClient
         !string.IsNullOrWhiteSpace(request.Nonce) && !string.IsNullOrWhiteSpace(request.State) &&
         request.CodeChallengeMethod == CodeChallengeMethods.Sha256 && !string.IsNullOrWhiteSpace(request.CodeChallenge) &&
         ExactScopes(request.GetScopes());
+
+    internal static bool HasPublicIdentity(ClaimsPrincipal principal) =>
+        principal.FindAll(AccountAdmission.PublicLoginContextClaim).ToArray() is [{ Value: "true" }] &&
+        !principal.HasClaim(c => c.Type is AccountAdmission.PlatformAccessVersionClaim or
+            PandaAuthClaims.TenantId or PandaAuthClaims.TenantHost) &&
+        ExactScopes(principal.GetScopes());
 
     internal static bool ExactScopes(IEnumerable<string> scopes) =>
         new HashSet<string>(scopes, StringComparer.Ordinal).SetEquals([Scopes.OpenId, Scopes.Profile]);

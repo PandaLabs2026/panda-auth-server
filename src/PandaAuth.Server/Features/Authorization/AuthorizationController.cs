@@ -291,7 +291,7 @@ public sealed class AuthorizationController(
         if (request.ClientId == OrganizationClient.Id &&
             (!request.IsAuthorizationCodeGrantType() || request.RedirectUri != OrganizationClient.Callback ||
              !signInManager.AccountSsoEnabled || audience != AccountAudience.Public || tenantContextAccessor.Current is not null ||
-             !OrganizationClient.ExactScopes(authResult.Principal!.GetScopes())))
+             !OrganizationClient.HasPublicIdentity(authResult.Principal!)))
             return InvalidGrant("组织中心的登录条件已变更，请重新登录。");
         if (audience is null || !admission.Allows(user, independent ? AccountAudience.Public : audience)
             || (independent && (audience != AccountAudience.Platform || tenantContextAccessor.Current is not null
@@ -455,8 +455,8 @@ public sealed class AuthorizationController(
         }
         if (presenters.Contains(OrganizationClient.Id, StringComparer.Ordinal) &&
             (presenters.Length != 1 || !signInManager.AccountSsoEnabled || tenantContextAccessor.Current is not null ||
-             !principal.HasClaim(AccountAdmission.PublicLoginContextClaim, "true") || subjectTypes.Length != 1 ||
-             !OrganizationClient.ExactScopes(principal.GetScopes()) || !AccountSecurityVersion.Matches(principal, user) ||
+             !OrganizationClient.HasPublicIdentity(principal) || subjectTypes.Length != 1 ||
+             !AccountSecurityVersion.Matches(principal, user) ||
              !user.EmailConfirmed || user.EmailActivationPending || (user.LockoutEnabled && user.LockoutEnd > clock.GetUtcNow())))
             return UserinfoError(Errors.InvalidToken);
         var currentEmailClient = presenters.Any(presenter =>

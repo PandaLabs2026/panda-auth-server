@@ -260,6 +260,78 @@ public class AuthorizationUserinfoTests
         Assert.Equal(Errors.InsufficientScope, result.Properties!.Items[OpenIddictServerAspNetCoreConstants.Properties.Error]);
     }
 
+    [Theory]
+    [InlineData("public")]
+    [InlineData("unified-platform")]
+    [InlineData("disabled")]
+    [InlineData("separate-logout")]
+    [InlineData("not-unified")]
+    [InlineData("no-context")]
+    [InlineData("duplicate-context")]
+    [InlineData("mixed-context")]
+    [InlineData("platform-version")]
+    [InlineData("tenant-id")]
+    [InlineData("tenant-host")]
+    [InlineData("no-human")]
+    [InlineData("two-presenters")]
+    [InlineData("locale")]
+    [InlineData("missing-profile")]
+    [InlineData("stale")]
+    [InlineData("frozen")]
+    [InlineData("locked")]
+    [InlineData("activation-pending")]
+    [InlineData("unverified")]
+    public async Task Organization_requires_one_current_shared_public_identity(string mode)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [LoginSessionService.AccountSsoKey] = (mode != "disabled").ToString(),
+            [PandaAuthSessionApi.SharedLogoutEnabled] = (mode != "separate-logout").ToString(),
+            [AccountAdmission.UnifiedConfigurationKey] = (mode != "not-unified").ToString()
+        }).Build();
+        using var provider = TestUserStoreHost.Create(configuration: configuration);
+        var db = provider.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser
+        {
+            Id = "user-1", UserName = "person", SecurityStamp = "current",
+            Status = mode == "frozen" ? UserStatus.Frozen : UserStatus.Active,
+            Audience = mode == "unified-platform" ? AccountAudience.Platform : AccountAudience.Public,
+            EmailConfirmed = mode != "unverified", EmailActivationPending = mode == "activation-pending",
+            LockoutEnabled = mode == "locked", LockoutEnd = DateTimeOffset.MaxValue
+        };
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+        var principal = CreateAccessTokenPrincipal(["admin"], mode switch
+        {
+            "locale" => [Scopes.OpenId, Scopes.Profile, JwtRegisteredClaimNames.Locale],
+            "missing-profile" => [Scopes.OpenId],
+            _ => [Scopes.OpenId, Scopes.Profile]
+        });
+        principal.SetPresenters(mode == "two-presenters" ? [OrganizationClient.Id, "other"] : [OrganizationClient.Id]);
+        var identity = Assert.IsType<ClaimsIdentity>(principal.Identity);
+        if (mode != "no-human") identity.AddClaim(new Claim(PandaAuthClaims.SubjectType, PandaAuthClaims.SubjectTypes.Human));
+        identity.AddClaim(new Claim(PandaAuthClaims.SecurityVersion, mode == "stale" ? "old" : AccountSecurityVersion.From(user)));
+        if (mode != "no-context") identity.AddClaim(new Claim(AccountAdmission.PublicLoginContextClaim, "true"));
+        if (mode is "duplicate-context" or "mixed-context")
+            identity.AddClaim(new Claim(AccountAdmission.PublicLoginContextClaim, mode == "mixed-context" ? "false" : "true"));
+        if (mode == "platform-version") identity.AddClaim(new Claim(AccountAdmission.PlatformAccessVersionClaim, "1"));
+        if (mode == "tenant-id") identity.AddClaim(new Claim(PandaAuthClaims.TenantId, "another"));
+        if (mode == "tenant-host") identity.AddClaim(new Claim(PandaAuthClaims.TenantHost, "another.example.test"));
+        using var auth = BuildAuthenticationServices(principal, db);
+        var controller = TestUserStoreHost.CreateAuthorizationController(provider);
+        controller.ControllerContext.HttpContext.RequestServices = auth;
+        var result = await controller.Userinfo();
+        if (mode is not ("public" or "unified-platform"))
+        {
+            AssertInvalidToken(result);
+            return;
+        }
+        var data = Assert.IsType<Dictionary<string, object?>>(Assert.IsType<OkObjectResult>(result).Value);
+        Assert.Equal(user.Id, data[Claims.Subject]);
+        Assert.Equal("alice", data[Claims.Name]);
+        Assert.Equal(2, data.Count);
+    }
+
     private static void AssertInvalidToken(IActionResult result)
     {
         var forbidden = Assert.IsType<ForbidResult>(result);
