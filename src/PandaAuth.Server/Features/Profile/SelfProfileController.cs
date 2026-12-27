@@ -22,6 +22,29 @@ public sealed class SelfProfileController(SelfProfileService profiles, SecurityE
         catch (ProfileOperationException e) { return Error(e.Code, e.StatusCode); }
     }
 
+    [HttpGet("~" + PandaAuthProfileApi.TimeZone), Authorize(Policy = ProfileAccess.ReadPolicy)]
+    public async Task<IActionResult> ReadTimeZone([FromServices] IConfiguration config, CancellationToken ct)
+    {
+        if (!config.GetValue<bool>("Profile:AccountTimeZoneEnabled")) return Error("profile_unavailable", 404);
+        try { return Ok(new ProfileTimeZoneDto(await profiles.ReadTimeZoneAsync(ProfileAccess.ActorId(User)!, ct))); }
+        catch (ProfileOperationException e) { return Error(e.Code, e.StatusCode); }
+    }
+
+    [HttpPut("~" + PandaAuthProfileApi.TimeZone), Authorize(Policy = ProfileAccess.WritePolicy)]
+    [RequestSizeLimit(1024)]
+    public async Task<IActionResult> WriteTimeZone([FromServices] IConfiguration config, CancellationToken ct)
+    {
+        if (!config.GetValue<bool>("Profile:AccountTimeZoneEnabled")) return Error("profile_unavailable", 404);
+        try
+        {
+            var zone = SelfProfileInput.ParseTimeZone(await ReadJsonAsync(ct));
+            await profiles.WriteTimeZoneAsync(ProfileAccess.ActorId(User)!, zone, ct);
+            return Ok(new ProfileTimeZoneDto(zone));
+        }
+        catch (ProfileInputException e) { return Error(e.Code, e.StatusCode); }
+        catch (ProfileOperationException e) { return Error(e.Code, e.StatusCode); }
+    }
+
     [HttpGet("~" + PandaAuthProfileApi.Language), Authorize(Policy = ProfileAccess.ReadPolicy)]
     public async Task<IActionResult> ReadLanguage([FromServices] IConfiguration config, CancellationToken ct)
     {
