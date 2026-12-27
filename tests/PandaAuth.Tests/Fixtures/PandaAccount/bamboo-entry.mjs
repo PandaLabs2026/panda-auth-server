@@ -16,6 +16,9 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
   let issuerRequests = 0;
   let opened = 0;
   let entitlementFailures = 0;
+  let lastSessionStatus = 0;
+  let lastEntitlementStatus = 0;
+  let failedScripts = 0;
   let historyChecks = 0;
   const checkedForms = new Set();
   const events = [];
@@ -29,7 +32,8 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
     if (!control && site !== origin && site !== product) violation = true;
     if (!document) return;
     const path = fixed.includes(pathname) ? pathname : '/other';
-    if (events.length < 50) events.push([site === product ? 'Bamboo' : site === origin ? 'Account' : 'other', path, status]);
+    if (events.length === 7) events.shift();
+    events.push([site === product ? 'Bamboo' : site === origin ? 'Account' : 'other', path, status]);
     if (control) return;
     if (site === origin && forms.includes(pathname)) {
       if (hash || search) violation = true;
@@ -71,8 +75,15 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
         else checkedForms.add(path.pathname);
       }
     }
-    if (method === 'Network.responseReceived' && params.response.url === product + '/api/internet/entitlement' &&
-        params.response.status === 503) entitlementFailures++;
+    if (method === 'Network.responseReceived') {
+      const { url, status } = params.response;
+      if (url === product + '/api/internet/session') lastSessionStatus = status;
+      if (url === product + '/api/internet/entitlement') {
+        lastEntitlementStatus = status;
+        if (status === 503) entitlementFailures++;
+      }
+      if (params.type === 'Script' && status >= 400) failedScripts++;
+    }
     if (method === 'Page.frameNavigated' && !params.frame.parentId) inspect(params.frame.url, true, true, 'document');
   }
   async function history() {
@@ -216,8 +227,10 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
     if (!shared) {
       stage = 'entitlement-unavailable';
       await waitFor(() => evaluate('document.body?.innerText.includes("暂时无法核对方案，请重试。")'), 'entitlement failure');
+      stage = 'check-disabled-opening';
       check(entitlementFailures === 1 && !opened && await evaluate('Array.from(document.querySelectorAll("button")).some(b => ' +
         'b.innerText === "创建个人空间" && b.disabled)'));
+      stage = 'retry-entitlement';
       await clickLabel('重新核对');
     }
     stage = 'personal-offer';
@@ -283,7 +296,10 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
     await history();
     console.log('Bamboo browser checks passed', journeyMode, { authorizations, callbacks, opened, issuerRequests, historyChecks });
   } catch {
-    console.error('Bamboo entry stage', stage, { violation, issuerRequests, authorizations, callbacks, opened, historyChecks }, events.slice(-7));
+    console.error('Bamboo entry stage', stage, {
+      violation, issuerRequests, authorizations, callbacks, opened, historyChecks, failedScripts,
+      lastSessionStatus, lastEntitlementStatus, entitlementFailures,
+    }, events);
     throw new Error('Bamboo entry check failed');
   } finally {
     socket.removeEventListener('message', observe);
