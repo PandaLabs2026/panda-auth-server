@@ -75,6 +75,14 @@
   <PropertyGroup Condition="'$(OrganizationJoint)' == 'true'">
     <DefineConstants>$(DefineConstants);ORGANIZATION_JOINT</DefineConstants>
   </PropertyGroup>
+  <ItemGroup Condition="'$(OrganizationProtocolJoint)' == 'true'">
+    <ProjectReference Include="../../../panda-account-organization/server/Organization.csproj" Aliases="OrgHost" />
+    <ProjectReference Include="../../../panda-account-web/src/PandaAuth.Me/PandaAuth.Me.csproj" Aliases="AccountWeb"
+                      Condition="'$(PandaAccountBrowserJoint)' != 'true'" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(OrganizationProtocolJoint)' != 'true'">
+    <Compile Remove="OrganizationProtocolJointTests*.cs" />
+  </ItemGroup>
   <ItemGroup Condition="'$(OrganizationJoint)' == 'true'">
     <ProjectReference Include="../../../panda-oasis-server/src/oasis/oasis.csproj" Aliases="OasisHost" />
     <ProjectReference Include="../../../panda-oasis-server/tests/oasis.tests/oasis.tests.csproj" Aliases="OasisFixtures" />

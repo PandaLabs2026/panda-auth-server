@@ -32,6 +32,13 @@ internal static class TestUserStoreHost
         IConfiguration? configuration = null)
     {
         var services = new ServiceCollection();
+        Configure(services, options, passwordHasher, clock, configuration);
+        return services.BuildServiceProvider();
+    }
+
+    internal static void Configure(IServiceCollection services, AuthOptions? options = null,
+        IPasswordHasher? passwordHasher = null, TimeProvider? clock = null, IConfiguration? configuration = null)
+    {
         services.AddLogging();
         services.AddControllersWithViews();
         services.AddAntiforgery();
@@ -71,8 +78,6 @@ internal static class TestUserStoreHost
         }
 
         if (clock is not null) services.AddSingleton(clock);
-
-        return services.BuildServiceProvider();
     }
 
     /// <summary>

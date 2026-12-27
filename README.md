@@ -118,6 +118,12 @@ The optional HTTPS-only `POST /internal/v1/provisioning/resolve` route requires 
 
 Only the current human platform principal for `panda-account-admin-web` can receive `provisioning_mfa=true` from UserInfo. Verification expires after ten minutes. The BFF checks UserInfo per request and Account Server separately checks the provision grant.
 
+### Organization sign-in in memory
+
+Use matching sibling checkouts of Account Web, Account Organization, Auth Share, BFF and SDK. Build the Web and Organization frontends first. From this repository run `dotnet test tests/PandaAuth.Tests/PandaAuth.Tests.csproj -p:OrganizationProtocolJoint=true --filter FullyQualifiedName~OrganizationProtocolJointTests` under the normal capacity check. Keep this option separate from the browser and PostgreSQL profiles.
+
+The three TestServer hosts exercise Account email and TOTP login, both confidential clients, PKCE, the personal management link decision, UserInfo, machine session checks and revocation in both directions. The test checks cancellation, an incorrect callback, stale tickets, a pending code at logout and recovery after a lost acknowledgement. It uses an in-memory Auth store, ephemeral keys and a synthetic Registry. It models the two Account routing rewrites, without starting an ingress, a browser or a database service. Recheck the actual ingress, persisted registrations and grants separately.
+
 ### Organization opening on isolated PostgreSQL
 
 Build the sibling Account Server and Account Admin (including frontend assets) in Debug, then build `tests/PandaAuth.Tests` with both `-p:PandaAccountBrowserJoint=true` and `-p:OrganizationJoint=true`. The latter includes the sibling Oasis Server and its test fixture. Use the normal isolated PandaAuth PostgreSQL test settings, an owner-only absolute `TMPDIR`, `JOINT_PG_BIN` pointing to PostgreSQL 19 binaries, Node with WebSocket support and `PANDA_ACCOUNT_TEST_CHROMIUM`. Run `bash tests/PandaAuth.Tests/Fixtures/PandaAccount/run-organizations.sh` as an unprivileged user.

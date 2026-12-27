@@ -163,9 +163,11 @@ internal static class TestGrants
     }
 
     /// <summary>标准 RFC 6238（SHA1/30s/6 位）生成当前验证码——独立于生产 TotpVerifier 实现，互为印证。</summary>
-    internal static string TotpCode(byte[] secret)
+    internal static string TotpCode(byte[] secret) => TotpCode(secret, DateTimeOffset.UtcNow);
+
+    internal static string TotpCode(byte[] secret, DateTimeOffset at)
     {
-        var step = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30;
+        var step = at.ToUnixTimeSeconds() / 30;
         Span<byte> counter = stackalloc byte[8];
         for (var index = counter.Length - 1; index >= 0; index--)
         {
