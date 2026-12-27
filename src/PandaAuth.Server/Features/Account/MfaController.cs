@@ -207,11 +207,14 @@ public sealed partial class MfaController(
     [ValidateAntiForgeryToken]
     public async Task<IActionResult> ConfirmUserTotp([FromBody] ConfirmTotpRequest? request, CancellationToken cancellationToken)
     {
+        var hosted = Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityMfa);
+        // 托管安全页按 403 提示重新验证。Cookie 方案会把 Forbid 转为页面跳转。
+        IActionResult Denied() => hosted ? StatusCode(StatusCodes.Status403Forbidden) : Forbid();
+
         var user = await CurrentAsync();
-        if (user is null || mfa is null) return Forbid();
+        if (user is null || mfa is null) return Denied();
         if (request is null) return BadRequest(new { error = "请求体缺失。" });
-        var first = Request.Path.StartsWithSegments(PandaAuthProfileApi.HostedSecurityMfa) &&
-            !await mfa.HasVerifiableFactorAsync(user.Id, cancellationToken);
+        var first = hosted && !await mfa.HasVerifiableFactorAsync(user.Id, cancellationToken);
         try
         {
             if (first)
@@ -219,12 +222,12 @@ public sealed partial class MfaController(
                 if (RateGate(user.Id) is { } limited) return limited;
                 if (request.EnrollmentProof is not { Length: > 0 and <= 2048 } proof ||
                     EnrollmentProtector(user, request.FactorId).Unprotect(proof) != "first")
-                    return Forbid();
+                    return Denied();
             }
             if (!await mfa.ConfirmEnrollmentAsync(user.Id, User, request.FactorId, request.Code, cancellationToken, first))
                 return BadRequest(new { error = "验证码错误或已过期。" });
         }
-        catch (Exception error) when (error is MfaPolicyException or CryptographicException) { return Forbid(); }
+        catch (Exception error) when (error is MfaPolicyException or CryptographicException) { return Denied(); }
         await sessions.MarkMfaAsync(HttpContext, MfaClaimTypes.Totp);
         if (notices is not null) await notices.SendAsync(user, AccountNotice.AuthenticatorChanged);
         await RecordSecurityEventAsync("user.totp_enrolled", user.Id, MfaClaimTypes.Totp, null, cancellationToken);
