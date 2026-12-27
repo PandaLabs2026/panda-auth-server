@@ -20,6 +20,30 @@ public static partial class SelfProfileInput
 {
     public const int MaxJsonBytes = 16 * 1024;
 
+    internal static string? ParseTimeZone(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 2, AllowDuplicateProperties = false });
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || root.GetPropertyCount() != 1 ||
+                !root.TryGetProperty("timeZone", out var value)) throw InvalidRequest();
+            if (value.ValueKind == JsonValueKind.Null) return null;
+            if (value.ValueKind != JsonValueKind.String) throw InvalidRequest();
+            var zone = value.GetString()!;
+            if (zone == "UTC") return zone;
+            if (zone.Length > 128 || !RegionId().IsMatch(zone) ||
+                !TimeZoneInfo.TryFindSystemTimeZoneById(zone, out var info) || !info.HasIanaId)
+                throw InvalidValue();
+            return zone;
+        }
+        catch (JsonException) { throw InvalidRequest(); }
+        catch (InvalidOperationException) { throw InvalidRequest(); }
+    }
+
+    [GeneratedRegex(@"\A[A-Za-z]+(?:/[A-Za-z0-9_+-]+)+\z", RegexOptions.CultureInvariant)]
+    private static partial Regex RegionId();
+
     public static ProfileTextPatch ParsePatch(string json)
     {
         if (Encoding.UTF8.GetByteCount(json) > MaxJsonBytes)

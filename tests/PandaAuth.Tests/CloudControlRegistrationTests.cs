@@ -50,6 +50,109 @@ public sealed class CloudControlRegistrationTests
             ["Auth:CloudControl:ConsoleReadAndCheckOnly"]=consoleOnly.ToString()
         }).Build();
 
+    internal const string Health = "--register-cloud-control-console-executor-health";
+    internal static IConfiguration HealthConfig(string connection, string folder)
+    {
+        var config = Config(connection);
+        config["Auth:CloudControl:ConsoleExecutorHealthOnly"] = "true";
+        config["PANDA_AUTH_CONSOLE_JOURNAL"] = folder;
+        config["PANDA_AUTH_CONSOLE_ATTEMPT"] = Guid.NewGuid().ToString("N");
+        config["PANDA_AUTH_CLIENT_AUDIT_CONNECTION"] = connection;
+        return config;
+    }
+
+    internal static Task<int> Registration(string arg, IConfiguration config) =>
+        CloudControlRegistrationCommand.RunAsync([arg], config, Environment(), TextWriter.Null);
+
+    [PostgresFact]
+    public async Task ExecutorHealthBatchRequiresExistingReaderAndRecoversExactlyThreePermissions()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        await PrepareAsync(scope.ServiceProvider);
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var connection = db.Database.GetConnectionString()!;
+        var folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            var config = HealthConfig(connection, folder.FullName);
+            Task<int> Run(string suffix) => Registration(Health + suffix, config);
+            Assert.Equal(2, await Run("-batch"));
+            Assert.Empty(folder.GetFiles());
+            var p0 = Config(connection, consoleOnly: true);
+            Assert.Equal(0, await Registration(CloudControlRegistrationCommand.ConsoleArgument, p0));
+            var before = await SnapshotAsync(db);
+            Assert.Equal(2, await Registration(Health + "-batch", p0));
+            Assert.Equal(2, await Registration(CloudControlRegistrationCommand.Argument, config));
+            Assert.Equal(2, await Run(""));
+            Assert.Equal(0, await Run("-audit"));
+            Assert.Empty(folder.GetFiles());
+            Assert.Equal(0, await Run("-batch"));
+            var bytes = await File.ReadAllBytesAsync(Assert.Single(folder.GetFiles()).FullName);
+            config["PANDA_AUTH_CONSOLE_RECEIPT_SHA256"] = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+            var after = await SnapshotAsync(db);
+            foreach (var (key, original) in before)
+            {
+                Assert.Equal(original.ClientSecret, after[key].ClientSecret);
+                if (key != FirstPartyClients.CloudConsoleWeb)
+                {
+                    Assert.Equal(original.ConcurrencyToken, after[key].ConcurrencyToken);
+                    continue;
+                }
+                static string[] PermissionsOf(OpenIddictEntityFrameworkCoreApplication app) =>
+                    System.Text.Json.JsonSerializer.Deserialize<string[]>(app.Permissions!)!;
+                Assert.Empty(PermissionsOf(original).Except(PermissionsOf(after[key])));
+                Assert.Equal(new[] { "scp:cloud.resources.manage", "scp:fleet.approve", "scp:fleet.platform.operate" },
+                    PermissionsOf(after[key]).Except(PermissionsOf(original)).Order(StringComparer.Ordinal));
+            }
+            Assert.Equal(2, await Registration(Health + "-batch", HealthConfig(connection, folder.FullName)));
+            Assert.Equal(2, await Registration(CloudControlRegistrationCommand.Recover, config));
+            Assert.Equal(0, await Run("-recover"));
+            Assert.Equal(2, await Run("-recover"));
+            Assert.False(await db.Set<OpenIddictEntityFrameworkCoreScope>().AsNoTracking()
+                .AnyAsync(x => x.Name == CloudControlScopes.ResourcesManage));
+            foreach (var (key, row) in await SnapshotAsync(db)) Assert.Equal(before[key].Permissions, row.Permissions);
+            Assert.Equal(0, await Registration(CloudControlRegistrationCommand.ConsoleArgument, p0));
+        }
+        finally { folder.Delete(true); }
+    }
+
+    [PostgresTheory]
+    [InlineData("wrong-audience")]
+    [InlineData("missing-approve")]
+    [InlineData("changed-after")]
+    public async Task ExecutorHealthBatchRejectsFleetScopeDrift(string scenario)
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        await PrepareAsync(scope.ServiceProvider);
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var connection = db.Database.GetConnectionString()!;
+        var folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            var config = HealthConfig(connection, folder.FullName);
+            Assert.Equal(0, await Registration(CloudControlRegistrationCommand.ConsoleArgument, Config(connection, consoleOnly:true)));
+            if (scenario == "changed-after")
+            {
+                Assert.Equal(0, await Registration(Health+"-batch", config));
+                config["PANDA_AUTH_CONSOLE_RECEIPT_SHA256"] = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+                    await File.ReadAllBytesAsync(Assert.Single(folder.GetFiles()).FullName)));
+                await db.Database.ExecuteSqlRawAsync("""UPDATE public."OpenIddictScopes" SET "DisplayName"='changed' WHERE "Name"='fleet.approve'""");
+            }
+            else if (scenario == "missing-approve")
+                await db.Database.ExecuteSqlRawAsync("""DELETE FROM public."OpenIddictScopes" WHERE "Name"='fleet.approve'""");
+            else
+                await db.Database.ExecuteSqlRawAsync("""UPDATE public."OpenIddictScopes" SET "Resources"='["other"]' WHERE "Name"='fleet.platform.operate'""");
+            var before = await SnapshotAsync(db);
+            Assert.Equal(2, await Registration(Health + (scenario == "changed-after" ? "-recover" : "-batch"), config));
+            foreach (var (key, row) in await SnapshotAsync(db)) Assert.Equal(before[key].ConcurrencyToken, row.ConcurrencyToken);
+            Assert.Equal(scenario == "changed-after", await db.Set<OpenIddictEntityFrameworkCoreScope>().AsNoTracking()
+                .AnyAsync(x => x.Name == CloudControlScopes.ResourcesManage));
+        }
+        finally { folder.Delete(true); }
+    }
+
     [Theory]
     [InlineData("--register-cloud-control-only", "--migrate")]
     [InlineData("--register-cloud-control-unknown")]
@@ -428,9 +531,19 @@ public sealed class CloudControlRegistrationTests
     private static async Task<Dictionary<string,OpenIddictEntityFrameworkCoreApplication>> SnapshotAsync(PandaAuthDbContext db) =>
         (await db.Set<OpenIddictEntityFrameworkCoreApplication>().AsNoTracking().ToListAsync()).ToDictionary(row=>row.ClientId!);
 
-    internal static async Task PrepareAsync(IServiceProvider services)
+    private const string OperatorScope = "platform.application.operator";
+
+    internal static async Task PrepareAsync(IServiceProvider services, bool consoleCatalog = false)
     {
         var apps=services.GetRequiredService<IOpenIddictApplicationManager>();var scopes=services.GetRequiredService<IOpenIddictScopeManager>();
+        if (consoleCatalog)
+        {
+            foreach (var name in CloudConfigScopes.All)
+                await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = name,
+                    Resources = { CloudConfigScopes.Audience, CloudConfigScopes.IntrospectionClient } });
+            await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = OperatorScope,
+                Resources = { FirstPartyClients.OasisAdminOperatorIntrospector } });
+        }
         foreach(var name in PandaAuthScopes.FleetAll)
             await scopes.CreateAsync(new OpenIddictScopeDescriptor {Name=name,Resources={PandaAuthScopes.FleetApi}});
         await apps.CreateAsync(new OpenIddictApplicationDescriptor {ClientId=FirstPartyClients.FleetApi,ClientType=ClientTypes.Confidential,
@@ -449,6 +562,12 @@ public sealed class CloudControlRegistrationTests
                 foreach(var name in PandaAuthScopes.FleetAll)descriptor.Permissions.Add(Permissions.Prefixes.Scope+name);
             if(client is FirstPartyClients.CloudConsoleWeb or FirstPartyClients.FleetAdminWeb)
                 descriptor.Permissions.Add(Permissions.Scopes.Roles);
+            if (consoleCatalog && client == FirstPartyClients.CloudConsoleWeb)
+            {
+                descriptor.Permissions.Add(Permissions.Scopes.Email);
+                foreach (var name in CloudConfigScopes.All.Append(OperatorScope))
+                    descriptor.Permissions.Add(Permissions.Prefixes.Scope + name);
+            }
             if(client==FirstPartyClients.CloudOperationWeb)
                 descriptor.Permissions.Add(Permissions.Endpoints.Introspection);
             await apps.CreateAsync(descriptor);

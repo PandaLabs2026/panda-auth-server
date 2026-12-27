@@ -77,6 +77,11 @@ public sealed class SelfProfileProtocolTests
         Assert.Equal(HttpStatusCode.NotFound, write.StatusCode);
         await using var db = fixture.Context();
         Assert.Empty(await db.PublicAccountPreferences.ToListAsync());
+        using var zone = await browser.GetAsync(PandaAuthProfileApi.TimeZone);
+        Assert.Equal(HttpStatusCode.NotFound, zone.StatusCode);
+        using var reset = await browser.PutAsJsonAsync(PandaAuthProfileApi.TimeZone, new ProfileTimeZoneDto(null));
+        Assert.Equal(HttpStatusCode.NotFound, reset.StatusCode);
+        Assert.Empty(await db.PublicAccountTimeZones.ToListAsync());
     }
 
     [PostgresFact]
