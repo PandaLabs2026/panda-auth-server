@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.JsonWebTokens;
 using Npgsql;
 using OpenIddict.Abstractions;
 using PandaAuth.Server.Infrastructure.Persistence;
@@ -15,6 +16,8 @@ namespace PandaAuth.Server.Configuration;
 internal static class PublicWebClientRegistrationCommand
 {
     internal const string Argument = "--register-public-web-client-only";
+    internal const string SetProductLanguageArgument = "--set-public-product-language-only";
+    private const string LanguagePermission = Permissions.Prefixes.Scope + JwtRegisteredClaimNames.Locale;
     internal const string SetAccountCenterRegistrationArgument = "--set-account-center-registration-only";
     private const string Section = "Auth:PublicWebClientRegistration";
     private const string Issuer = "https://auth.pandacloud.cc/";
@@ -33,6 +36,7 @@ internal static class PublicWebClientRegistrationCommand
     internal static bool IsRequested(string[] args) =>
         args.Any(arg => arg.StartsWith("--register-public-web-client", StringComparison.Ordinal) ||
             arg.StartsWith("--register-public-drive-client", StringComparison.Ordinal) ||
+            arg.StartsWith("--set-public-product-language", StringComparison.Ordinal) ||
             arg.StartsWith("--set-account-center-registration", StringComparison.Ordinal));
 
     internal static async Task<int> RunAsync(string[] args, IConfiguration configuration,
@@ -43,7 +47,8 @@ internal static class PublicWebClientRegistrationCommand
 
         var section = configuration.GetSection(Section);
         var setEligibility = args is [SetAccountCenterRegistrationArgument];
-        if ((!setEligibility && args is not [Argument]) || !section.GetValue<bool>("Enabled") || configuration["Auth:Issuer"] != Issuer)
+        var setLanguage = args is [SetProductLanguageArgument];
+        if ((!setEligibility && !setLanguage && args is not [Argument]) || !section.GetValue<bool>("Enabled") || configuration["Auth:Issuer"] != Issuer)
             return Reject(output, "public_client_registration_closed");
 
         var clientId = section["ClientId"];
@@ -60,6 +65,10 @@ internal static class PublicWebClientRegistrationCommand
             (allowAccountCenterRegistration && !accountCenter) || (standaloneAccount && !accountCenter) ||
             accountAdmin != string.Equals(clientId, AccountAdminClient, StringComparison.Ordinal))
             return Reject(output, "public_client_registration_input_invalid");
+
+        var language = section["AllowAccountLanguage"];
+        if (setLanguage ? language is not ("true" or "false") || !IsExactLanguageClient(section) : language is not null)
+            return Reject(output, "public_product_language_input_invalid");
 
         var sessionSecret = section["SessionStateClientSecret"];
         if (section["Kind"] is not ("account-center" or "account-admin" or "product" or "invitation-only-product") ||
@@ -149,12 +158,26 @@ internal static class PublicWebClientRegistrationCommand
                     return Reject(output, "public_account_center_session_client_conflict");
             }
 
-            if (!await CreateOrMatchAsync(applications, descriptor, updateRegistration: setEligibility))
+            if (setLanguage && language == "true")
+            {
+                // UserInfo only. Never give a product a new API audience.
+                var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
+                var locale = await scopes.FindByNameAsync(JwtRegisteredClaimNames.Locale);
+                if (locale is null)
+                    await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = JwtRegisteredClaimNames.Locale });
+                else if (!(await scopes.GetResourcesAsync(locale)).IsEmpty)
+                    return Reject(output, "public_product_language_scope_mismatch");
+                descriptor.Permissions.Add(LanguagePermission);
+            }
+
+            if (!await CreateOrMatchAsync(applications, descriptor, updateRegistration: setEligibility,
+                    updateLanguage: setLanguage))
                 return Reject(output, "public_client_registration_conflict");
 
             await transaction.CommitAsync();
             OperationalCommand.Write(output, new { Schema = 1, Valid = true,
-                Operation = setEligibility ? "account-center-registration-eligibility-v1" : "public-web-client-registration-v1" });
+                Operation = setLanguage ? "public-product-language-v1" :
+                    setEligibility ? "account-center-registration-eligibility-v1" : "public-web-client-registration-v1" });
             return 0;
         }
         catch (Exception)
@@ -242,13 +265,21 @@ internal static class PublicWebClientRegistrationCommand
         }
     }
 
+    private static bool IsExactLanguageClient(IConfiguration section) =>
+        (section["ClientId"], section["Kind"], section["RedirectUri"], section["PostLogoutRedirectUri"]) is
+            (AccountEmailLogin.BambooWeb, "product",
+                "https://bamboo.pandacloud.cc/callback/pandaauth", "https://bamboo.pandacloud.cc/callback/logout/pandaauth")
+            or (AccountEmailLogin.OasisSharedWeb, "invitation-only-product",
+                "https://oasis.pandacloud.cc/signin-oidc", "https://oasis.pandacloud.cc/");
+
     private static async Task<bool> CreateOrMatchAsync(IOpenIddictApplicationManager applications,
-        OpenIddictApplicationDescriptor expected, bool requireExisting = false, bool updateRegistration = false)
+        OpenIddictApplicationDescriptor expected, bool requireExisting = false, bool updateRegistration = false,
+        bool updateLanguage = false)
     {
         var existing = await applications.FindByClientIdAsync(expected.ClientId!);
         if (existing is null)
         {
-            if (requireExisting || updateRegistration)
+            if (requireExisting || updateRegistration || updateLanguage)
                 return false;
             await applications.CreateAsync(expected);
             return true;
@@ -265,6 +296,12 @@ internal static class PublicWebClientRegistrationCommand
             var desired = expected.Properties[AccountAdmission.RegistrationProperty];
             needsUpdate = !JsonElement.DeepEquals(previous, desired);
             current.Properties[AccountAdmission.RegistrationProperty] = desired;
+        }
+        if (updateLanguage)
+        {
+            needsUpdate = expected.Permissions.Contains(LanguagePermission)
+                ? current.Permissions.Add(LanguagePermission)
+                : current.Permissions.Remove(LanguagePermission);
         }
         var matches = current.ApplicationType == expected.ApplicationType && current.ClientType == expected.ClientType &&
             current.ConsentType == expected.ConsentType && current.Permissions.SetEquals(expected.Permissions) &&
