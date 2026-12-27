@@ -571,6 +571,12 @@ static async Task RunServerAsync(string[] args)
     builder.Services.AddTransient<IStartupFilter, PandaAuth.Server.Features.Authorization.UserinfoHeadersStartupFilter>();
     var app = builder.Build();
 
+    app.Use((context, next) =>
+    {
+        PandaAuth.Server.Features.Account.AccountEntryPolicy.Isolate(context.Request, app.Configuration);
+        return next(context);
+    });
+
     // Keep discovery and authorization protocol authentication before the endpoint pipeline.
     app.UseAuthentication();
 

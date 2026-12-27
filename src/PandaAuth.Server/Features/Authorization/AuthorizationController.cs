@@ -89,13 +89,36 @@ public sealed class AuthorizationController(
         if (independent && (audience != AccountAudience.Platform || tenantContextAccessor.Current is not null))
             return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         var loginAudience = independent ? AccountAudience.Public : audience.Value;
-        var (loginScheme, authResult) = await signInManager.ForAuthorizationAsync(
-            HttpContext, LoginSessionService.SchemeFor(loginAudience), request.ClientId, workspace);
+        AccountEntryPolicy? entry = null;
+        if (AccountEntryPolicy.Selected(HttpContext, request.ClientId))
+        {
+            entry = AccountEntryPolicy.Read(HttpContext);
+            if (entry is null || audience != AccountAudience.Public || independent || tenantContextAccessor.Current is not null ||
+                request.ClientId != entry.ClientId || request.RedirectUri != entry.RedirectUri ||
+                request.ResponseType != ResponseTypes.Code || request.CodeChallengeMethod != CodeChallengeMethods.Sha256 ||
+                string.IsNullOrWhiteSpace(request.CodeChallenge) || string.IsNullOrWhiteSpace(request.Nonce) ||
+                string.IsNullOrWhiteSpace(request.State))
+                return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        }
+
+        var scheme = LoginSessionService.SchemeFor(loginAudience);
+        var (loginScheme, authResult) = entry is { Shared: false }
+            ? (scheme, AuthenticateResult.NoResult())
+            : await signInManager.ForAuthorizationAsync(HttpContext, scheme, request.ClientId, workspace);
+        if (entry is not null && !request.HasPromptValue(PromptValues.None))
+        {
+            var resumed = await AccountEntryFlow.ResumeAsync(HttpContext, Request.PathBase + Request.Path + Request.QueryString, authResult);
+            if (resumed is null) return LocalRedirect(AccountEntryFlow.Error);
+            authResult = resumed;
+        }
         if (authResult is not { Succeeded: true })
         {
             // prompt=none：客户端声明不得出现交互界面——未认证时按 OIDC 必须把
             // error=login_required 302 回 redirect_uri，而不是把用户送去登录页。
             if (request.HasPromptValue(PromptValues.None)) return LoginRequired("用户未认证，而请求要求不进行交互（prompt=none）。");
+            if (entry is not null)
+                return await AccountEntryFlow.StartAsync(HttpContext, request, entry,
+                    BuildAuthenticationRedirectUri(request, removeRegistrationIntent: true), isRegistration);
             if (isRegistration)
             {
                 var transaction = new PublicRegistrationIntent(Guid.NewGuid(), request.ClientId!, request.Nonce!,
@@ -114,15 +137,18 @@ public sealed class AuthorizationController(
         // Legacy or malformed cookies must establish a new real login, never synthesize "now".
         if (!FleetHumanPrincipalClaims.TryReadAuthenticationTime(authResult.Principal, LoginSessionService.AuthenticatedAtClaim, out var authenticatedAt))
         {
-            await signInManager.SignOutAsync(HttpContext, loginScheme);
+            if (entry is not { Shared: false }) await signInManager.SignOutAsync(HttpContext, loginScheme);
             if (request.HasPromptValue(PromptValues.None)) return LoginRequired("当前会话不包含有效的认证时间，且请求要求不进行交互（prompt=none）。");
+            if (entry is not null)
+                return await AccountEntryFlow.StartAsync(HttpContext, request, entry,
+                    BuildAuthenticationRedirectUri(request, removeRegistrationIntent: true), false);
             return ChallengeLogin(request, loginAudience);
         }
 
         var user = await userManager.GetUserAsync(authResult.Principal!);
         if (user is null || user.Status != UserStatus.Active)
         {
-            await signInManager.SignOutAsync(HttpContext, loginScheme);
+            if (entry is not { Shared: false }) await signInManager.SignOutAsync(HttpContext, loginScheme);
             return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
             {
                 [OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.InvalidGrant,
@@ -154,8 +180,11 @@ public sealed class AuthorizationController(
             ExceedsMaxAge(request.MaxAge, authenticatedAt, clock.GetUtcNow().ToUnixTimeSeconds());
         if (requiresReauthentication)
         {
-            await signInManager.SignOutAsync(HttpContext, loginScheme);
+            if (entry is not { Shared: false }) await signInManager.SignOutAsync(HttpContext, loginScheme);
             if (request.HasPromptValue(PromptValues.None)) return LoginRequired("当前会话不满足认证新鲜度要求，且请求要求不进行交互（prompt=none）。");
+            if (entry is not null)
+                return await AccountEntryFlow.StartAsync(HttpContext, request, entry,
+                    BuildAuthenticationRedirectUri(request, removeRegistrationIntent: true), false);
             return ChallengeLogin(request, loginAudience);
         }
 
@@ -165,7 +194,7 @@ public sealed class AuthorizationController(
                 .ValidateAsync(user.Id, request.ClientId, null, principal, HttpContext.RequestAborted, workspace))
             return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 
-        if (audience == AccountAudience.Public && user.Audience == AccountAudience.Public &&
+        if (entry is null && audience == AccountAudience.Public && user.Audience == AccountAudience.Public &&
             PublicRegistrationController.EnabledFor(HttpContext.RequestServices.GetRequiredService<IConfiguration>(), request.ClientId) &&
             Request.Cookies.TryGetValue(PublicRegistrationController.ResultCookie, out var receipt))
         {

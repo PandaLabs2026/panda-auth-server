@@ -1,0 +1,110 @@
+@model AccountEntryPage
+@{
+    var copy = new AccountPageText(Context.Request);
+    ViewData["EntryText"] = copy;
+    string Text(string zh, string en) => copy.Language == "en" ? en : zh;
+    var title = Model.Path switch
+    {
+        "/register" when Model.Confirm => Text("验证邮箱", "Verify your email"),
+        "/register" => Text($"创建 Panda 账号，开始使用{Model.Product}", $"Create a Panda account to use {Model.Product}"),
+        "/login" => Text($"登录 Panda 账号，继续使用{Model.Product}", $"Sign in to Panda to continue to {Model.Product}"),
+        "/forgot-password" => Text("找回密码", "Forgot password"),
+        "/recovery" => Text("重置密码", "Reset password"),
+        "/verify" => Text("验证身份", "Verify your identity"),
+        _ => Model.Status switch {
+            200 => Text("已有进行中的请求", "Another request is in progress"),
+            403 => Text("请先完成账号安全设置", "Complete account security setup first"),
+            409 => Text("这张表单已失效", "This form is out of date"),
+            410 => Text("本次请求已过期", "This request has expired"),
+            429 => Text("请求过于频繁", "Too many attempts"),
+            _ => Text("暂时无法继续", "Temporarily unavailable")
+        }
+    };
+    ViewData["Title"] = title;
+    var error = ViewData.ModelState[string.Empty]?.Errors.FirstOrDefault()?.ErrorMessage;
+}
+<h1 id="identity-title">@title</h1>
+@if (Model.Path == "/entry-error")
+{
+    <p role="alert">@(Model.Status switch {
+        200 => Text("请回到原标签页继续。若要重新开始，请先结束进行中的请求。", "Continue in the original tab, or end the pending requests before starting again."),
+        409 => Text("请在原标签页刷新后继续。", "Refresh the original tab to continue."),
+        410 => Text("请返回应用重新开始。", "Return to the app and start again."),
+        403 => Text("请在账号中心完成设置后再试。", "Finish setup in your account and try again."),
+        _ => Text("请稍后重试。", "Please try again later.")
+    })</p>
+    @if (Model.Stamp is null)
+    {
+        <p class="footnote"><a href="/entry-error">@Text("检查当前请求", "Check current request")</a></p>
+        @if (Model.Home is not null)
+        {
+            <p class="footnote"><a href="@Model.Home">@Text($"返回 {Model.Product}", $"Return to {Model.Product}")</a></p>
+        }
+    }
+}
+else
+{
+    @if (!ViewData.ModelState.IsValid)
+    {
+        <p class="error" role="alert">@(string.IsNullOrEmpty(error) ? Text("请检查填写的内容。", "Check the information you entered.") : error)</p>
+    }
+    <form action="@Model.Path" asp-antiforgery="true" method="post">
+        <input type="hidden" name="EntryStamp" value="@Model.Stamp" />
+        @if (Model.Path == "/login")
+        {
+            <label for="identifier">@(Model.Email ? Text("邮箱", "Email") : Text("用户名", "Username"))</label>
+            <input id="identifier" type="@(Model.Email ? "email" : "text")" name="Entry.UserName" autocomplete="username" required />
+            <label for="password">@Text("密码", "Password")</label>
+            <input id="password" type="password" name="Entry.Password" autocomplete="current-password" required />
+            <button type="submit">@Text("登录", "Sign in")</button>
+        }
+        else if (Model.Path == "/verify")
+        {
+            <label for="code">@Text("验证器动态码或恢复码", "Authenticator or recovery code")</label>
+            <input id="code" type="text" name="Code" maxlength="64" autocomplete="one-time-code" required />
+            @if (Model.Totp)
+            {
+                <button type="submit">@Text("验证动态码", "Verify authenticator code")</button>
+            }
+            @if (Model.Recovery)
+            {
+                <button type="submit" name="EntryAction" value="recovery">@Text("使用恢复码", "Use recovery code")</button>
+            }
+        }
+        else if (Model.Path == "/recovery" || Model.Confirm)
+        {
+            <p>@Text("如果邮箱符合条件，请查收邮件并输入一次性验证码。", "If this email is eligible, check your inbox for a one-time code.")</p>
+            <label for="code">@Text("邮件验证码", "Email code")</label>
+            <input id="code" type="text" name="@(Model.Confirm ? "Proof" : "Token")" autocomplete="one-time-code" required />
+            <label for="password">@Text("设置新密码", "New password")</label>
+            <input id="password" type="password" name="@(Model.Confirm ? "Password" : "NewPassword")" autocomplete="new-password" maxlength="128" required />
+            <button type="submit">@(Model.Confirm ? Text("完成注册", "Create account") : Text("重置密码", "Reset password"))</button>
+        }
+        else
+        {
+            <label for="email">@Text("邮箱", "Email")</label>
+            <input id="email" type="email" name="Email" autocomplete="email" maxlength="254" required />
+            <button type="submit">@Text("发送验证码", "Send code")</button>
+        }
+    </form>
+}
+@if (Model.Stamp is not null)
+{
+    <form class="entry-alternatives" action="@Model.Path" asp-antiforgery="true" method="post">
+        <input type="hidden" name="EntryStamp" value="@Model.Stamp" />
+        @if (Model.Confirm)
+        {
+            <button type="submit" name="EntryAction" value="resend">@Text("重新发送验证码", "Resend code")</button>
+        }
+        @if (Model.Path == "/login")
+        {
+            <button type="submit" name="EntryAction" value="forgot">@Text("忘记密码？", "Forgot password?")</button>
+        }
+        else if (Model.Path != "/entry-error")
+        {
+            <button type="submit" name="EntryAction" value="login">@(Model.Path == "/register" ? Text("已有账号？登录", "Already have an account? Sign in") : Text("返回登录", "Back to sign in"))</button>
+        }
+        <button type="submit" name="EntryAction" value="cancel">@(Model.Path == "/entry-error"
+            ? Text("结束请求并返回应用", "End requests and return to app") : Text($"取消并返回 {Model.Product}", $"Cancel and return to {Model.Product}"))</button>
+    </form>
+}

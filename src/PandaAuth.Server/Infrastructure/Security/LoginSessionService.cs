@@ -1,3 +1,4 @@
+using PandaAuth.Server.Features.Account;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -80,6 +81,11 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     {
         var sessionAudience = audience ?? user.Audience;
         var principal = await BuildPrincipalAsync(user, sessionAudience, method: null, emailLogin);
+        if (AccountEntryFlow.Current(context) is { } entry)
+        {
+            entry.Complete(context, principal, SchemeFor(sessionAudience));
+            if (!entry.Policy.Shared) return;
+        }
         await ReplaceBrowserSessionAsync(context, principal);
         await context.SignInAsync(SchemeFor(sessionAudience), principal, new AuthenticationProperties { IsPersistent = isPersistent });
     }
@@ -99,6 +105,11 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
         }
         var sessionAudience = audience ?? user.Audience;
         var principal = await BuildPrincipalAsync(user, sessionAudience, method, emailLogin);
+        if (AccountEntryFlow.Current(context) is { } entry)
+        {
+            entry.Complete(context, principal, SchemeFor(sessionAudience));
+            if (!entry.Policy.Shared) return;
+        }
         await ReplaceBrowserSessionAsync(context, principal);
         await context.SignInAsync(SchemeFor(sessionAudience), principal, new AuthenticationProperties { IsPersistent = false });
     }
@@ -335,6 +346,7 @@ public static class UserStoreRegistration
         services.AddScoped<UserService>();
         services.AddScoped<RoleService>();
         services.AddScoped<LoginSessionService>();
+        services.AddScoped<PandaAuth.Server.Infrastructure.Persistence.AccountEntryStore>();
         services.AddAuthentication(LoginSessionService.Scheme)
             .AddCookie(LoginSessionService.Scheme, options =>
             {

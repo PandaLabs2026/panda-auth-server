@@ -32,6 +32,9 @@
     <None Update="Fixtures/ProfileAvatar/*" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures/Pandesk/pandesk-dual-window-review.ps1" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <ItemGroup Condition="'$(PandaAccountBrowserJoint)' != 'true' or '$(BambooInternetJoint)' != 'true'">
+    <Compile Remove="BambooEntryBrowserTests.cs" />
+  </ItemGroup>
   <!-- Explicit isolated joint lane; ordinary Auth profiles do not build Oasis. -->
   <ItemGroup Condition="'$(OasisIdentityJoint)' == 'true'">
     <ProjectReference Include="../../../panda-oasis-server/src/oasis/oasis.csproj" Aliases="OasisHost" />
@@ -53,6 +56,8 @@
     <ProjectReference Include="../../../panda-account-admin/PandaAccount.Admin.csproj" Aliases="AccountAdmin" Condition="'$(PandaAccountAdminProject)' == ''" />
     <ProjectReference Include="$(PandaAccountAdminProject)" Aliases="AccountAdmin" Condition="'$(PandaAccountAdminProject)' != ''" />
     <None Include="../../src/PandaAuth.Server/wwwroot/account/hosted-admin-action.js" Link="Fixtures/PandaAccount/hosted-admin-action.js" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures/PandaAccount/bamboo-entry.mjs" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures/PandaAccount/entry-caddy.py" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures/PandaAccount/browser.mjs" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="../../src/PandaAuth.Server/appsettings.json" LogicalName="JointAuthBaseline" />
   </ItemGroup>

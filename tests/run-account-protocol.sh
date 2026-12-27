@@ -11,8 +11,18 @@ export PATH="$DOTNET_ROOT:$PATH"
 export DOTNET_EnableDiagnostics=0 DOTNET_CLI_USE_MSBUILD_SERVER=0
 export PANDA_AUTH_TEST_POSTGRES="Host=$PGHOST;Port=$PGPORT;Database=$PGDATABASE;Username=$PGUSER"
 # Restore the solution with -p:BambooInternetJoint=true before this isolated lane.
-if [[ $# == 1 && $1 == bamboo ]]; then
+if [[ $# == 1 && ( $1 == bamboo || $1 == bamboo-entry ) ]]; then
     export BambooInternetJoint=true
+    if [[ $1 == bamboo-entry ]]; then
+        export PandaAccountBrowserJoint=true
+        [[ "$PANDA_ACCOUNT_TEST_NODE" == /* && -x "$PANDA_ACCOUNT_TEST_NODE" ]]
+        [[ "$PANDA_ACCOUNT_TEST_CHROMIUM" == /* && -x "$PANDA_ACCOUNT_TEST_CHROMIUM" && ( -x /usr/bin/caddy || -x /usr/local/bin/caddy ) ]]
+        PANDA_ACCOUNT_PAIR_ROOT="$(cd ../panda-account && pwd -P)"
+        PANDA_BAMBOO_INTERNET_DIST="$(cd ../panda-bamboo-webapp/frontend/dist && pwd -P)"
+        PANDA_ACCOUNT_TEST_LOGO="$(cd ../panda-account-web/frontend/public && pwd -P)/pandaaccount-logo-horizontal.png"
+        export PANDA_ACCOUNT_PAIR_ROOT PANDA_BAMBOO_INTERNET_DIST PANDA_ACCOUNT_TEST_LOGO
+        [[ -f "$PANDA_ACCOUNT_PAIR_ROOT/deploy/aliyun-account-entry.caddy" && -f "$PANDA_BAMBOO_INTERNET_DIST/index.html" && -f "$PANDA_ACCOUNT_TEST_LOGO" ]]
+    fi
     python3 -IB scripts/verify_server.py build --no-restore
     # Do not inherit connection overrides when creating the disposable product database.
     env -i PATH=/usr/bin:/bin PGHOST="$PGHOST" PGPORT="$PGPORT" PGUSER="$PGUSER" PGDATABASE="$PGDATABASE" \
@@ -25,6 +35,14 @@ SQL
     ConnectionStrings__KnowledgeMigration="Host=$PGHOST;Port=$PGPORT;Database=bamboo_goal_internet;Username=bamboo_goal_migration" \
         dotnet ../panda-bamboo-server/src/Knowledge.Pilot/bin/Debug/net10.0/Knowledge.Pilot.dll \
         --migrate-internet-workspaces --runtime-role bamboo_goal_runtime
+    if [[ $1 == bamboo-entry ]]; then
+        name=PandaAccountBrowserJointTests.BambooEntryUsesPairedAccountSite
+        joint=(tests/PandaAuth.Tests/PandaAuth.Tests.csproj --no-build -m:1 -p:PandaAccountBrowserJoint=true -p:BambooInternetJoint=true)
+        discovered=$("$DOTNET_ROOT/dotnet" test "${joint[@]}" --list-tests)
+        grep -Fq "$name" <<< "$discovered"
+        # Restore ../panda-account-server with --locked-mode before this lane.
+        exec python3 -IB tests/PandaAuth.Tests/Fixtures/PandaAccount/entry-account.py
+    fi
     exec python3 -IB scripts/verify_server.py test --filter 'FullyQualifiedName~BambooInternetJointTests|FullyQualifiedName~BambooSharesVerifiedSubject'
 fi
 # Build with PandaAccountBrowserJoint=true and provide the standalone Web root and

@@ -27,6 +27,24 @@ public sealed class AccountController(
     /// <summary>dummy 校验用的占位用户；Argon2 校验只依赖哈希与口令，不读取该实例的状态。</summary>
     private static readonly PandaUser DummyUser = new();
 
+    [HttpGet("~/account/entry/entry-error")]
+    [HttpGet("~/account/entry/login")]
+    [AccountEntryStep]
+    public IActionResult EntryLogin() => View();
+
+    [HttpPost("~/account/entry/entry-error")]
+    [HttpPost("~/account/entry/login")]
+    [ValidateAntiForgeryToken]
+    [AccountEntryStep]
+    public Task<IActionResult> EntryLogin([Bind("UserName,Password", Prefix = "Entry")] LoginViewModel model, CancellationToken ct)
+    {
+        var entry = AccountEntryFlow.Current(HttpContext)!;
+        return Login(new LoginViewModel
+        {
+            UserName = model.UserName, Password = model.Password, Continuation = entry.Continuation
+        }, ct);
+    }
+
     [HttpGet("login")]
     public async Task<IActionResult> Login(string? returnUrl = null, string? continuation = null)
     {
@@ -51,7 +69,7 @@ public sealed class AccountController(
 
     private string? ReadPublicContinuation(string continuation)
     {
-        if (!AccountAdmission.IsUnified(HttpContext.RequestServices.GetService<IConfiguration>()))
+        if (AccountEntryFlow.Current(HttpContext) is null && !AccountAdmission.IsUnified(HttpContext.RequestServices.GetService<IConfiguration>()))
             return null;
         var returnUrl = PublicLoginContinuation.Read(HttpContext, continuation);
         return Url.IsLocalUrl(returnUrl) ? returnUrl : null;
@@ -118,7 +136,9 @@ public sealed class AccountController(
     {
         ViewData["PublicLogin"] = audience == AccountAudience.Public;
         var useEmail = emailFlow is not null || UsesEmailLogin(audience, model.Continuation);
-        var submittedAsEmail = Request.Path.Value?.EndsWith("/email", StringComparison.OrdinalIgnoreCase) == true;
+        var entry = AccountEntryFlow.Current(HttpContext);
+        if (entry is not null) model.ReturnUrl = "/login";
+        var submittedAsEmail = entry is not null ? useEmail : Request.Path.Value?.EndsWith("/email", StringComparison.OrdinalIgnoreCase) == true;
         if (submittedAsEmail != useEmail)
             return BadRequest();
 
@@ -180,6 +200,7 @@ public sealed class AccountController(
                 // 因子时清标志自愈，按正常（挑战/直登）路径继续；无因子才进重配置流。
                 if (mfa is null || !await mfa.HasVerifiableFactorAsync(result.User.Id, cancellationToken))
                 {
+                    if (entry is not null) return StatusCode(StatusCodes.Status403Forbidden);
                     await signInManager.SignInForMfaReconfigurationAsync(HttpContext, result.User, audience);
                     return LocalRedirect("/account/mfa/user/reconfigure");
                 }
@@ -227,6 +248,7 @@ public sealed class AccountController(
             && await mfa.HasVerifiableFactorAsync(verifiedUser.Id, cancellationToken);
         if (mode == TenantTotpMode.Required && !hasFactor)
         {
+            if (entry is not null) return StatusCode(StatusCodes.Status403Forbidden);
             loginMfaChallenges!.IssueEnrollment(HttpContext, verifiedUser.Id, verifiedUser.SecurityStamp!,
                 SafeReturnUrl(model.ReturnUrl), revision, audience, verifiedUser.PlatformAccessVersion, useEmail);
             if (decision is not null) await decision.CommitAsync(cancellationToken);
@@ -239,6 +261,7 @@ public sealed class AccountController(
                 verifiedUser.PlatformAccessVersion, SafeReturnUrl(model.ReturnUrl), useEmail);
             await RecordSecurityEventAsync("login.mfa_challenge_required", verifiedUser.Id, cancellationToken);
             if (decision is not null) await decision.CommitAsync(cancellationToken);
+            if (entry is not null) return LocalRedirect(entry.Path = "/verify");
             return Redirect($"/account/mfa/challenge?returnUrl={Uri.EscapeDataString(SafeReturnUrl(model.ReturnUrl))}");
         }
 

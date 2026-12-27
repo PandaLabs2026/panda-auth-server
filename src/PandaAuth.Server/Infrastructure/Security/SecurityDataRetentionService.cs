@@ -31,6 +31,7 @@ public sealed class SecurityDataRetentionService : BackgroundService
         var now = clock.GetUtcNow().ToUniversalTime();
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        await AccountEntryStore.PruneAsync(db, now, MaxPerRun, cancellationToken);
         var events = await PurgeEventsAsync(db, now.AddDays(-settings.SecurityEventRetentionDays), cancellationToken);
         var tokens = await PurgeTokensAsync(db, scope.ServiceProvider.GetRequiredService<IOpenIddictTokenManager>(),
             now.AddDays(-settings.TokenRetentionDays).UtcDateTime, cancellationToken);

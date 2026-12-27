@@ -329,17 +329,17 @@ public sealed class BambooInternetJointTests
     }
 
     internal static async Task<WebApplication> BrowserHostAsync(SecurityProtocolFixture auth,
-        string frontend, string keyPath, HttpClient backchannel)
+        string frontend, string keyPath, HttpClient backchannel, bool shared = true, bool entry = false)
     {
         const string client = "bamboo-web";
         const string secret = "synthetic-bamboo-joint-test-registration-secret";
         var database = FixtureDatabase();
         await RegisterAsync(auth, client, secret);
-        return BuildHost(auth, database, client, secret, true, frontend, keyPath, backchannel, new SessionFaults());
+        return BuildHost(auth, database, client, secret, shared, frontend, keyPath, backchannel, new SessionFaults(), entry);
     }
 
     private static WebApplication BuildHost(SecurityProtocolFixture auth, NpgsqlConnectionStringBuilder bambooDb,
-        string client, string secret, bool unified, string frontend, string keyPath, HttpClient backchannel, SessionFaults faults)
+        string client, string secret, bool unified, string frontend, string keyPath, HttpClient backchannel, SessionFaults faults, bool entry = false)
     {
         const string issuer = "https://auth.pandacloud.cc/";
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
@@ -351,8 +351,20 @@ public sealed class BambooInternetJointTests
             ["Knowledge:ClientId"] = client, ["Knowledge:ClientSecret"] = secret,
             ["Knowledge:VerifyCurrentInvitationEmail"] = "true",
             ["Knowledge:AccountSsoEnabled"] = unified.ToString(),
+            ["Knowledge:AccountBrowserEntryEnabled"] = entry ? "true" : null,
         });
-        if (unified)
+        if (entry)
+        {
+            var endpoint = new Uri(Environment.GetEnvironmentVariable("PANDA_ENTRY_ACCOUNT_ORIGIN")
+                ?? throw new InvalidOperationException("Managed Account entitlement fixture required."));
+            Assert.Equal("127.0.0.1", endpoint.Host);
+            Assert.Equal("http", endpoint.Scheme);
+            builder.Configuration["Knowledge:EntitlementOrigin"] = endpoint.AbsoluteUri;
+            builder.Configuration["Knowledge:EntitlementToken"] = Environment.GetEnvironmentVariable("PANDA_ENTRY_ACCOUNT_TOKEN");
+            if (!unified)
+                builder.Services.AddHttpClient("BambooEntitlement").AddHttpMessageHandler(() => new FirstReadUnavailable());
+        }
+        else if (unified)
         {
             builder.Configuration["Knowledge:EntitlementOrigin"] = "https://entitlement.example.invalid";
             builder.Configuration["Knowledge:EntitlementToken"] = FreePlan.Token;
@@ -377,6 +389,16 @@ public sealed class BambooInternetJointTests
 
     // This fixture exercises Auth and the product only. The Account meter
     // and the real plan endpoint are exercised by the separate paired run.
+    private sealed class FirstReadUnavailable : DelegatingHandler
+    {
+        private int _reads;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Interlocked.Increment(ref _reads) == 1
+                ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))
+                : base.SendAsync(request, cancellationToken);
+    }
+
     private sealed class FreePlan : HttpMessageHandler
     {
         internal const string Token = "isolated-bamboo-entitlement-fixture-92";

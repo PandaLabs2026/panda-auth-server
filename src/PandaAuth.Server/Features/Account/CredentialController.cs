@@ -32,6 +32,29 @@ public sealed class CredentialController(
     AccountSecurityNotices? notices = null) : Controller
 {
     /// <summary>忘记密码：存在与否都走同一签发路径、回同一句话。</summary>
+    [HttpGet("~/account/entry/forgot-password")]
+    [HttpGet("~/account/entry/recovery")]
+    [AccountEntryStep]
+    public IActionResult EntryRecovery() => View();
+
+    [HttpPost("~/account/entry/forgot-password")]
+    [ValidateAntiForgeryToken]
+    [AccountEntryStep]
+    public Task<IActionResult> EntryForgotPassword([Bind("Email")] ForgotPasswordViewModel model, CancellationToken ct) =>
+        ForgotPassword(model, ct);
+
+    [HttpPost("~/account/entry/recovery")]
+    [ValidateAntiForgeryToken]
+    [AccountEntryStep]
+    public Task<IActionResult> EntryResetPassword([Bind("Token,NewPassword")] ResetPasswordViewModel model, CancellationToken ct)
+    {
+        ModelState.Remove(nameof(ResetPasswordViewModel.Email));
+        return ResetPassword(new ResetPasswordViewModel
+        {
+            Email = AccountEntryFlow.Current(HttpContext)!.Address!, Token = model.Token, NewPassword = model.NewPassword
+        }, ct);
+    }
+
     [HttpGet("forgot-password")]
     [HttpGet("public/forgot-password")]
     [HttpGet("activate")]
@@ -59,6 +82,13 @@ public sealed class CredentialController(
         var next = activation ? "/account/complete-activation" : prefix + "/reset-password";
         var info = activation ? "如果该账号等待激活，请查收邮件中的一次性令牌。" : RecoveryMessage;
         using var ipLease = AttemptRecoveryByIp(prefix);
+        if (AccountEntryFlow.Current(HttpContext) is { } entry)
+        {
+            if (ipLease.IsAcquired)
+                await verification.BeginPasswordResetAsync(email, cancellationToken, RecoveryAudience(prefix));
+            entry.Address = email;
+            return LocalRedirect(entry.Path = "/recovery");
+        }
         if (!ipLease.IsAcquired)
         {
             // 限流命中与成功发出同形（同一跳转、同一提示），不暴露差异。
@@ -169,6 +199,11 @@ public sealed class CredentialController(
             logger.LogError("密码重置通知发送失败");
         }
 
+        if (AccountEntryFlow.Current(HttpContext) is { } entry)
+        {
+            entry.Address = null;
+            return LocalRedirect(entry.Path = "/login");
+        }
         TempData["Notice"] = "密码已重置，请使用新密码登录。";
         if (BrowserLogin.IsRecoveryLogin(Request, model.ReturnUrl)) return LocalRedirect(model.ReturnUrl!);
         return RedirectToAction(RecoveryAudience(prefix) == AccountAudience.Public ? "PublicLogin" : "Login", "Account",
@@ -214,7 +249,7 @@ public sealed class CredentialController(
 
     private string RecoveryPrefix()
     {
-        var prefix = Request.Path.StartsWithSegments("/account/public") ? "/account/public" : "/account";
+        var prefix = AccountEntryFlow.Current(HttpContext) is not null || Request.Path.StartsWithSegments("/account/public") ? "/account/public" : "/account";
         ViewData["RecoveryPrefix"] = prefix;
         ViewData["Activation"] = IsActivation();
         if (RecoveryAudience(prefix) == AccountAudience.Public)
