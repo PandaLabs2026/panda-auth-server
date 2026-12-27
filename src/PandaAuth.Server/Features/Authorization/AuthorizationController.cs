@@ -14,6 +14,8 @@ using PandaAuth.Server.Infrastructure.Security;
 using PandaAuth.Server.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.IdentityModel.JsonWebTokens;
+using PandaAuth.Server.Features.Profile;
 using OpenIddict.Abstractions;
 using OpenIddict.Server.AspNetCore;
 using PandaAuth.Shared;
@@ -506,6 +508,30 @@ public sealed class AuthorizationController(
             {
                 response[Claims.Email] = email;
                 if (currentEmailClient) response[Claims.EmailVerified] = true;
+            }
+        }
+
+        // Optional, request-time preference. Never project the value from a token or a tenant profile.
+        const string locale = JwtRegisteredClaimNames.Locale;
+        if (business && principal.HasScope(locale) && presenters.Length == 1 &&
+            presenters[0] is AccountEmailLogin.BambooWeb or AccountEmailLogin.OasisSharedWeb &&
+            config?.GetValue<bool>("Profile:AccountLanguageEnabled") == true &&
+            IncludesClient(config["Profile:AccountLanguageClients"], presenters[0]) &&
+            tenantContextAccessor.Current is null && subjectTypes.Length == 1 &&
+            user is { Audience: AccountAudience.Public, EmailConfirmed: true, EmailActivationPending: false } &&
+            principal.FindAll(AccountAdmission.PublicLoginContextClaim).ToArray() is [{ Value: "true" }] &&
+            AccountSecurityVersion.Matches(principal, user) &&
+            (!user.LockoutEnabled || user.LockoutEnd is null || user.LockoutEnd <= clock.GetUtcNow()) &&
+            HttpContext.RequestServices.GetService<SelfProfileService>() is { } profiles)
+        {
+            try
+            {
+                var language = await profiles.ReadLanguageAsync(user.Id, HttpContext.RequestAborted);
+                if (language is "zh-CN" or "en") response[locale] = language;
+            }
+            catch (Exception e) when (e is ProfileOperationException or System.Data.Common.DbException or TimeoutException)
+            {
+                // No fallback to a stale value. The product can still use its browser language.
             }
         }
 

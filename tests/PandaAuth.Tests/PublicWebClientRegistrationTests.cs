@@ -13,6 +13,92 @@ namespace PandaAuth.Tests;
 
 public sealed class PublicWebClientRegistrationTests
 {
+    [PostgresTheory]
+    [InlineData("bamboo-web", "product", "https://bamboo.pandacloud.cc/callback/pandaauth", "https://bamboo.pandacloud.cc/callback/logout/pandaauth")]
+    [InlineData("oasis-shared-web", "invitation-only-product", "https://oasis.pandacloud.cc/signin-oidc", "https://oasis.pandacloud.cc/")]
+    public async Task Product_language_only_changes_one_permission_on_an_exact_existing_client(
+        string clientId, string kind, string login, string logout)
+    {
+        await using var fixture = await SecurityProtocolFixture.CreateAsync();
+        const string section = "Auth:PublicWebClientRegistration:";
+        const string change = "--set-public-product-language-only";
+        const string secret = "synthetic-language-test-client-secret";
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
+            ["Auth:Mfa:TotpEncryptionKey"] = Convert.ToBase64String(new byte[32]),
+            ["ConnectionStrings:Migration"] = fixture.ConnectionString,
+            [section + "Enabled"] = "true", [section + "Kind"] = kind,
+            [section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
+            [section + "ClientId"] = clientId, [section + "ClientSecret"] = secret,
+            [section + "RedirectUri"] = login, [section + "PostLogoutRedirectUri"] = logout,
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Development, DisableDefaults = true,
+        }).Environment;
+        using var output = new StringWriter();
+        Task<int> Run(string operation = change) => PublicWebClientRegistrationCommand.RunAsync(
+            [operation], configuration, environment, output);
+        async Task<string[]> PermissionsAsync()
+        {
+            await using var scope = fixture.Host.Services.CreateAsyncScope();
+            var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+            var client = Assert.IsAssignableFrom<object>(await applications.FindByClientIdAsync(clientId));
+            Assert.True(await applications.ValidateClientSecretAsync(client, secret));
+            Assert.Equal(login, Assert.Single(await applications.GetRedirectUrisAsync(client)));
+            Assert.Equal(logout, Assert.Single(await applications.GetPostLogoutRedirectUrisAsync(client)));
+            return (await applications.GetPermissionsAsync(client)).Order(StringComparer.Ordinal).ToArray();
+        }
+
+        Assert.True(PublicWebClientRegistrationCommand.IsRequested([change]));
+        configuration[section + "AllowAccountLanguage"] = "true";
+        Assert.Equal(2, await Run());
+        configuration[section + "AllowAccountLanguage"] = null;
+        Assert.Equal(0, await Run(PublicWebClientRegistrationCommand.Argument));
+        var original = await PermissionsAsync();
+        const string permission = Permissions.Prefixes.Scope + "locale";
+        Assert.DoesNotContain(permission, original);
+        Assert.Equal(2, await Run());
+        configuration[section + "AllowAccountLanguage"] = "invalid";
+        Assert.Equal(2, await Run());
+        configuration[section + "AllowAccountLanguage"] = "true";
+        configuration[section + "ClientSecret"] = secret + "-different";
+        Assert.Equal(2, await Run());
+        configuration[section + "ClientSecret"] = secret;
+        configuration[section + "RedirectUri"] = login + "/other";
+        Assert.Equal(2, await Run());
+        configuration[section + "RedirectUri"] = login;
+        configuration[section + "ClientId"] = "oasis-web";
+        Assert.Equal(2, await Run());
+        configuration[section + "ClientId"] = clientId;
+        Assert.Equal(original, await PermissionsAsync());
+
+        Assert.Equal(0, await Run());
+        Assert.Equal(0, await Run());
+        Assert.Equal(original.Append(permission).Order(StringComparer.Ordinal), await PermissionsAsync());
+        configuration[section + "AllowAccountLanguage"] = "false";
+        Assert.Equal(0, await Run());
+        Assert.Equal(0, await Run());
+        Assert.Equal(original, await PermissionsAsync());
+        configuration[section + "AllowAccountLanguage"] = null;
+        Assert.Equal(0, await Run(PublicWebClientRegistrationCommand.Argument));
+        Assert.DoesNotContain(secret, output.ToString());
+
+        // A conflicting resource could otherwise turn language selection into an API grant.
+        await using var other = fixture.Host.Services.CreateAsyncScope();
+        var scopes = other.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
+        var locale = Assert.IsAssignableFrom<object>(await scopes.FindByNameAsync("locale"));
+        Assert.Empty(await scopes.GetResourcesAsync(locale));
+        var conflict = new OpenIddictScopeDescriptor();
+        await scopes.PopulateAsync(conflict, locale);
+        conflict.Resources.Add("unrelated-api");
+        await scopes.UpdateAsync(locale, conflict);
+        configuration[section + "AllowAccountLanguage"] = "true";
+        Assert.Equal(2, await Run());
+        Assert.Equal(original, await PermissionsAsync());
+    }
+
     [PostgresFact]
     public async Task RegistersInvitationOnlyClientForPublicLoginAndRefresh()
     {

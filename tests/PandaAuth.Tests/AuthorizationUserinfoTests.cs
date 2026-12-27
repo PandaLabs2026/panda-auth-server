@@ -5,9 +5,11 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Configuration;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.IdentityModel.JsonWebTokens;
 using OpenIddict.Abstractions;
 using OpenIddict.Server.AspNetCore;
 using PandaAuth.Server.Features.Authorization;
+using PandaAuth.Server.Features.Profile;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
@@ -25,6 +27,72 @@ namespace PandaAuth.Tests;
 /// </summary>
 public class AuthorizationUserinfoTests
 {
+    [Theory]
+    [InlineData("current", "en")]
+    [InlineData("chinese", "zh-CN")]
+    [InlineData("unset", null)]
+    [InlineData("unavailable", null)]
+    [InlineData("no-opt-in", null)]
+    [InlineData("no-scope", null)]
+    [InlineData("unknown-client", null)]
+    [InlineData("listed-outside-pilot", null)]
+    [InlineData("shared-product", "en")]
+    [InlineData("multiple-presenters", null)]
+    [InlineData("other-context", null)]
+    [InlineData("platform", null)]
+    [InlineData("unverified", null)]
+    [InlineData("activation-pending", null)]
+    [InlineData("invalid-value", null)]
+    [InlineData("ambiguous-context", null)]
+    [InlineData("locked", null)]
+    [InlineData("stale", null)]
+    public async Task Locale_is_only_the_current_public_accounts_explicit_preference(string mode, string? expected)
+    {
+        const string locale = JwtRegisteredClaimNames.Locale;
+        using var provider = TestUserStoreHost.Create();
+        var db = provider.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser
+        {
+            Id = "user-1", UserName = "person", Status = UserStatus.Active,
+            Audience = mode == "platform" ? AccountAudience.Platform : AccountAudience.Public,
+            EmailConfirmed = mode != "unverified", EmailActivationPending = mode == "activation-pending",
+            LockoutEnabled = mode == "locked", LockoutEnd = DateTimeOffset.MaxValue, SecurityStamp = "current"
+        };
+        db.Users.Add(user);
+        if (mode != "unset")
+            db.PublicAccountPreferences.Add(new PublicAccountPreferences
+            {
+                UserId = user.Id, Language = mode switch { "chinese" => "zh-CN", "invalid-value" => "xx", _ => "en" }
+            });
+        await db.SaveChangesAsync();
+        var principal = CreateAccessTokenPrincipal([], mode == "no-scope" ? [Scopes.OpenId] : [Scopes.OpenId, locale]);
+        principal.SetPresenters(mode switch
+        {
+            "multiple-presenters" => [AccountEmailLogin.BambooWeb, "other"],
+            "listed-outside-pilot" => ["other"],
+            "shared-product" or "unknown-client" => [AccountEmailLogin.OasisSharedWeb],
+            _ => [AccountEmailLogin.BambooWeb]
+        });
+        var identity = Assert.IsType<ClaimsIdentity>(principal.Identity);
+        identity.AddClaim(new Claim(PandaAuthClaims.SubjectType, PandaAuthClaims.SubjectTypes.Human));
+        identity.AddClaim(new Claim(PandaAuthClaims.SecurityVersion, mode == "stale" ? "old" : AccountSecurityVersion.From(user)));
+        if (mode != "other-context") identity.AddClaim(new Claim(AccountAdmission.PublicLoginContextClaim, "true"));
+        if (mode == "ambiguous-context") identity.AddClaim(new Claim(AccountAdmission.PublicLoginContextClaim, "false"));
+        identity.AddClaim(new Claim(locale, "untrusted"));
+        using var auth = BuildAuthenticationServices(principal, mode == "unavailable" ? null : db);
+        var configuration = auth.GetRequiredService<IConfiguration>();
+        configuration["Profile:AccountLanguageEnabled"] = (mode != "no-opt-in").ToString();
+        configuration["Profile:AccountLanguageClients"] = mode == "unknown-client" ? AccountEmailLogin.BambooWeb :
+            $"{AccountEmailLogin.BambooWeb},{AccountEmailLogin.OasisSharedWeb},other";
+        var controller = TestUserStoreHost.CreateAuthorizationController(provider);
+        controller.ControllerContext.HttpContext.RequestServices = auth;
+        var data = Assert.IsType<Dictionary<string, object?>>(Assert.IsType<OkObjectResult>(await controller.Userinfo()).Value);
+        Assert.Equal(user.Id, data[Claims.Subject]);
+        Assert.Equal(expected is not null, data.ContainsKey(locale));
+        if (expected is not null) Assert.Equal(expected, data[locale]);
+        Assert.Equal(expected is null ? 1 : 2, data.Count);
+    }
+
     [Theory]
     [InlineData("panda-account-admin-web", 30, true)]
     [InlineData("panda-account-admin-web", 601, false)]
@@ -240,9 +308,11 @@ public class AuthorizationUserinfoTests
     }
 
     /// <summary>userinfo 通过 HttpContext.AuthenticateAsync(scheme) 取主体，这里替换认证服务返回票据。</summary>
-    private static ServiceProvider BuildAuthenticationServices(ClaimsPrincipal principal)
+    private static ServiceProvider BuildAuthenticationServices(ClaimsPrincipal principal, PandaAuthDbContext? preferences = null)
     {
         var services = new ServiceCollection();
+        if (preferences is not null) services.AddSingleton(new SelfProfileService(preferences,
+            new SecurityEventWriter(preferences, TimeProvider.System), TimeProvider.System));
         services.AddSingleton<IConfiguration>(new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?> { ["Profile:AccountPresentationClients"] = "admin-web,oasis-web" }).Build());
         var ticket = new AuthenticationTicket(principal, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
