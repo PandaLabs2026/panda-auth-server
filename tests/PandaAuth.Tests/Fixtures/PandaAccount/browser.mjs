@@ -21,7 +21,7 @@ const selfCloud = journeyMode === 'self-cloud';
 const publicRoles = selfCloud || inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
 const orderRead = ['orders-identity', 'orders-business'].includes(journeyMode);
 const dualAdmission = orderRead || ['dual-identity', 'dual-business'].includes(journeyMode);
-const identityJourney = dualAdmission || publicRoles || ['user-search', 'pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
+const identityJourney = dualAdmission || publicRoles || ['admin-tabs', 'user-search', 'pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
 const registrationPassword = 'Fixture!BrowserAccount1234';
@@ -222,6 +222,7 @@ try {
     }
     if (item.method === 'Network.requestWillBeSent') {
       const url = new URL(item.params.request.url);
+      if (journeyMode === 'admin-tabs' && url.href === origin + '/admin/api/session') network.push('admin session started');
       if (item.params.request.method === 'POST' && url.origin === origin &&
           ['/me/api/devices/revoke', '/account/security/mfa/user/devices/revoke-others'].includes(url.pathname))
         deviceWrites.push(url.pathname);
@@ -944,6 +945,23 @@ async function identityAdmin(users = '/admin/identity/users') {
   }
   await waitFor(() => evaluate(`location.origin === ${JSON.stringify(origin)} && location.pathname === ${JSON.stringify(users)}`), 'Account shell return');
   if (['organizations', 'drafts', 'provisioning-read'].includes(journeyMode)) return;
+  if (journeyMode === 'admin-tabs') {
+    await waitFor(() => network.includes('admin session started'), 'first tab requested its session');
+    const { targetId } = await command('Target.createTarget', { url: origin + users, background: true });
+    const secondTab = (await command('Target.attachToTarget', { targetId, flatten: true })).sessionId;
+    activeTab = secondTab;
+    await command('Runtime.enable');
+    await visible('[data-slot="sidebar-footer"] button');
+    assert.equal(await evaluate("fetch('/admin/logout', {method: 'POST', redirect: 'manual'}).then(r => r.status)"), 400);
+    activeTab = undefined;
+    await signOutFromMenu(false, '/me');
+    await rendered('已退出管理台');
+    assert.equal(await evaluate('location.pathname'), '/admin/login');
+    activeTab = secondTab;
+    assert.equal(await evaluate("fetch('/admin/api/session').then(r => r.status)"), 401);
+    activeTab = undefined;
+    return;
+  }
   if (emailOnly) {
     const email = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(session => session.email)");
     assert.equal(email, operatorLogin);
