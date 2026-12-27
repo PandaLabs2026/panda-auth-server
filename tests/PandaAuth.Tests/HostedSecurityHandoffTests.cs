@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using PandaAuth.Server.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
@@ -22,6 +26,66 @@ namespace PandaAuth.Tests;
 
 public sealed class HostedSecurityHandoffTests
 {
+    [PostgresFact]
+    public async Task FirstAuthenticatorConfirmationWithoutValidProofReturnsForbiddenWithoutRedirecting()
+    {
+        const string client = "fixture-account-web";
+        var issuer = new Uri("https://issuer.example.test/");
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(settings: new Dictionary<string, string>
+        {
+            ["Auth:Issuer"] = issuer.GetLeftPart(UriPartial.Authority),
+            ["Auth:HttpsRequired"] = "true",
+            [AccountAdmission.UnifiedConfigurationKey] = "true",
+            [LoginSessionService.AccountSsoKey] = "true",
+            [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
+            ["Profile:HostedSecurityClientId"] = client,
+            ["Profile:HostedSecurityReturnUri"] = "https://account.example.test/me/security",
+        });
+        await using var scope = fixture.Host.Services.CreateAsyncScope();
+        var services = scope.ServiceProvider;
+        var db = services.GetRequiredService<PandaAuthDbContext>();
+        var user = await db.Users.SingleAsync(u => u.Id == fixture.UserId);
+        Assert.True((await services.GetRequiredService<UserService>().RemoveFromRoleAsync(user, PandaAuthRoles.Admin)).Succeeded);
+        user.Audience = AccountAudience.Public;
+        await db.SaveChangesAsync();
+        var login = new DefaultHttpContext { RequestServices = services };
+        login.Request.Scheme = issuer.Scheme;
+        login.Request.Host = new HostString(issuer.Host);
+        await services.GetRequiredService<LoginSessionService>().SignInAsync(login, user, false, emailLogin: true);
+        var cookie = login.Response.Headers.SetCookie.Single()!.Split(';')[0];
+        await using var read = fixture.Host.Services.CreateAsyncScope();
+        var request = new DefaultHttpContext { RequestServices = read.ServiceProvider };
+        request.Request.Scheme = issuer.Scheme;
+        request.Request.Host = login.Request.Host;
+        request.Request.Headers.Cookie = cookie;
+        var session = await request.AuthenticateAsync(LoginSessionService.PublicScheme);
+        Assert.True(session.Succeeded);
+        var bearer = new ClaimsPrincipal(new ClaimsIdentity([
+            new(OpenIddictConstants.Claims.Subject, user.Id),
+            new(PandaAuthClaims.SsoSessionId, session.Principal!.FindFirstValue(PandaAuthClaims.SsoSessionId)!)
+        ], "fixture-bearer"));
+        bearer.SetPresenters(client);
+        var ticket = services.GetRequiredService<HostedSecurityHandoff>().Issue(bearer, new string('a', 43))!;
+        using var browser = fixture.Host.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = issuer, AllowAutoRedirect = false, HandleCookies = true,
+        });
+        browser.DefaultRequestHeaders.Add("Cookie", cookie);
+        browser.DefaultRequestHeaders.Add(PandaAuthProfileApi.HostedSecurityTicketHeader, ticket.Ticket);
+        using var csrf = await browser.GetAsync(PandaAuthProfileApi.HostedSecurityMfa + "/antiforgery");
+        Assert.Equal(HttpStatusCode.OK, csrf.StatusCode);
+        var token = (await csrf.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString();
+        browser.DefaultRequestHeaders.Add("RequestVerificationToken", token);
+        foreach (var proof in new string?[] { null, "invalid" })
+        {
+            using var result = await browser.PostAsJsonAsync(PandaAuthProfileApi.HostedSecurityMfa + "/totp/confirm",
+                new ConfirmTotpRequest { FactorId = Guid.NewGuid(), EnrollmentProof = proof });
+            Assert.Equal(HttpStatusCode.Forbidden, result.StatusCode);
+            Assert.Null(result.Headers.Location);
+        }
+        Assert.False(await db.TotpFactors.AnyAsync(f => f.UserId == user.Id && f.ConfirmedAt != null));
+    }
+
     [PostgresTheory]
     [InlineData(false, true, false)]
     [InlineData(true, true, true)]
