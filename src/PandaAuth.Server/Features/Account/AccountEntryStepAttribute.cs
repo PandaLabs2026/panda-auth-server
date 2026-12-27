@@ -24,6 +24,13 @@ internal sealed class AccountEntryStepAttribute : Attribute, IAsyncActionFilter
             action.Result = new NotFoundResult();
             return;
         }
+        var post = HttpMethods.IsPost(request.Method);
+        if (post && ((request.Headers.TryGetValue("Origin", out var origin) && origin != "https://account.pandacloud.cc") ||
+                     (request.Headers.TryGetValue("Sec-Fetch-Site", out var site) && site != "same-origin")))
+        {
+            action.Result = new StatusCodeResult(StatusCodes.Status403Forbidden);
+            return;
+        }
         var policy = AccountEntryPolicy.Read(context);
         IActionResult Render(string path, string? stamp = null, int status = 200,
             bool confirm = false, LoginMfaChallengeViewModel? challenge = null)
@@ -36,6 +43,7 @@ internal sealed class AccountEntryStepAttribute : Attribute, IAsyncActionFilter
             return result;
         }
 
+        ActionExecutedContext? executed = null;
         try
         {
             if (policy is null) { action.Result = Render(AccountEntryFlow.Error, status: 410); return; }
@@ -63,7 +71,6 @@ internal sealed class AccountEntryStepAttribute : Attribute, IAsyncActionFilter
             }
             var stamp = rows.Count == 1 ? rows[0].Version.ToString("N") :
                 AccountEntryStore.Hash(string.Join(".", rows.Select(r => r.Version.ToString("N"))));
-            var post = HttpMethods.IsPost(request.Method);
             var fields = post ? await request.ReadFormAsync(ct) : null;
             var command = fields?["EntryAction"].ToString() ?? "";
             if (rows.Any(r => r.Busy) || (post && fields!["EntryStamp"] != stamp))
@@ -99,7 +106,6 @@ internal sealed class AccountEntryStepAttribute : Attribute, IAsyncActionFilter
             }
             if (post && !await store.ClaimAsync(current, ct)) { action.Result = Render(AccountEntryFlow.Error, status: 409); return; }
             context.Items[typeof(AccountEntryFlow)] = flow;
-            ActionExecutedContext? executed = null;
             IActionResult? outcome;
             if ((command == "login" && flow.Path != "/login") || (command == "forgot" && flow.Path == "/login"))
             {
@@ -114,7 +120,15 @@ internal sealed class AccountEntryStepAttribute : Attribute, IAsyncActionFilter
             else
             {
                 executed = await next();
-                if (executed.Exception is not null) return;
+                if (executed.Exception is { } error)
+                {
+                    if (AccountEntryFlow.StoreFailure(error))
+                    {
+                        executed.ExceptionHandled = true;
+                        executed.Result = Render(AccountEntryFlow.Error, status: 503);
+                    }
+                    return;
+                }
                 outcome = executed.Result;
             }
             if (post && !await store.AdvanceAsync(current, flow, ct))
@@ -129,7 +143,9 @@ internal sealed class AccountEntryStepAttribute : Attribute, IAsyncActionFilter
         }
         catch (Exception error) when (AccountEntryFlow.StoreFailure(error))
         {
-            action.Result = Render(AccountEntryFlow.Error, status: 503);
+            var unavailable = Render(AccountEntryFlow.Error, status: 503);
+            if (executed is not null) executed.Result = unavailable;
+            else action.Result = unavailable;
         }
     }
 }

@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -41,7 +42,12 @@ internal sealed class AccountEntryStore(PandaAuthDbContext db, IDataProtectionPr
             Payload = Protector(id, version).Protect(JsonSerializer.Serialize(state), expiry)
         };
         db.AccountEntries.Add(row);
-        await db.SaveChangesAsync(ct);
+        try { await db.SaveChangesAsync(ct); }
+        catch (Exception error) when (Uncertain(error))
+        {
+            db.Entry(row).State = EntityState.Detached;
+            if (await ReadAsync(id, ct) is not { Busy: false } confirmed || confirmed.Version != version) throw;
+        }
         return handle;
     }
 
@@ -74,16 +80,40 @@ internal sealed class AccountEntryStore(PandaAuthDbContext db, IDataProtectionPr
             r.Busy == busy && r.ExpiresAt > now);
     }
 
-    public async Task<bool> ClaimAsync(AccountEntryRecord row, CancellationToken ct) =>
-        await Match(row, false).ExecuteUpdateAsync(p => p.SetProperty(r => r.Busy, true), ct) == 1;
+    private static bool Uncertain(Exception error) => error is DbException or DbUpdateException or TimeoutException;
+
+    // Give the claim its own version. If the acknowledgement is lost a reader
+    // can distinguish this writer from a racing POST, without repeating the write.
+    public async Task<bool> ClaimAsync(AccountEntryRecord row, CancellationToken ct)
+    {
+        var claim = Guid.NewGuid();
+        try
+        {
+            if (await Match(row, false).ExecuteUpdateAsync(p => p.SetProperty(r => r.Busy, true)
+                    .SetProperty(r => r.Version, claim), ct) != 1) return false;
+        }
+        catch (Exception error) when (Uncertain(error))
+        {
+            if (await ReadAsync(row.IdHash, ct) is not { Busy: true } confirmed || confirmed.Version != claim) throw;
+        }
+        row.Version = claim;
+        return true;
+    }
 
     public async Task<bool> AdvanceAsync<T>(AccountEntryRecord row, T state, CancellationToken ct)
     {
         var next = Guid.NewGuid();
         var payload = Protector(row.IdHash, next).Protect(JsonSerializer.Serialize(state), row.ExpiresAt);
-        if (await Match(row, true).ExecuteUpdateAsync(p => p.SetProperty(r => r.Version, next)
-                .SetProperty(r => r.Payload, payload).SetProperty(r => r.Busy, false), ct) != 1)
-            return false;
+        try
+        {
+            if (await Match(row, true).ExecuteUpdateAsync(p => p.SetProperty(r => r.Version, next)
+                    .SetProperty(r => r.Payload, payload).SetProperty(r => r.Busy, false), ct) != 1)
+                return false;
+        }
+        catch (Exception error) when (Uncertain(error))
+        {
+            if (await ReadAsync(row.IdHash, ct) is not { Busy: false } confirmed || confirmed.Version != next) throw;
+        }
         row.Version = next;
         return true;
     }

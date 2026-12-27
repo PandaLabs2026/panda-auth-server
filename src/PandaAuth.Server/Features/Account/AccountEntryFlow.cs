@@ -48,10 +48,11 @@ internal sealed record AccountEntryPolicy(string ClientId, string RedirectUri, s
     // tickets before it can validate, renew or revoke them on an isolated request.
     public static void Isolate(HttpRequest request, IConfiguration configuration)
     {
-        if (configuration[Key + "Mode"] != "Isolated" || request.Host.Host != "account.pandacloud.cc" ||
+        if (configuration[Key + "Mode"] != "Isolated" || !request.Host.Host.Equals("account.pandacloud.cc", StringComparison.OrdinalIgnoreCase) ||
             !(request.Path.StartsWithSegments("/account/entry") ||
               (request.Path == "/connect/authorize" && request.Query["client_id"] == AccountEmailLogin.BambooWeb))) return;
-        var kept = request.Headers.Cookie.ToString().Split(';', StringSplitOptions.TrimEntries)
+        var kept = request.Headers.Cookie.SelectMany(header =>
+                (header ?? "").Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
             .Where(pair => !pair.StartsWith("PandaAuth.", StringComparison.OrdinalIgnoreCase));
         request.Headers.Cookie = string.Join("; ", kept);
     }

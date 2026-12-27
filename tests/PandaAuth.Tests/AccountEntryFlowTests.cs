@@ -343,6 +343,167 @@ public sealed class AccountEntryFlowTests
         Assert.True(revoked.Headers.Location?.OriginalString is "/login" or "/entry-error");
     }
 
+    [PostgresFact]
+    public async Task OnlyASameOriginFormCanAdvanceTheEntryEvenWithAValidToken()
+    {
+        var mail = new RegistrationMail();
+        await using var fixture = await Fixture(mail);
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(true));
+        var form = await Page(browser, "/register");
+        foreach (var (origin, site) in new[]
+        {
+            ("https://bamboo.pandacloud.cc", "same-site"),
+            ("https://account.pandacloud.cc", "cross-site"),
+            ("null", "same-origin"),
+            ("https://account.pandacloud.cc:8443", "same-origin")
+        })
+        {
+            browser.DefaultRequestHeaders.Add("Origin", origin);
+            browser.DefaultRequestHeaders.Add("Sec-Fetch-Site", site);
+            using var rejected = await Submit(browser, "/register", form, ("Email", Email));
+            Assert.Equal(HttpStatusCode.Forbidden, rejected.StatusCode);
+            Assert.Null(mail.Address);
+            browser.DefaultRequestHeaders.Remove("Origin");
+            browser.DefaultRequestHeaders.Remove("Sec-Fetch-Site");
+        }
+        browser.DefaultRequestHeaders.Add("Origin", "https://account.pandacloud.cc");
+        browser.DefaultRequestHeaders.Add("Sec-Fetch-Site", "same-origin");
+        using var accepted = await Submit(browser, "/register", form, ("Email", Email));
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+        Assert.Equal(Email, mail.Address);
+    }
+
+    [PostgresFact]
+    public async Task TwoColdTabsNeverSelectEachOthersDestinationOrAdvanceWithoutConfirmation()
+    {
+        var mail = new RegistrationMail();
+        await using var fixture = await Fixture(mail);
+        using var first = Browser(fixture);
+        using var second = Browser(fixture);
+        var starts = await Task.WhenAll(first.GetAsync(Request(true)), second.GetAsync(Request(false, "other")));
+        using var registration = starts[0];
+        using var login = starts[1];
+        using var browser = fixture.Host.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = first.BaseAddress!, AllowAutoRedirect = false, HandleCookies = false
+        });
+        var cookies = starts.SelectMany(r => r.Headers.GetValues("Set-Cookie"))
+            .Where(c => c.StartsWith("__Host-PandaEntry-", StringComparison.Ordinal))
+            .Select(c => c.Split(';')[0]).ToList();
+        Assert.Equal(2, cookies.Select(c => c.Split('=')[0]).Distinct().Count());
+        browser.DefaultRequestHeaders.Add("Cookie", string.Join("; ", cookies));
+        foreach (var path in new[] { "/register", "/login" })
+        {
+            using var ambiguous = await browser.GetAsync("/account/entry" + path);
+            Assert.True(ambiguous.Headers.Location?.OriginalString == "/entry-error");
+        }
+        using var conflict = await browser.GetAsync("/account/entry/entry-error");
+        cookies.AddRange(conflict.Headers.GetValues("Set-Cookie").Select(c => c.Split(';')[0]));
+        browser.DefaultRequestHeaders.Remove("Cookie");
+        browser.DefaultRequestHeaders.Add("Cookie", string.Join("; ", cookies));
+        var html = await conflict.Content.ReadAsStringAsync();
+        using var invalid = await Submit(browser, "/entry-error", html, ("EntryAction", "login"));
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        await using var db = fixture.Context();
+        Assert.Equal(2, await db.AccountEntries.CountAsync());
+        using var cancel = await Submit(browser, "/entry-error", html, ("EntryAction", "cancel"));
+        Assert.True(cancel.Headers.Location?.OriginalString == "https://bamboo.pandacloud.cc/");
+        Assert.False(await db.AccountEntries.AnyAsync());
+        Assert.Null(mail.Address);
+    }
+
+    [PostgresFact]
+    public async Task AnotherClientAndADifferentRegisteredCallbackCannotUseTheTransaction()
+    {
+        await using var fixture = await Fixture(new RegistrationMail());
+        const string other = "other-public-entry";
+        const string alternative = "https://bamboo.pandacloud.cc/callback/other";
+        await fixture.RegisterClientAsync(other, callbackUri: new Uri(Callback), publicClient: true);
+        using var scope = fixture.Host.Services.CreateScope();
+        var apps = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        var app = (await apps.FindByClientIdAsync(Client))!;
+        var descriptor = new OpenIddictApplicationDescriptor();
+        await apps.PopulateAsync(descriptor, app);
+        descriptor.RedirectUris.Add(new Uri(alternative));
+        await apps.UpdateAsync(app, descriptor);
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(false));
+        var form = await Page(browser, "/login");
+        using var complete = await SignIn(browser, form, Member, fixture.AdminPassword);
+        var exact = complete.Headers.Location!.OriginalString;
+        using var wrongClient = await browser.GetAsync(exact.Replace("client_id=" + Client, "client_id=" + other));
+        using var wrongCallback = await browser.GetAsync(exact.Replace(Uri.EscapeDataString(Callback), Uri.EscapeDataString(alternative)));
+        foreach (var response in new[] { wrongClient, wrongCallback })
+        {
+            Assert.False(response.Headers.Location?.OriginalString.Contains("code=", StringComparison.Ordinal) == true);
+            Assert.False(response.Headers.Location?.OriginalString is "/login" or "/register");
+        }
+        using var original = await browser.GetAsync(exact);
+        Assert.True(original.Headers.Location?.GetLeftPart(UriPartial.Path) == Callback);
+        Assert.True(QueryHelpers.ParseQuery(original.Headers.Location!.Query).ContainsKey("code"));
+    }
+
+    [PostgresFact]
+    public async Task MigrationPreservesExistingUsersAndPruningIsBoundedAcrossStoreInstances()
+    {
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(targetMigration: "20261226035105_PrivateAccountTimeZone");
+        await using var db = fixture.Context();
+        Assert.Single(await db.Database.GetPendingMigrationsAsync());
+        var user = await db.Users.AsNoTracking().SingleAsync(u => u.Id == fixture.UserId);
+        await db.Database.MigrateAsync();
+        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        Assert.Equal(user.SecurityStamp, (await db.Users.AsNoTracking().SingleAsync(u => u.Id == user.Id)).SecurityStamp);
+        var now = DateTimeOffset.UtcNow;
+        await db.Database.ExecuteSqlRawAsync("""
+            INSERT INTO panda_account_entries ("IdHash", "Payload", "Version", "ExpiresAt", "Busy")
+            SELECT md5(n::text), 'expired', gen_random_uuid(), now() - interval '1 minute', false
+            FROM generate_series(1, 5070) n
+            """);
+        string handle;
+        using (var before = fixture.Host.Services.CreateScope())
+            handle = await before.ServiceProvider.GetRequiredService<AccountEntryStore>().StartAsync("retained", default);
+        using var after = fixture.Host.Services.CreateScope();
+        var store = after.ServiceProvider.GetRequiredService<AccountEntryStore>();
+        var retained = await store.ReadAsync(AccountEntryStore.Hash(handle), default);
+        Assert.NotNull(retained);
+        Assert.Equal("retained", store.Open<string>(retained));
+        Assert.DoesNotContain("retained", retained.Payload);
+        Assert.DoesNotContain(handle, retained.Payload);
+        Assert.Equal(5000, await AccountEntryStore.PruneAsync(db, now, 5000, default));
+        Assert.Equal(38, await AccountEntryStore.PruneAsync(db, now, 5000, default));
+        Assert.Equal(1, await db.AccountEntries.CountAsync());
+        retained.Version = Guid.NewGuid();
+        Assert.Null(store.Open<string>(retained));
+        Assert.False(await store.ConsumeAsync(retained, default));
+    }
+
+    [PostgresFact]
+    public async Task LostProgressAfterEmailNeverReplaysTheSideEffectOrReturnsTheUncommittedForm()
+    {
+        var mail = new RegistrationMail();
+        await using var fixture = await Fixture(mail);
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(true));
+        var page = await Page(browser, "/register");
+        await using var db = fixture.Context();
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE FUNCTION fixture_pause_entry() RETURNS trigger LANGUAGE plpgsql AS
+            'BEGIN RAISE EXCEPTION ''fixture paused''; END';
+            CREATE TRIGGER pause_entry BEFORE UPDATE ON panda_account_entries
+            FOR EACH ROW WHEN (OLD."Busy" AND NOT NEW."Busy") EXECUTE FUNCTION fixture_pause_entry()
+            """);
+        using var paused = await Submit(browser, "/register", page, ("Email", Email));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, paused.StatusCode);
+        Assert.DoesNotContain("name=\"Proof\"", await paused.Content.ReadAsStringAsync());
+        Assert.Equal(Email, mail.Address);
+        var proof = mail.Proof;
+        await db.Database.ExecuteSqlRawAsync("DROP TRIGGER pause_entry ON panda_account_entries");
+        using var retry = await Submit(browser, "/register", page, ("Email", Email));
+        Assert.Equal(HttpStatusCode.Conflict, retry.StatusCode);
+        Assert.True(proof == mail.Proof);
+    }
+
     private static async Task<string> Page(HttpClient browser, string path)
     {
         using var response = await browser.GetAsync("/account/entry" + path);
