@@ -353,7 +353,18 @@ public sealed class BambooInternetJointTests
             ["Knowledge:AccountSsoEnabled"] = unified.ToString(),
             ["Knowledge:AccountBrowserEntryEnabled"] = entry ? "true" : null,
         });
-        if (unified || entry)
+        if (entry)
+        {
+            var endpoint = new Uri(Environment.GetEnvironmentVariable("PANDA_ENTRY_ACCOUNT_ORIGIN")
+                ?? throw new InvalidOperationException("Managed Account entitlement fixture required."));
+            Assert.Equal("127.0.0.1", endpoint.Host);
+            Assert.Equal("http", endpoint.Scheme);
+            builder.Configuration["Knowledge:EntitlementOrigin"] = endpoint.AbsoluteUri;
+            builder.Configuration["Knowledge:EntitlementToken"] = Environment.GetEnvironmentVariable("PANDA_ENTRY_ACCOUNT_TOKEN");
+            if (!unified)
+                builder.Services.AddHttpClient("BambooEntitlement").AddHttpMessageHandler(() => new FirstReadUnavailable());
+        }
+        else if (unified)
         {
             builder.Configuration["Knowledge:EntitlementOrigin"] = "https://entitlement.example.invalid";
             builder.Configuration["Knowledge:EntitlementToken"] = FreePlan.Token;
@@ -378,6 +389,16 @@ public sealed class BambooInternetJointTests
 
     // This fixture exercises Auth and the product only. The Account meter
     // and the real plan endpoint are exercised by the separate paired run.
+    private sealed class FirstReadUnavailable : DelegatingHandler
+    {
+        private int _reads;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Interlocked.Increment(ref _reads) == 1
+                ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))
+                : base.SendAsync(request, cancellationToken);
+    }
+
     private sealed class FreePlan : HttpMessageHandler
     {
         internal const string Token = "isolated-bamboo-entitlement-fixture-92";

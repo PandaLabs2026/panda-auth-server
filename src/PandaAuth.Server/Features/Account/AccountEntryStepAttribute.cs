@@ -14,6 +14,16 @@ internal sealed record AccountEntryPage(string Path, string? Product, string? Ho
 [AttributeUsage(AttributeTargets.Method)]
 internal sealed class AccountEntryStepAttribute : Attribute, IAsyncActionFilter
 {
+    private static bool SameOrigin(IHeaderDictionary headers)
+    {
+        if (headers.TryGetValue("Sec-Fetch-Site", out var site) && site != "same-origin") return false;
+        if (!headers.TryGetValue("Origin", out var origin) || origin == "https://account.pandacloud.cc") return true;
+        // A no-referrer HTML form navigation can carry Origin: null. Keep
+        // antiforgery and the version stamp mandatory in this branch too.
+        return origin == "null" && site == "same-origin" && headers["Sec-Fetch-Mode"] == "navigate" &&
+               headers["Sec-Fetch-Dest"] == "document";
+    }
+
     public async Task OnActionExecutionAsync(ActionExecutingContext action, ActionExecutionDelegate next)
     {
         var context = action.HttpContext;
@@ -25,8 +35,7 @@ internal sealed class AccountEntryStepAttribute : Attribute, IAsyncActionFilter
             return;
         }
         var post = HttpMethods.IsPost(request.Method);
-        if (post && ((request.Headers.TryGetValue("Origin", out var origin) && origin != "https://account.pandacloud.cc") ||
-                     (request.Headers.TryGetValue("Sec-Fetch-Site", out var site) && site != "same-origin")))
+        if (post && !SameOrigin(request.Headers))
         {
             action.Result = new StatusCodeResult(StatusCodes.Status403Forbidden);
             return;

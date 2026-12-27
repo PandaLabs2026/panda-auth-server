@@ -8,14 +8,17 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
   const forms = ['/login', '/register', '/forgot-password', '/recovery', '/verify', '/entry-error'];
   const fixed = ['/', '/account/register', '/account/login', '/connect/authorize', '/callback/pandaauth',
     '/documents', '/account/entry-failed', '/account/public/register', ...forms];
+  let revisionPath;
   let stage = 'start';
   let violation = false;
   let authorizations = 0;
   let callbacks = 0;
   let issuerRequests = 0;
   let opened = 0;
+  let entitlementFailures = 0;
   let historyChecks = 0;
   const events = [];
+  const expression = (fn, args) => '(' + fn.toString() + ')(' + JSON.stringify(args) + ')';
   function check(value) { if (!value) throw new Error('Bamboo browser assertion'); }
   function inspect(url, document, committed, status) {
     if (!url.startsWith('http')) return;
@@ -35,6 +38,11 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
     } else if (site === product && pathname === '/callback/pandaauth') {
       if (committed || hash) violation = true;
       if (status === 'request') callbacks++;
+    } else if (site === product && revisionPath && pathname + search + hash === revisionPath) {
+      // Only the exact permanent link created by this authenticated author.
+    } else if (site === product && revisionPath && pathname === '/account/login' && !committed &&
+               search === '?returnUrl=' + encodeURIComponent(revisionPath) && !hash) {
+      // The login challenge is never a committed history entry.
     } else if (site !== product || search || hash) violation = true;
   }
   function observe(event) {
@@ -48,6 +56,8 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
         if (location) inspect(new URL(location, redirectResponse.url).href, true, false, redirectResponse.status);
       }
     }
+    if (method === 'Network.responseReceived' && params.response.url === product + '/api/internet/entitlement' &&
+        params.response.status === 503) entitlementFailures++;
     if (method === 'Page.frameNavigated' && !params.frame.parentId) inspect(params.frame.url, true, true, 'document');
   }
   async function history() {
@@ -145,6 +155,13 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
     await fill('#code', proof);
     await fill('#password', registrationPassword);
     await submit('#password');
+    if (!shared) {
+      stage = 'entitlement-unavailable';
+      await waitFor(() => evaluate('document.body?.innerText.includes("暂时无法核对方案，请重试。")'), 'entitlement failure');
+      check(entitlementFailures === 1 && !opened && await evaluate('Array.from(document.querySelectorAll("button")).some(b => ' +
+        'b.innerText === "创建个人空间" && b.disabled)'));
+      await clickLabel('重新核对');
+    }
     stage = 'personal-offer';
     await waitFor(() => evaluate('location.origin === ' + JSON.stringify(product) +
       ' && document.body?.innerText.includes("创建个人空间") && document.body?.innerText.includes("Bamboo Free")'), 'personal offer');
@@ -161,6 +178,51 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
     const { cookies } = await command('Network.getCookies', { urls: [origin + '/'] });
     check(!cookies.some(c => c.name.startsWith('__Host-PandaEntry-')));
     check(cookies.some(c => c.name === 'PandaAuth.PublicLogin.v1') === shared);
+    stage = 'draft';
+    const manuscript = '再次登录仍能打开这份未发布文稿';
+    const { draft, revision } = await evaluate(expression(async text => {
+      const { workspaces: [owner] } = await fetch('/api/internet/session').then(r => r.json());
+      const root = '/api/internet/workspaces/' + owner.id + '/documents';
+      const headers = { 'Content-Type': 'application/json',
+        'X-CSRF-TOKEN': (await fetch('/api/internet/antiforgery').then(r => r.json())).token };
+      const result = await fetch(root, { method: 'POST', headers,
+        body: JSON.stringify({ parentId: owner.defaultLibraryId, title: 'Memo', markdown: text }) });
+      const { id } = await result.json();
+      if (!result.ok || !id) return {};
+      const draft = root + '/' + id + '/';
+      const { draftRevision } = await fetch(draft).then(r => r.json());
+      const pin = await fetch(draft + 'draft-history/' + draftRevision + '/pin', { method: 'POST', headers });
+      return pin.ok ? { draft, revision: '/documents/' + id + '/draft-history/' + draftRevision + '?workspace=' + owner.id } : {};
+    }, manuscript));
+    check(!!draft && !!revision);
+    revisionPath = revision;
+    stage = 'logout';
+    check(await evaluate(expression(async ({ shared, draft }) => {
+      const headers = { 'X-CSRF-TOKEN': (await fetch('/api/internet/antiforgery').then(r => r.json())).token };
+      const reply = await fetch('/account/logout', { method: 'POST', headers });
+      return reply.status === 200 && !reply.redirected &&
+        (reply.headers.get('X-Panda-Sso-Revoked') === '1') === shared &&
+        (await fetch(draft)).status === 401;
+    }, { shared, draft })));
+    stage = 'signed-out-revision';
+    await command('Page.navigate', { url: product + revisionPath });
+    await waitFor(() => evaluate('document.querySelector("form input[name=returnUrl]")?.value === ' +
+      JSON.stringify(revisionPath)), 'revision login');
+    await press('a[href^="/account/login?returnUrl="]');
+    await form('/login');
+    await fill('#identifier', registrationEmail);
+    await fill('#password', registrationPassword);
+    await submit('#password');
+    stage = 'reopen';
+    await waitFor(() => evaluate('location.href === ' + JSON.stringify(product + revisionPath) +
+      ' && document.readyState === "complete" && document.body?.innerText.includes(' + JSON.stringify(manuscript) + ')'), 'return');
+    check(opened === 1 && callbacks === 2);
+    check(await evaluate(expression(async ({ draft, manuscript }) => {
+      const session = await fetch('/api/internet/session').then(r => r.json());
+      const content = await fetch(draft).then(r => r.json());
+      return session.workspaces.length === 1 && !session.needsOpening && content.draft[0].text === manuscript;
+    }, { draft, manuscript })));
+    await history();
     console.log('Bamboo browser checks passed', journeyMode, { authorizations, callbacks, opened, issuerRequests, historyChecks });
   } catch {
     console.error('Bamboo entry stage', stage, { violation, issuerRequests, authorizations, callbacks, opened, historyChecks }, events.slice(-7));

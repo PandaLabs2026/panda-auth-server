@@ -39,7 +39,8 @@ SQL
         joint=(tests/PandaAuth.Tests/PandaAuth.Tests.csproj --no-build -m:1 -p:PandaAccountBrowserJoint=true -p:BambooInternetJoint=true)
         discovered=$("$DOTNET_ROOT/dotnet" test "${joint[@]}" --list-tests)
         grep -Fq "$name" <<< "$discovered"
-        exec python3 -IB scripts/verify_server.py test --filter "FullyQualifiedName~$name"
+        # Restore ../panda-account-server with --locked-mode before this lane.
+        exec python3 -IB tests/PandaAuth.Tests/Fixtures/PandaAccount/entry-account.py
     fi
     exec python3 -IB scripts/verify_server.py test --filter 'FullyQualifiedName~BambooInternetJointTests|FullyQualifiedName~BambooSharesVerifiedSubject'
 fi

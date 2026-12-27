@@ -372,6 +372,12 @@ public sealed class AccountEntryFlowTests
         using var accepted = await Submit(browser, "/register", form, ("Email", Email));
         Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
         Assert.Equal(Email, mail.Address);
+        browser.DefaultRequestHeaders.Remove("Origin");
+        browser.DefaultRequestHeaders.Add("Origin", "null");
+        browser.DefaultRequestHeaders.Add("Sec-Fetch-Mode", "navigate");
+        browser.DefaultRequestHeaders.Add("Sec-Fetch-Dest", "document");
+        using var switched = await Submit(browser, "/register", await accepted.Content.ReadAsStringAsync(), ("EntryAction", "login"));
+        Assert.True(switched.Headers.Location?.OriginalString == "/login");
     }
 
     [PostgresFact]
