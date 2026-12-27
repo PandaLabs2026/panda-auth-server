@@ -696,7 +696,7 @@ async function sharedProducts(exit) {
     await verify(name, true);
     if (name === 'bamboo') {
       const needsOpening = await evaluate('fetch("/api/internet/session").then(r => r.json()).then(x => x.needsOpening)');
-      if (needsOpening) await clickLabel('开通工作区');
+      if (needsOpening) await clickLabel('创建个人空间');
     }
     await visible(products[name][3]);
   }
@@ -722,10 +722,8 @@ async function sharedProducts(exit) {
     await select(exit);
     await visible(products[exit][3]);
     if (exit === 'bamboo') {
-      await command('Page.navigate', { url: products.bamboo[0] + '/' });
-      await rendered('选择工作区');
-      await clickLabel('退出');
-      await visible('a[href="/account/login"]');
+      await signOutFromMenu(false);
+      await rendered('已退出登录');
     } else {
       await signOutFromMenu(exit === 'account');
       if (exit === 'oasis') {
