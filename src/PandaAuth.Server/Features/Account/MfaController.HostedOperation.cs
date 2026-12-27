@@ -41,6 +41,6 @@ public sealed partial class MfaController
     private IActionResult RejectHostedProof(string stage)
     {
         logger.LogDebug("Hosted operation proof refused at {Stage}", stage);
-        return Forbid();
+        return StatusCode(StatusCodes.Status403Forbidden);
     }
 }
