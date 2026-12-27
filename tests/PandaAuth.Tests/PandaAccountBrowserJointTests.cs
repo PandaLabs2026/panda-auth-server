@@ -259,13 +259,19 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         public static Task RunAsync(ITestOutputHelper log, int port, string token, Func<HttpMessageInvoker, Task> run) =>
             new PandaAccountBrowserJointTests(log).RunJointAsync(true, true, hostedSecurity: true,
                 publicJourney: "sales-administrator", joint: new(port, token, run));
+
+        public static Task RunWithOrganizationAsync(ITestOutputHelper log, int port, string token,
+            Func<HttpMessageInvoker, string, Func<HttpMessageHandler>, Task> run) =>
+            new PandaAccountBrowserJointTests(log).RunJointAsync(true, true, hostedSecurity: true,
+                publicJourney: "sales-administrator", joint: new(port, token, null) { WithOrganization = run });
     }
 
-    private sealed class Joint(int port, string token, Func<HttpMessageInvoker, Task> run)
+    private sealed class Joint(int port, string token, Func<HttpMessageInvoker, Task>? run)
     {
         public Uri Registry { get; } = new($"http://127.0.0.1:{port}/");
         public string Token { get; } = token;
-        public Func<HttpMessageInvoker, Task> Run { get; } = run;
+        public Func<HttpMessageInvoker, Task>? Run { get; } = run;
+        public Func<HttpMessageInvoker, string, Func<HttpMessageHandler>, Task>? WithOrganization { get; init; }
     }
 
     private async Task RunJointAsync(bool unified, bool emailOnly, bool hostedSecurity = false, bool identityAdmin = false, bool organizations = false, string? productSocket = null, bool personalFirst = false, bool? oasisFirst = null, bool migration = false, bool cloud = false, bool made = false, bool devices = false, bool single = false, bool identityGrant = false, bool? roleLoginAtIssuer = null, string? publicJourney = null, string? cloudCase = null, Joint? joint = null)
@@ -375,7 +381,8 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             ["Auth:CloudAdminSubject"] = selfCloud ? OperatorSubject : "",
             ["IdentityWorkspace:ActionChannelSecret"] = identityAdmin ? ActionSecret : "",
         }, userId: OperatorSubject, ownedSalesBrowser: joint is not null);
-        await RegisterClientAsync(auth);
+        var organizationSecret = joint?.WithOrganization is null ? null : Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        await RegisterClientAsync(auth, organizationSecret);
         if (salesDecision)
         {
             using var setup = auth.Host.Services.CreateScope();
@@ -473,6 +480,12 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
                 builder.UseSetting("AccountCenter:SalesAdministratorOffers:RegistryOrigin", billing.AbsoluteUri);
                 builder.UseSetting("AccountCenter:SalesAdministratorOffers:RegistryToken", joint?.Token ?? Required("PANDA_ACCOUNT_TEST_SALES_REGISTRY_TOKEN"));
                 if (joint is not null) builder.UseSetting("AccountCenter:OrganizationCenterEnabled", "true");
+                if (joint?.WithOrganization is not null)
+                {
+                    builder.UseSetting("AccountCenter:PersonalOrganizations:ReadEnabled", "true");
+                    builder.UseSetting("AccountCenter:PersonalOrganizations:RegistryOrigin", billing.AbsoluteUri);
+                    builder.UseSetting("AccountCenter:PersonalOrganizations:RegistryToken", joint.Token);
+                }
             }
             if (hostedSecurity)
             {
@@ -570,7 +583,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         });
         var shellProcess = separate ? new CloudProcess(false,
             new RouteAuthBackchannel(authTransport, billing)) : null;
-        using var adminTransport = hostedSecurity || oasisLogin || devices ? null :
+        using var adminTransport = (hostedSecurity && organizationSecret is null) || oasisLogin || devices ? null :
             new HttpMessageInvoker(shellProcess is null ? admin.Server.CreateHandler() : shellProcess);
         using var workspaceKeys = new FixtureDirectory();
         var rejectedSession = new RejectedSession();
@@ -964,7 +977,10 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
             if (joint is not null)
             {
                 using var transport = new HttpMessageInvoker(gateway.GetTestServer().CreateHandler());
-                await joint.Run(transport);
+                if (joint.WithOrganization is { } withOrganization)
+                    await withOrganization(transport, organizationSecret!, auth.Host.Server.CreateHandler);
+                else
+                    await joint.Run!(transport);
             }
             else
             {
@@ -1295,7 +1311,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         Assert.True(status == 0, receipt.ToString());
     }
 
-    private static async Task RegisterClientAsync(SecurityProtocolFixture auth)
+    private static async Task RegisterClientAsync(SecurityProtocolFixture auth, string? organizationSecret = null)
     {
         using var scope = auth.Host.Services.CreateScope();
         var scopes = scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>();
@@ -1338,6 +1354,18 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         var adminStatus = await PublicWebClientRegistrationCommand.RunAsync(
             [PublicWebClientRegistrationCommand.Argument], settings, environment, output);
         Assert.True(adminStatus == 0, output.ToString());
+
+        if (organizationSecret is null) return;
+        settings[prefix + "Kind"] = OrganizationClient.Kind;
+        settings[prefix + "AllowAccountCenterRegistration"] = null;
+        settings[prefix + "SessionStateClientSecret"] = null;
+        settings[prefix + "ClientId"] = OrganizationClient.Id;
+        settings[prefix + "ClientSecret"] = organizationSecret;
+        settings[prefix + "RedirectUri"] = OrganizationClient.Callback;
+        settings[prefix + "PostLogoutRedirectUri"] = OrganizationClient.Logout;
+        var organizationStatus = await PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.Argument], settings, environment, output);
+        Assert.True(organizationStatus == 0, output.ToString());
     }
 
     private static async Task RelayAsync(HttpContext context, HttpMessageInvoker transport, bool accountLogin = false, bool unixSocket = false)

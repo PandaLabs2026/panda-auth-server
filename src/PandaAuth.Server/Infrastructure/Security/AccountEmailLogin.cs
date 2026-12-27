@@ -22,6 +22,7 @@ internal static class AccountEmailLogin
 
     internal static bool Required(IConfiguration? configuration, string? clientId) => clientId switch
     {
+        OrganizationClient.Id => true,
         "panda-account-web" => configuration?.GetValue<bool>("Auth:EmailLogin:AccountWebEnabled") == true,
         "panda-account-admin-web" => configuration?.GetValue<bool>("Auth:EmailLogin:AccountAdminEnabled") == true,
         FirstPartyClients.PandamadeAdmin => configuration?["Auth:Issuer"] == PandaMadeScopes.CloudIssuer &&
