@@ -38,6 +38,9 @@ public sealed partial class OrganizationProtocolJointTests
         {
             Name = PandaAuthSessionApi.Scope, Resources = { PandaAuthSessionApi.Audience }
         });
+        var scopes = services.GetRequiredService<IOpenIddictScopeManager>();
+        foreach (var name in new[] { ProfileScopes.Read, ProfileScopes.Write })
+            await scopes.CreateAsync(new OpenIddictScopeDescriptor { Name = name, Resources = { ProfileScopes.Resource } });
         var apps = services.GetRequiredService<IOpenIddictApplicationManager>();
         await apps.CreateAsync(new OpenIddictApplicationDescriptor
         {
@@ -53,7 +56,8 @@ public sealed partial class OrganizationProtocolJointTests
             Permissions = { Permissions.Endpoints.Authorization, Permissions.Endpoints.Token,
                 Permissions.Endpoints.EndSession, Permissions.GrantTypes.AuthorizationCode, Permissions.ResponseTypes.Code,
                 Permissions.Scopes.Email, Permissions.Endpoints.Revocation, Permissions.GrantTypes.RefreshToken,
-                Permissions.Scopes.Profile, Permissions.Scopes.Roles },
+                Permissions.Scopes.Profile, Permissions.Scopes.Roles,
+                Permissions.Prefixes.Scope + ProfileScopes.Read, Permissions.Prefixes.Scope + ProfileScopes.Write },
             Requirements = { Requirements.Features.ProofKeyForCodeExchange },
             Properties =
             {
@@ -76,12 +80,16 @@ public sealed partial class OrganizationProtocolJointTests
                      PandaAuthSessionApi.Revoke or PandaAuthSessionApi.SsoRevoke))
                 return issuer.SendAsync(request, ct);
 
-            Assert.Equal(HttpMethod.Get, request.Method);
             Assert.Equal("http://127.0.0.1:5101", uri.GetLeftPart(UriPartial.Authority));
             Assert.False(request.Headers.Contains("Cookie"));
             Assert.True(request.Headers.Authorization?.Parameter == token);
             Assert.Equal(subject, Assert.Single(request.Headers.GetValues("X-Account-Subject")));
             Assert.Equal(Center.Issuer, Assert.Single(request.Headers.GetValues("X-Account-Issuer")));
+            if (registry.Sales is { } sales && sales.Handles(uri))
+                return sales.Respond(request, subject, ct);
+            if (registry.Answer is { } answer)
+                return answer.Respond(request, subject, ct);
+            Assert.Equal(HttpMethod.Get, request.Method);
             var item = new { orgId = Organization, name = "Fixture", revision = 1, state = "active", role = "owner" };
             object body = uri.PathAndQuery switch
             {
@@ -121,6 +129,23 @@ public sealed partial class OrganizationProtocolJointTests
             builder.UseSetting("AccountCenter:UseStandaloneRoutes", "true");
             builder.UseSetting("AccountCenter:RegistrationEnabled", "true");
             builder.UseSetting("AccountCenter:OrganizationCenterEnabled", "true");
+            if (registry.Answer is not null || registry.Sales is not null)
+            {
+                builder.UseSetting("Profile:Enabled", "true");
+                builder.UseSetting("AccountCenter:HostedSecurityEnabled", "true");
+                builder.UseSetting("AccountCenter:HostedSecuritySameOrigin", "true");
+            }
+            if (registry.Answer is not null)
+                builder.UseSetting("AccountCenter:PersonalOrganizations:ActionsEnabled", "true");
+            if (registry.Sales is not null)
+            {
+                const string settings = "AccountCenter:SalesAdministratorOffers:";
+                builder.UseSetting(settings + "ReadEnabled", "true");
+                builder.UseSetting(settings + "DecisionsEnabled", "true");
+                builder.UseSetting(settings + "DirectProofEnabled", "true");
+                builder.UseSetting(settings + "RegistryOrigin", "http://127.0.0.1:5101/");
+                builder.UseSetting(settings + "RegistryToken", registryToken);
+            }
             builder.UseSetting("AccountCenter:PersonalOrganizations:ReadEnabled", "true");
             builder.UseSetting("AccountCenter:PersonalOrganizations:RegistryOrigin", "http://127.0.0.1:5101/");
             builder.UseSetting("AccountCenter:PersonalOrganizations:RegistryToken", registryToken);
@@ -134,7 +159,7 @@ public sealed partial class OrganizationProtocolJointTests
         });
     }
 
-    private sealed class PersonalBrowser(HttpClient me, HttpClient issuer, string subject)
+    private sealed partial class PersonalBrowser(HttpClient me, HttpClient issuer, string subject)
     {
         internal async Task Enter(SignIn? signIn, bool canManage)
         {

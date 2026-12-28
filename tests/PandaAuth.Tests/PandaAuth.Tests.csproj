@@ -75,8 +75,16 @@
   <PropertyGroup Condition="'$(OrganizationJoint)' == 'true'">
     <DefineConstants>$(DefineConstants);ORGANIZATION_JOINT</DefineConstants>
   </PropertyGroup>
+  <!-- A composed Oasis build also references this project without the protocol fixtures. -->
+  <PropertyGroup Condition="'$(OrganizationProtocolJoint)' == 'true'">
+    <OutputPath>bin/$(Configuration)/organization-protocol/</OutputPath>
+    <IntermediateOutputPath>obj/$(Configuration)/organization-protocol/</IntermediateOutputPath>
+  </PropertyGroup>
   <ItemGroup Condition="'$(OrganizationProtocolJoint)' == 'true'">
     <ProjectReference Include="../../../panda-account-organization/server/Organization.csproj" Aliases="OrgHost" />
+    <ProjectReference Include="../../../panda-account-server/PandaAccount.Server.csproj" Aliases="AccountRegistry" />
+    <ProjectReference Include="../../../panda-account-server/tests/PandaAccount.Server.Tests/PandaAccount.Server.Tests.csproj"
+                      Aliases="AccountFixtures" />
     <ProjectReference Include="../../../panda-account-web/src/PandaAuth.Me/PandaAuth.Me.csproj" Aliases="AccountWeb"
                       Condition="'$(PandaAccountBrowserJoint)' != 'true'" />
   </ItemGroup>

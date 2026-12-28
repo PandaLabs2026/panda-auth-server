@@ -51,7 +51,7 @@ public sealed partial class OrganizationProtocolJointTests
         return builder;
     }
 
-    private static WebApplication Issuer(LoginClock clock)
+    private static WebApplication Issuer(LoginClock clock, bool actions)
     {
         var builder = Builder();
         builder.Configuration["Auth:Issuer"] = Center.Issuer;
@@ -100,8 +100,10 @@ public sealed partial class OrganizationProtocolJointTests
         builder.Services.AddAuthorization(options =>
             options.AddPolicy(SessionStateAuthorization.PolicyName, policy =>
                 policy.RequireAssertion(context => SessionStateAuthorization.HasAudienceAndScope(context.User))));
+        if (actions) AddHostedProof(builder);
         var app = builder.Build();
         app.UseAuthentication();
+        if (actions) BindHostedProof(app);
         app.UseAuthorization();
         app.MapControllers();
         return app;
@@ -135,6 +137,9 @@ public sealed partial class OrganizationProtocolJointTests
             Assert.True(field.Success, "Required form field is missing.");
             return WebUtility.HtmlDecode(field.Groups[1].Value);
         }
+
+        internal object Confirmation(HostedOperationContext operation) =>
+            new { operation, currentPassword = password, totpCode = TestGrants.TotpCode(secret, clock.GetUtcNow()) };
 
         internal async Task<Uri> Complete(HttpClient auth, Uri location)
         {
@@ -213,12 +218,15 @@ public sealed partial class OrganizationProtocolJointTests
         internal int Writes;
         internal int Reads;
         internal bool Withdrawn;
+        internal PersonalAnswer? Answer;
+        internal SalesAnswer? Sales;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Assert.Equal(subject, Assert.Single(request.Headers.GetValues("X-Account-Subject")));
             Assert.Equal(Center.Issuer, Assert.Single(request.Headers.GetValues("X-Account-Issuer")));
             Assert.False(request.Headers.Contains("Cookie"));
+            if (Answer is not null) return await Answer.Respond(request, subject, ct);
             var path = "/v1/registry/self/organizations/" + Organization.ToString("D");
             if (request.Method == HttpMethod.Get)
             {
@@ -280,7 +288,18 @@ public sealed partial class OrganizationProtocolJointTests
 
         private async Task<Uri> Challenge()
         {
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
             using var challenge = await Send("/org/login?returnUrl=" + Uri.EscapeDataString(Target));
+            if (challenge.StatusCode == HttpStatusCode.InternalServerError)
+            {
+                // Never emit the development exception page, request headers or session data.
+                var body = await challenge.Content.ReadAsStringAsync();
+                var types = Regex.Matches(body, @"\b(?:IDX[0-9]{5}|[A-Za-z]{1,48}Exception)\b",
+                        RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1))
+                    .Select(match => match.Value).Distinct().Take(6);
+                var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+                Assert.Fail($"Login challenge 500 after {elapsed.TotalSeconds:F1}s ({string.Join(", ", types)})");
+            }
             Assert.Equal(HttpStatusCode.Redirect, challenge.StatusCode);
             var address = challenge.Headers.Location!;
             VerifyChallenge(address);
@@ -384,12 +403,13 @@ public sealed partial class OrganizationProtocolJointTests
     private sealed record Scenario(Browser First, SignIn Login,
         LoginClock Clock, Registry Registry, Availability Health, PersonalBrowser Personal);
 
-    private static async Task WithHosts(Func<Scenario, Task> run)
+    private static async Task WithHosts(Func<Scenario, Task> run, PersonalAnswer? answer = null,
+        SalesAnswer? sales = null)
     {
         var clock = new LoginClock();
         var secret = RandomNumberGenerator.GetBytes(20);
         var password = "Ax!7" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
-        await using var issuer = Issuer(clock);
+        await using var issuer = Issuer(clock, answer is not null || sales is not null);
         Assert.IsType<TestServer>(issuer.Services.GetRequiredService<IServer>());
         await issuer.StartAsync();
         static string Secret() => Convert.ToHexString(RandomNumberGenerator.GetBytes(48));
@@ -406,6 +426,7 @@ public sealed partial class OrganizationProtocolJointTests
             await services.GetRequiredService<IOpenIddictApplicationManager>()
                 .CreateAsync(OrganizationClient.Descriptor(credential));
             await RegisterWeb(services, webSecret, stateSecret);
+            if (sales is not null) await sales.Register(services, issuer.GetTestServer());
         }
 
         var builder = Builder();
@@ -414,7 +435,7 @@ public sealed partial class OrganizationProtocolJointTests
         var health = new Availability();
         Center.ConfigureJoint(builder, credential, () => new Backchannel(issuer.GetTestServer(), health));
         builder.Services.AddSingleton<TimeProvider>(clock);
-        using var registry = new Registry(user.Id, clock);
+        using var registry = new Registry(user.Id, clock) { Answer = answer, Sales = sales, Withdrawn = answer is not null };
         builder.Services.AddHttpClient("registry").ConfigurePrimaryHttpMessageHandler(() => registry);
         await using var site = Center.Build(builder);
         Assert.IsType<TestServer>(site.Services.GetRequiredService<IServer>());
