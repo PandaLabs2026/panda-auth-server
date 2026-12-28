@@ -51,10 +51,33 @@ public sealed partial class OrganizationProtocolJointTests
         return builder;
     }
 
-    private static WebApplication Issuer(LoginClock clock, bool actions)
+    // Check the in-process issuer before starting a dependent browser flow. The client
+    // still has to discover the issuer and fetch the signing keys with its own timeout.
+    private static async Task CheckDiscovery(TestServer issuer)
+    {
+        using var client = issuer.CreateClient();
+        client.BaseAddress = new Uri(Center.Issuer);
+        using var response = await client.GetAsync("/.well-known/openid-configuration");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var document = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(Center.Issuer, document.GetProperty("issuer").GetString());
+        Assert.Equal(Center.Issuer + "connect/authorize", document.GetProperty("authorization_endpoint").GetString());
+        var address = new Uri(document.GetProperty("jwks_uri").GetString()!);
+        Assert.Equal(Center.Issuer, address.GetLeftPart(UriPartial.Authority) + "/");
+        using var keys = await client.GetAsync(address);
+        Assert.Equal(HttpStatusCode.OK, keys.StatusCode);
+        Assert.True((await keys.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("keys").GetArrayLength() > 0);
+    }
+
+    private static WebApplication Issuer(LoginClock clock, bool actions, bool? console = null)
     {
         var builder = Builder();
         builder.Configuration["Auth:Issuer"] = Center.Issuer;
+        if (console is bool project)
+        {
+            builder.Configuration["Auth:EmailLogin:CloudConsoleWebEnabled"] = "true";
+            builder.Configuration[OrganizationOperator.Enabled] = project.ToString();
+        }
         builder.Configuration["Auth:EmailLogin:AccountWebEnabled"] = "true";
         builder.Configuration[LoginSessionService.AccountSsoKey] = "true";
         builder.Configuration[AccountAdmission.UnifiedConfigurationKey] = "true";
@@ -69,6 +92,7 @@ public sealed partial class OrganizationProtocolJointTests
         builder.Services.AddTransient<IStartupFilter, UserinfoHeadersStartupFilter>();
         builder.Services.AddOpenIddict().AddServer(options =>
         {
+            if (console.HasValue) options.RegisterScopes(ConsoleScopes);
             options.SetIssuer(new Uri(Center.Issuer))
                 .AllowAuthorizationCodeFlow().RequireProofKeyForCodeExchange()
                 .AllowClientCredentialsFlow().AllowRefreshTokenFlow()
@@ -412,6 +436,7 @@ public sealed partial class OrganizationProtocolJointTests
         await using var issuer = Issuer(clock, answer is not null || sales is not null);
         Assert.IsType<TestServer>(issuer.Services.GetRequiredService<IServer>());
         await issuer.StartAsync();
+        await CheckDiscovery(issuer.GetTestServer());
         static string Secret() => Convert.ToHexString(RandomNumberGenerator.GetBytes(48));
         var credential = Secret();
         var webSecret = Secret();

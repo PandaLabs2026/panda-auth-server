@@ -1,0 +1,156 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc.Testing.Handlers;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Extensions.DependencyInjection;
+using OpenIddict.Abstractions;
+using PandaAuth.Server.Domain;
+using PandaAuth.Server.Infrastructure.Persistence;
+using PandaAuth.Server.Infrastructure.Security;
+using PandaAuth.Shared;
+using Xunit;
+using static OpenIddict.Abstractions.OpenIddictConstants;
+
+namespace PandaAuth.Tests;
+
+public sealed partial class OrganizationProtocolJointTests
+{
+    private static readonly string[] ConsoleScopes =
+    [
+        "account.organizations.read",
+        "account.organizations.register",
+        "account.organizations.manage",
+        "account.organizations.products",
+        "account.organizations.audit",
+        "account.organizations.legacy.read",
+        "account.organizations.profile",
+        "account.organizations.resources",
+        "account.organizations.billing",
+        "account.organizations.recovery.intake",
+        "account.organizations.recovery.review",
+        "account.organizations.recovery.custody",
+    ];
+    private const string DirectoryRead = "account.organizations.read";
+    private const string DirectoryRegister = "account.organizations.register";
+    private const string ConsoleCallback = "https://console.pandacloud.cc/callback/pandaauth";
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+#if ORGANIZATION_CONSOLE_JOINT
+    [InlineData(true, true)]
+#endif
+    public async Task Console_requires_explicit_scope_and_role_and_checks_departure(bool projection, bool throughConsole)
+    {
+        var clock = new LoginClock();
+        var factor = RandomNumberGenerator.GetBytes(20);
+        static string RandomValue() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var password = "Ax!7" + RandomValue();
+        var credential = RandomValue();
+        await using var issuer = Issuer(clock, false, projection);
+        await issuer.StartAsync();
+        await CheckDiscovery(issuer.GetTestServer());
+        var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "operator",
+            Email = "operator@example.test", EmailConfirmed = true };
+        using (var scope = issuer.Services.CreateScope())
+        {
+            var services = scope.ServiceProvider;
+            var users = services.GetRequiredService<UserService>();
+            Assert.True((await users.CreateAsync(user, password)).Succeeded);
+            var roles = services.GetRequiredService<RoleService>();
+            foreach (var role in new[] { "cloud-admin", "organization-reader", "organization-auditor" })
+            {
+                Assert.True((await roles.CreateAsync(new PandaRole { Name = role })).Succeeded);
+                Assert.True((await users.AddToRoleAsync(user, role)).Succeeded);
+            }
+            await Enroll(services, user, factor, clock.Now);
+            var registration = new OpenIddictApplicationDescriptor
+                {
+                    ClientId = FirstPartyClients.CloudConsoleWeb, ClientType = ClientTypes.Confidential,
+                    ConsentType = ConsentTypes.Implicit, ClientSecret = credential,
+                    RedirectUris = { new Uri(ConsoleCallback) },
+                    PostLogoutRedirectUris = { new Uri("https://console.pandacloud.cc/callback/logout/pandaauth") },
+                    Permissions = { Permissions.Endpoints.Authorization, Permissions.Endpoints.Token,
+                        Permissions.Endpoints.EndSession, Permissions.GrantTypes.AuthorizationCode,
+                        Permissions.ResponseTypes.Code, Permissions.Scopes.Profile, Permissions.Scopes.Email,
+                        Permissions.Scopes.Roles, Permissions.Prefixes.Scope + DirectoryRead,
+                        Permissions.Prefixes.Scope + DirectoryRegister },
+                    Requirements = { Requirements.Features.ProofKeyForCodeExchange },
+                    Properties = { [AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement("platform") }
+                };
+            if (throughConsole)
+                foreach (var scopeName in ConsoleScopes)
+                    registration.Permissions.Add(Permissions.Prefixes.Scope + scopeName);
+            await services.GetRequiredService<IOpenIddictApplicationManager>().CreateAsync(registration);
+        }
+        using var browser = new HttpClient(new CookieContainerHandler { InnerHandler = issuer.GetTestServer().CreateHandler() })
+            { BaseAddress = Account };
+        async Task Withdraw()
+        {
+            using var scope = issuer.Services.CreateScope();
+            var users = scope.ServiceProvider.GetRequiredService<UserService>();
+            var current = await users.FindByIdAsync(user.Id);
+            Assert.True((await users.RemoveFromRoleAsync(current!, "organization-reader")).Succeeded);
+        }
+#if ORGANIZATION_CONSOLE_JOINT
+        if (throughConsole)
+        {
+            await WithConsole(issuer.GetTestServer(), credential, browser,
+                new SignIn(user.Email!, password, factor, clock), user.Id, Withdraw);
+            return;
+        }
+#endif
+        var verifier = RandomValue();
+        var state = RandomValue();
+        var query = QueryHelpers.AddQueryString(PandaAuthEndpoints.Authorization, new Dictionary<string, string?>
+        {
+            ["client_id"] = FirstPartyClients.CloudConsoleWeb, ["redirect_uri"] = ConsoleCallback,
+            ["scope"] = $"openid email profile roles {DirectoryRead} {DirectoryRegister}",
+            ["response_type"] = "code", ["nonce"] = RandomValue(), ["state"] = state,
+            ["code_challenge_method"] = "S256",
+            ["code_challenge"] = WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)))
+        });
+        using var start = await browser.GetAsync(query);
+        Assert.Equal(HttpStatusCode.Redirect, start.StatusCode);
+        var redirect = await new SignIn(user.Email!, password, factor, clock).Complete(browser, start.Headers.Location!);
+        Assert.True(redirect.GetLeftPart(UriPartial.Path) == ConsoleCallback);
+        var args = QueryHelpers.ParseQuery(redirect.Query);
+        Assert.True(args["state"] == state);
+        using var client = issuer.GetTestClient();
+        client.BaseAddress = new Uri("https://auth.pandacloud.cc/");
+        using var body = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["grant_type"] = "authorization_code", ["client_id"] = FirstPartyClients.CloudConsoleWeb,
+            ["client_secret"] = credential, ["redirect_uri"] = ConsoleCallback,
+            ["code"] = args["code"].ToString(), ["code_verifier"] = verifier
+        });
+        using var token = await client.PostAsync(PandaAuthEndpoints.Token, body);
+        Assert.Equal(HttpStatusCode.OK, token.StatusCode);
+        using var document = JsonDocument.Parse(await token.Content.ReadAsStringAsync());
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
+            document.RootElement.GetProperty("access_token").GetString());
+
+        async Task Verify(bool fresh)
+        {
+            using var result = await client.GetAsync(PandaAuthEndpoints.Userinfo);
+            Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+            using var json = JsonDocument.Parse(await result.Content.ReadAsStringAsync());
+            var info = json.RootElement;
+            Assert.Equal(user.Id, info.GetProperty("sub").GetString());
+            Assert.Equal(projection, info.TryGetProperty("organization_scopes", out var grants));
+            if (projection) Assert.Equal(DirectoryRead, Assert.Single(grants.EnumerateArray()).GetString());
+            Assert.Equal(projection && fresh, info.TryGetProperty("organization_totp_at", out _));
+        }
+
+        await Verify(true);
+        clock.Now = clock.Now.AddMinutes(6);
+        await Verify(false);
+        await Withdraw();
+        using var after = await client.GetAsync(PandaAuthEndpoints.Userinfo);
+        Assert.Equal(HttpStatusCode.Unauthorized, after.StatusCode);
+    }
+}
