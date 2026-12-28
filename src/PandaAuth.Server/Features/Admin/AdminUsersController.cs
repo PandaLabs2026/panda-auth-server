@@ -102,6 +102,7 @@ public sealed partial class AdminUsersController(
     }
 
     [HttpGet("~" + PandaAuthAdminApi.UsersV2)]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     public async Task<IActionResult> ListV2(
         [FromQuery(Name = "query")] string? accountQuery,
         [FromQuery] UserStatus? status,

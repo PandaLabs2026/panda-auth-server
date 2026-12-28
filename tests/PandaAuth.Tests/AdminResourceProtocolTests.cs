@@ -96,6 +96,7 @@ public sealed class AdminResourceProtocolTests
         Assert.Equal(expected, detail.StatusCode);
         if (expected == HttpStatusCode.OK)
         {
+            Assert.True(directory.Headers.CacheControl?.NoStore, "User directory must prohibit caching.");
             var listBody = await directory.Content.ReadFromJsonAsync<JsonElement>();
             var account = Assert.Single(listBody.GetProperty("items").EnumerateArray());
             Assert.Equal(fixture.UserId, account.GetProperty("id").GetString());
