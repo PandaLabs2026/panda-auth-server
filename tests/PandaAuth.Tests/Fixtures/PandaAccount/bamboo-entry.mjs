@@ -115,7 +115,17 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
   async function home() {
     stage = 'home';
     await waitFor(() => evaluate('location.href === ' + JSON.stringify(product + '/') +
-      ' && document.querySelector("form button")?.form.getAttribute("action") === "/account/register"'), 'home');
+      ` && document.querySelector('a[href="/account/login"]')?.checkVisibility({visibilityProperty: true})`), 'home');
+  }
+  async function startWriting() {
+    stage = 'registration-ready';
+    await waitFor(() => evaluate(`(() => {
+      const form = document.querySelector('form[action="/account/register"]');
+      const button = form?.querySelector('button:enabled');
+      return !!button?.checkVisibility({visibilityProperty: true}) &&
+        !!form.elements.namedItem('__RequestVerificationToken')?.value;
+    })()`), stage);
+    await clickLabel('免费开始写作');
   }
   socket.addEventListener('message', observe);
   try {
@@ -163,7 +173,7 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
       console.log('Bamboo browser checks passed', journeyMode, { authorizations, callbacks, opened, issuerRequests, historyChecks });
       return;
     }
-    await clickLabel('免费开始写作');
+    await startWriting();
     if (control) {
       stage = 'legacy-control';
       await waitFor(() => evaluate('location.origin === ' + JSON.stringify(shared ? origin : issuer) +
@@ -211,7 +221,7 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
     await action('cancel');
     await home();
 
-    await clickLabel('免费开始写作');
+    await startWriting();
     await form('/register');
     await width(1280);
     await fill('#email', registrationEmail);
