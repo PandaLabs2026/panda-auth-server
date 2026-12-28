@@ -67,7 +67,8 @@ public sealed class AuthorizationController(
 
         var admission = HttpContext.RequestServices.GetRequiredService<AccountAdmission>();
         var audience = await admission.ResolveAsync(request.ClientId, HttpContext.RequestAborted);
-        if (audience is null)
+        if (audience is null || (request.ClientId == OrganizationClient.Id && !OrganizationClient.Allows(
+                request, audience, signInManager.AccountSsoEnabled, tenantContextAccessor.Current is not null)))
             return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         var isRegistration = Request.Query.TryGetValue(PandaAuthPublicRegistration.IntentParameter, out var registration);
         if (isRegistration &&
@@ -287,6 +288,11 @@ public sealed class AuthorizationController(
         var audience = await admission.ResolveAsync(request.ClientId, HttpContext.RequestAborted);
         var workspace = ApplicationGrantValidation.IdentityTicket(authResult.Principal);
         var independent = workspace || ApplicationGrantValidation.UsesIndependentAdmission(configuration, request.ClientId);
+        if (request.ClientId == OrganizationClient.Id &&
+            (!request.IsAuthorizationCodeGrantType() || request.RedirectUri != OrganizationClient.Callback ||
+             !signInManager.AccountSsoEnabled || audience != AccountAudience.Public || tenantContextAccessor.Current is not null ||
+             !OrganizationClient.HasPublicIdentity(authResult.Principal!)))
+            return InvalidGrant("组织中心的登录条件已变更，请重新登录。");
         if (audience is null || !admission.Allows(user, independent ? AccountAudience.Public : audience)
             || (independent && (audience != AccountAudience.Platform || tenantContextAccessor.Current is not null
                 || authResult.Principal!.HasClaim(c => c.Type == AccountAdmission.PlatformAccessVersionClaim)))
@@ -447,6 +453,12 @@ public sealed class AuthorizationController(
                 issuedRoles.Except(await userManager.GetRolesAsync(user), StringComparer.Ordinal).Any())
                 return UserinfoError(Errors.InvalidToken);
         }
+        if (presenters.Contains(OrganizationClient.Id, StringComparer.Ordinal) &&
+            (presenters.Length != 1 || !signInManager.AccountSsoEnabled || tenantContextAccessor.Current is not null ||
+             !OrganizationClient.HasPublicIdentity(principal) || subjectTypes.Length != 1 ||
+             !AccountSecurityVersion.Matches(principal, user) ||
+             !user.EmailConfirmed || user.EmailActivationPending || (user.LockoutEnabled && user.LockoutEnd > clock.GetUtcNow())))
+            return UserinfoError(Errors.InvalidToken);
         var currentEmailClient = presenters.Any(presenter =>
             IncludesClient(config?["Profile:CurrentVerifiedEmailClients"], presenter));
         if ((currentEmailClient || presenters.Contains(FirstPartyClients.OasisWeb, StringComparer.Ordinal))
@@ -470,6 +482,14 @@ public sealed class AuthorizationController(
                 response["account_identity_access"] = access.Identity > 0;
             }
         }
+
+        if (presenters.Length == 1 && presenters[0] == FirstPartyClients.CloudConsoleWeb &&
+            !independent && tenantContextAccessor.Current is null && subjectTypes.Length == 1 &&
+            config?.GetValue<bool>(OrganizationOperator.Enabled) == true &&
+            AccountEmailLogin.Required(config, FirstPartyClients.CloudConsoleWeb) &&
+            HttpContext.RequestServices.GetService<IHostEnvironment>()?.IsDevelopment() == true &&
+            (!user.LockoutEnabled || user.LockoutEnd is null || user.LockoutEnd <= clock.GetUtcNow()))
+            OrganizationOperator.Project(principal, clock.GetUtcNow(), response);
 
         // A positive, short-lived fact for the platform BFF only. This carries no business grant.
         if (business && presenters.Length == 1 && presenters[0] == "panda-account-admin-web" &&
@@ -583,7 +603,7 @@ public sealed class AuthorizationController(
                     .RevokeAsync(PandaAuthSessionApi.SsoPartition, hintedSid!, HttpContext.RequestAborted);
                 // A redirect alone does not prove that shared logout was enabled.
                 if (HttpMethods.IsPost(Request.Method) && (request.ClientId == "panda-account-admin-web" ||
-                    (request.ClientId is AccountEmailLogin.BambooWeb or AccountEmailLogin.OasisSharedWeb or
+                    (request.ClientId is OrganizationClient.Id or AccountEmailLogin.BambooWeb or AccountEmailLogin.OasisSharedWeb or
                         FirstPartyClients.CloudConsoleWeb or FirstPartyClients.PandamadeAdmin &&
                      signInManager.AccountSsoEnabled &&
                      AccountEmailLogin.Required(HttpContext.RequestServices.GetService<IConfiguration>(), request.ClientId))))
@@ -663,7 +683,12 @@ public sealed class AuthorizationController(
         }
 
         // MFA 事实只从已验签的 IDP Cookie 或 OpenIddict 票据继承，绝不读取客户端参数。
-        if (mfaSource?.FindFirst(MfaClaimTypes.Method)?.Value is { Length: > 0 } method &&
+        var strictMfa = client == OrganizationClient.Id || (client == FirstPartyClients.CloudConsoleWeb &&
+            HttpContext.RequestServices?.GetService<IConfiguration>()?.GetValue<bool>(OrganizationOperator.Enabled) == true &&
+            HttpContext.RequestServices.GetService<IHostEnvironment>()?.IsDevelopment() == true);
+        if ((!strictMfa || (mfaSource?.FindAll(MfaClaimTypes.Method).Count() == 1 &&
+                mfaSource.FindAll(MfaClaimTypes.VerifiedAt).Count() == 1)) &&
+            mfaSource?.FindFirst(MfaClaimTypes.Method)?.Value is { Length: > 0 } method &&
             mfaSource.FindFirst(MfaClaimTypes.VerifiedAt)?.Value is { Length: > 0 } verifiedAt)
         {
             identity.AddClaim(new Claim(MfaClaimTypes.Method, method));
@@ -721,6 +746,9 @@ public sealed class AuthorizationController(
             Claims.Email when context == AccountAudience.Public => [Destinations.AccessToken, Destinations.IdentityToken],
             Claims.EmailVerified when context == AccountAudience.Public => [Destinations.IdentityToken],
             AccountAdmission.PublicLoginContextClaim => [Destinations.AccessToken, Destinations.IdentityToken],
+            MfaClaimTypes.Method or MfaClaimTypes.VerifiedAt when client == OrganizationClient.Id &&
+                context == AccountAudience.Public && tenantContextAccessor.Current is null =>
+                [Destinations.AccessToken, Destinations.IdentityToken],
             AccountEmailLogin.Evidence => [],
             _ => [Destinations.AccessToken],
         });

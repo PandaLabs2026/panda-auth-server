@@ -301,6 +301,64 @@ public sealed class PublicWebClientRegistrationTests
     }
 
     [PostgresFact]
+    public async Task RegistersOrganizationForExistingSharedAccountsOnly()
+    {
+        await using var fixture = await SecurityProtocolFixture.CreateAsync();
+        await using var scope = fixture.Host.Services.CreateAsyncScope();
+        const string section = "Auth:PublicWebClientRegistration:";
+        const string clientId = "panda-account-organization-web";
+        const string issuer = "https://auth.pandacloud.cc/";
+        const string accountOrigin = "https://account.pandacloud.cc/";
+        const string login = accountOrigin + "org/callback/pandaauth";
+        const string logout = accountOrigin + "org/callback/logout/pandaauth";
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Auth:Issuer"] = issuer,
+            ["Auth:Mfa:TotpEncryptionKey"] = Convert.ToBase64String(new byte[32]),
+            ["ConnectionStrings:Migration"] = fixture.ConnectionString,
+            [section + "Enabled"] = "true",
+            [section + "Kind"] = "account-organization",
+            [section + "Database"] = new NpgsqlConnectionStringBuilder(fixture.ConnectionString).Database,
+            [section + "ClientId"] = clientId,
+            [section + "ClientSecret"] = "synthetic-account-organization-client-secret",
+            [section + "RedirectUri"] = login,
+            [section + "PostLogoutRedirectUri"] = logout,
+        }).Build();
+        var environment = new HostApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            EnvironmentName = Environments.Production, DisableDefaults = true,
+        }).Environment;
+        Task<int> Run() => PublicWebClientRegistrationCommand.RunAsync(
+            [PublicWebClientRegistrationCommand.Argument], configuration, environment, TextWriter.Null);
+
+        configuration[section + "AllowAccountCenterRegistration"] = "true";
+        Assert.Equal(2, await Run());
+        configuration[section + "AllowAccountCenterRegistration"] = null;
+        configuration[section + "Kind"] = "product";
+        Assert.Equal(2, await Run());
+        configuration[section + "Kind"] = "account-organization";
+        configuration[section + "RedirectUri"] = issuer + "org/callback/pandaauth";
+        configuration[section + "PostLogoutRedirectUri"] = issuer + "org/callback/logout/pandaauth";
+        Assert.Equal(2, await Run());
+        configuration[section + "RedirectUri"] = login;
+        configuration[section + "PostLogoutRedirectUri"] = logout;
+        Assert.Equal(0, await Run());
+
+        var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        var app = Assert.IsAssignableFrom<object>(await applications.FindByClientIdAsync(clientId));
+        Assert.Equal(login, Assert.Single(await applications.GetRedirectUrisAsync(app)));
+        Assert.Equal(logout, Assert.Single(await applications.GetPostLogoutRedirectUrisAsync(app)));
+        var properties = await applications.GetPropertiesAsync(app);
+        Assert.Equal("public", properties[AccountAdmission.AudienceProperty].GetString());
+        Assert.False(properties[AccountAdmission.RegistrationProperty].GetBoolean());
+        Assert.Contains(Requirements.Features.ProofKeyForCodeExchange, await applications.GetRequirementsAsync(app));
+        Assert.True(OrganizationClient.Descriptor("fixture").Permissions.SetEquals(await applications.GetPermissionsAsync(app)));
+        Assert.Equal(0, await Run());
+        configuration[section + "ClientSecret"] = new string('y', 48);
+        Assert.Equal(2, await Run());
+    }
+
+    [PostgresFact]
     public async Task RegistersDedicatedAccountAdminForPlatformLoginOnly()
     {
         await using var fixture = await SecurityProtocolFixture.CreateAsync();

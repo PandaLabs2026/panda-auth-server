@@ -25,7 +25,20 @@ public sealed class CloudConfigJointHostTests
         var start=new ProcessStartInfo("dotnet"){RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,UseShellExecute=false};
         foreach(var arg in new[]{"exec","--runtimeconfig",Path.Combine(AppContext.BaseDirectory,"PandaAuth.Tests.runtimeconfig.json"),"--depsfile",Path.Combine(AppContext.BaseDirectory,"PandaAuth.Tests.deps.json"),typeof(FixtureEntry).Assembly.Location})start.ArgumentList.Add(arg);
         if(mode)start.ArgumentList.Add("--fixture-stdin");
-        using var process=Process.Start(start)!;var output=process.StandardOutput.ReadToEndAsync();var error=process.StandardError.ReadToEndAsync();await process.StandardInput.WriteAsync(input);process.StandardInput.Close();using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var process=Process.Start(start)!;
+        var output=process.StandardOutput.ReadToEndAsync();
+        var error=process.StandardError.ReadToEndAsync();
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            await process.StandardInput.WriteAsync(input);
+            process.StandardInput.Close();
+        }
+        catch (IOException ex) when (OperatingSystem.IsWindows() &&
+            ex.HResult is unchecked((int)0x800700E8) or unchecked((int)0x8007006D))
+        {
+            // Windows is rejected before stdin is read. Still require the exact exit and both streams below.
+        }
         try{await process.WaitForExitAsync(timeout.Token);}catch{process.Kill(true);await process.WaitForExitAsync();throw;}
         Assert.Equal(78,process.ExitCode);Assert.Equal("",await output);Assert.Equal("AUTH_CONFIG_JOINT_NOT_ADMITTED",(await error).Trim());
     }

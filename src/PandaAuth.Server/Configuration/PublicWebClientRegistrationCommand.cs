@@ -56,6 +56,7 @@ internal static class PublicWebClientRegistrationCommand
         var accountCenter = section["Kind"] == "account-center";
         var accountAdmin = section["Kind"] == "account-admin";
         var invitationOnly = section["Kind"] == "invitation-only-product";
+        var organization = section["Kind"] == OrganizationClient.Kind;
         var standaloneAccount = clientId == AccountWebClient;
         var centerOrigin = standaloneAccount ? AccountOrigin : new Uri(Issuer);
         var centerRoot = standaloneAccount ? "me" : "public/me";
@@ -63,6 +64,10 @@ internal static class PublicWebClientRegistrationCommand
         var hasRegistration = bool.TryParse(configuredRegistration, out var allowAccountCenterRegistration);
         if ((configuredRegistration is not null && !hasRegistration) || (setEligibility && (!accountCenter || !hasRegistration)) ||
             (allowAccountCenterRegistration && !accountCenter) || (standaloneAccount && !accountCenter) ||
+            organization != (clientId == OrganizationClient.Id) ||
+            (organization && (section["RedirectUri"] != OrganizationClient.Callback ||
+                section["PostLogoutRedirectUri"] != OrganizationClient.Logout ||
+                section["SessionStateClientSecret"] is not null || configuredRegistration is not null)) ||
             accountAdmin != string.Equals(clientId, AccountAdminClient, StringComparison.Ordinal))
             return Reject(output, "public_client_registration_input_invalid");
 
@@ -71,13 +76,14 @@ internal static class PublicWebClientRegistrationCommand
             return Reject(output, "public_product_language_input_invalid");
 
         var sessionSecret = section["SessionStateClientSecret"];
-        if (section["Kind"] is not ("account-center" or "account-admin" or "product" or "invitation-only-product") ||
+        if (section["Kind"] is not ("account-center" or "account-admin" or OrganizationClient.Kind or "product" or "invitation-only-product") ||
             clientId is null || !Regex.IsMatch(clientId, @"\A[a-z][a-z0-9-]{2,95}\z") || FirstPartyClients.All.Contains(clientId) ||
             clientId is PandaAuthSessionApi.PublicMeClientId or AccountSessionClient or "oasis-shared-ops-web" ||
             !ValidSecret(secret) || (accountCenter && (!ValidSecret(sessionSecret) || sessionSecret == secret)) ||
             !ExactHttps(section["RedirectUri"], out var callback) ||
             !ExactHttps(section["PostLogoutRedirectUri"], out var logout, allowRoot: invitationOnly) ||
             logout.Origin() != callback.Origin() || logout == callback ||
+            (!organization && (OrganizationClient.OwnsCallback(callback) || OrganizationClient.OwnsCallback(logout))) ||
             (accountCenter && (callback.AbsoluteUri != new Uri(centerOrigin, centerRoot + "/callback/login/pandaauth").AbsoluteUri ||
                 logout.AbsoluteUri != new Uri(centerOrigin, centerRoot + "/callback/logout/pandaauth").AbsoluteUri)) ||
             (accountAdmin && (callback.AbsoluteUri != new Uri(AccountOrigin, "admin/callback/pandaauth").AbsoluteUri ||
@@ -115,7 +121,7 @@ internal static class PublicWebClientRegistrationCommand
 
             await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
             var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
-            var descriptor = new OpenIddictApplicationDescriptor
+            var descriptor = organization ? OrganizationClient.Descriptor(secret!) : new OpenIddictApplicationDescriptor
             {
                 ClientId = clientId, ClientSecret = secret, ClientType = ClientTypes.Confidential,
                 ConsentType = ConsentTypes.Implicit,
