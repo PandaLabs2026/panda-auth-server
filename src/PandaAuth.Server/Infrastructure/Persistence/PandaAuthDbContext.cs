@@ -26,6 +26,7 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
 
     public DbSet<AdminNotificationCursor> AdminNotificationCursors => Set<AdminNotificationCursor>();
 
+    internal DbSet<NewEnvironmentNotice> NewEnvironmentNotices => Set<NewEnvironmentNotice>();
     public DbSet<SecurityEvent> SecurityEvents => Set<SecurityEvent>();
 
     public DbSet<AccountBrowserSession> AccountBrowserSessions => Set<AccountBrowserSession>();
@@ -299,6 +300,17 @@ public class PandaAuthDbContext(DbContextOptions<PandaAuthDbContext> options)
             entity.Property(x => x.ClientId).HasMaxLength(128).IsRequired();
             entity.Property(x => x.SessionIdHash).HasMaxLength(64).IsRequired();
             entity.HasIndex(x => x.ExpiresAt);
+        });
+
+        builder.Entity<NewEnvironmentNotice>(entity =>
+        {
+            entity.ToTable("panda_new_environment_notices");
+            entity.HasKey(x => x.EventId);
+            entity.Property(x => x.EventId).ValueGeneratedNever();
+            entity.Property(x => x.Language).HasMaxLength(5);
+            entity.HasOne(x => x.Event).WithOne().HasForeignKey<NewEnvironmentNotice>(x => x.SecurityEventId)
+                .OnDelete(DeleteBehavior.Cascade);
+            entity.HasIndex(x => new { x.AvailableAt, x.EventId }).HasFilter("\"AvailableAt\" IS NOT NULL");
         });
 
         builder.Entity<SecurityEvent>(entity =>

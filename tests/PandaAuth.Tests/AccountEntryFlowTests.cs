@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using PandaAuth.Server.Infrastructure.Persistence;
 using System.Security.Cryptography;
 using System.Text;
@@ -455,10 +457,12 @@ public sealed class AccountEntryFlowTests
     {
         await using var fixture = await SecurityProtocolFixture.CreateAsync(targetMigration: "20261226035105_PrivateAccountTimeZone");
         await using var db = fixture.Context();
-        Assert.Single(await db.Database.GetPendingMigrationsAsync());
+        const string entries = "20261227110131_AccountEntryTransactions";
+        const string notices = "20261229053448_NewEnvironmentNoticeRecovery";
+        Assert.Equal(new[] { entries, notices }, await db.Database.GetPendingMigrationsAsync());
         var user = await db.Users.AsNoTracking().SingleAsync(u => u.Id == fixture.UserId);
-        await db.Database.MigrateAsync();
-        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        await db.GetService<IMigrator>().MigrateAsync(entries);
+        Assert.Equal(notices, Assert.Single(await db.Database.GetPendingMigrationsAsync()));
         Assert.Equal(user.SecurityStamp, (await db.Users.AsNoTracking().SingleAsync(u => u.Id == user.Id)).SecurityStamp);
         var now = DateTimeOffset.UtcNow;
         await db.Database.ExecuteSqlRawAsync("""
@@ -469,6 +473,10 @@ public sealed class AccountEntryFlowTests
         string handle;
         using (var before = fixture.Host.Services.CreateScope())
             handle = await before.ServiceProvider.GetRequiredService<AccountEntryStore>().StartAsync("retained", default);
+        await db.Database.MigrateAsync();
+        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        Assert.False(await db.NewEnvironmentNotices.AnyAsync());
+        Assert.Equal(user.SecurityStamp, (await db.Users.AsNoTracking().SingleAsync(u => u.Id == user.Id)).SecurityStamp);
         using var after = fixture.Host.Services.CreateScope();
         var store = after.ServiceProvider.GetRequiredService<AccountEntryStore>();
         var retained = await store.ReadAsync(AccountEntryStore.Hash(handle), default);
