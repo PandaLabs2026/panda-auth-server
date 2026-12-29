@@ -129,6 +129,9 @@ export async function bambooEntry({ journeyMode, command, socket, evaluate, visi
   }
   socket.addEventListener('message', observe);
   try {
+    // Keep Chromium's language preference aligned across the Bamboo → Account navigation.
+    const userAgent = await evaluate('navigator.userAgent');
+    await command('Emulation.setUserAgentOverride', { userAgent, acceptLanguage: language });
     await command('Network.setExtraHTTPHeaders', { headers: { 'Accept-Language': language } });
     await command('Page.navigate', { url: product + '/' });
     await home();
