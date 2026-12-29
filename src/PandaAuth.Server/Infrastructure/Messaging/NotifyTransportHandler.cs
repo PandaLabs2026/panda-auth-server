@@ -1,4 +1,5 @@
 using System.Net.Security;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using PandaAuth.Server.Configuration;
 
@@ -23,6 +24,26 @@ public static class NotifyTransportHandler
                 !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
                 uri.UserInfo.Length + uri.Fragment.Length + uri.Query.Length != 0 || uri.AbsolutePath != "/"))
             throw new InvalidOperationException("Notification delivery requires the public Auth and private Notify pair.");
+    }
+
+    internal static void ValidateProducer(EmailOptions email, string? accountCa = null)
+    {
+        PrivateInputFile.Require(email.NotifyClientCertificateFile, 1024 * 1024);
+        if (!string.IsNullOrWhiteSpace(email.NotifyClientCertificatePasswordFile))
+            PrivateInputFile.Require(email.NotifyClientCertificatePasswordFile, 4096);
+        try
+        {
+            using var queueRoot = accountCa is null ? null : X509CertificateLoader.LoadCertificateFromFile(accountCa);
+            using var mailRoot = X509CertificateLoader.LoadCertificateFromFile(email.NotifyServerCaFile);
+            using var handler = NotifyTransportHandler.Create(email);
+            if (mailRoot.Equals(queueRoot) || handler.ClientCertificates.Count != 1 ||
+                handler.ClientCertificates[0] is not X509Certificate2 { HasPrivateKey: true })
+                throw new InvalidOperationException("Notify requires a producer identity and separate trust.");
+        }
+        catch (CryptographicException)
+        {
+            throw new InvalidOperationException("Invalid notice certificate.");
+        }
     }
 
     public static HttpClientHandler Create(EmailOptions options)

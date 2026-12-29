@@ -96,12 +96,10 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
             return Page(transaction, new PublicRegistrationForm { Intent = form.Intent, Challenge = challenge });
         }
 
+        await HttpContext.RequestServices.GetRequiredService<LoginSessionService>()
+            .CompleteLoginAsync(HttpContext, account, account.Audience, emailLogin: true, registration: true);
         if (AccountEntryFlow.Current(HttpContext) is { } entry)
-        {
-            await HttpContext.RequestServices.GetRequiredService<LoginSessionService>()
-                .SignInAsync(HttpContext, account, false, emailLogin: true);
             return LocalRedirect(entry.ReturnUrl);
-        }
 
         var result = new PublicRegistrationResult(challenge, account.Id, transaction.ClientId, transaction.Nonce, transaction.StateHash);
         var token = protection.CreateProtector(ResultPurpose).ToTimeLimitedDataProtector()
@@ -111,7 +109,6 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
             HttpOnly = true, Secure = Request.IsHttps, SameSite = SameSiteMode.Lax, MaxAge = TimeSpan.FromMinutes(5),
             Path = Request.PathBase.Add("/connect/authorize").Value,
         });
-        await HttpContext.RequestServices.GetRequiredService<LoginSessionService>().SignInAsync(HttpContext, account, false, emailLogin: true);
         return LocalRedirect(transaction.ReturnUrl);
     }
 

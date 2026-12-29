@@ -12,6 +12,8 @@ using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using OpenIddict.Abstractions;
+using Microsoft.AspNetCore.DataProtection;
+using PandaAuth.Server.Domain;
 using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Infrastructure.Messaging;
 using PandaAuth.Server.Infrastructure.Security;
@@ -29,7 +31,7 @@ public sealed class AccountEntryFlowTests
     private const string Email = "writer@entry.example.test";
     private const string Password = "Synthetic!Password7890";
 
-    private static async Task<SecurityProtocolFixture> Fixture(RegistrationMail mail, string mode = "Isolated")
+    private static async Task<SecurityProtocolFixture> Fixture(RegistrationMail mail, string mode = "Isolated", MarkerClock? markerClock = null)
     {
         var fixture = await SecurityProtocolFixture.CreateAsync(services =>
         {
@@ -37,6 +39,14 @@ public sealed class AccountEntryFlowTests
             services.AddSingleton<IEmailSender>(mail);
             services.RemoveAll<IPwnedPasswordChecker>();
             services.AddSingleton<IPwnedPasswordChecker>(new StubPwnedChecker());
+            if (markerClock is not null)
+            {
+                var roster = new NewEnvironmentRecipients(new HashSet<string> { Email, Member });
+                services.AddSingleton(roster);
+                services.AddScoped<NewEnvironmentNotices>();
+                services.AddScoped(sp => new NewEnvironmentLogin(sp.GetRequiredService<PandaAuthDbContext>(),
+                    sp.GetRequiredService<NewEnvironmentNotices>(), roster, sp.GetRequiredService<IDataProtectionProvider>(), markerClock));
+            }
         }, new Dictionary<string, string>
         {
             ["Auth:Issuer"] = "https://auth.pandacloud.cc/", ["Auth:HttpsRequired"] = "true",
@@ -193,6 +203,112 @@ public sealed class AccountEntryFlowTests
         using var expired = await Submit(browser, "/register", next, ("Email", Email));
         Assert.Equal(HttpStatusCode.Gone, expired.StatusCode);
         Assert.Null(mail.Address);
+    }
+
+    private sealed class MarkerClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private static string[] Markers(HttpResponseMessage response) =>
+        response.Headers.TryGetValues("Set-Cookie", out var cookies)
+            ? cookies.Where(c => c.StartsWith(NewEnvironmentLogin.Prefix, StringComparison.Ordinal)).ToArray() : [];
+
+    [PostgresFact]
+    public async Task RegistrationSetsOnlyABaselineAndInteractiveLoginsUseFixedPerAccountExpiry()
+    {
+        var mail = new RegistrationMail();
+        var clock = new MarkerClock();
+        await using var fixture = await Fixture(mail, markerClock: clock);
+        await using var db = fixture.Context();
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(true));
+        using var sent = await Submit(browser, "/register", await Page(browser, "/register"), ("Email", Email));
+        using var complete = await Submit(browser, "/register", await sent.Content.ReadAsStringAsync(),
+            ("Proof", mail.Proof!), ("Password", Password));
+        var marker = Assert.Single(Markers(complete));
+        Assert.Contains("max-age=2592000", marker, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("httponly", marker, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("secure", marker, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("samesite=lax", marker, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("domain=", marker, StringComparison.OrdinalIgnoreCase);
+        var subject = await db.Users.Where(u => u.Email == Email).Select(u => u.Id).SingleAsync();
+        Assert.DoesNotContain(subject, marker);
+        Assert.DoesNotContain(Email, marker);
+        using var finish = await browser.GetAsync(complete.Headers.Location);
+        Assert.Equal(Callback, finish.Headers.Location?.GetLeftPart(UriPartial.Path));
+        Assert.Empty(await db.NewEnvironmentNotices.ToListAsync());
+
+        async Task Login(HttpClient client, string email, string password, bool creates)
+        {
+            using var entry = await client.GetAsync(Request(false));
+            Assert.Equal("/login", entry.Headers.Location?.OriginalString);
+            using var login = await SignIn(client, await Page(client, "/login"), email, password);
+            Assert.Equal(creates ? 1 : 0, Markers(login).Length);
+            using var authorized = await client.GetAsync(login.Headers.Location);
+            Assert.Equal(Callback, authorized.Headers.Location?.GetLeftPart(UriPartial.Path));
+        }
+
+        // A platform account is outside the public pilot even on a public entry.
+        await Login(browser, Member, fixture.AdminPassword, false);
+        await db.Users.Where(u => u.Id == fixture.UserId).ExecuteUpdateAsync(s =>
+            s.SetProperty(u => u.Audience, AccountAudience.Public));
+        await Login(browser, Member, fixture.AdminPassword, true);
+        clock.Now = clock.Now.AddDays(29);
+        await Login(browser, Email, Password, false);
+        await Login(browser, Member, fixture.AdminPassword, false);
+        Assert.Single(await db.NewEnvironmentNotices.ToListAsync());
+        using var other = Browser(fixture);
+        await Login(other, Email, Password, true);
+        clock.Now = clock.Now.AddDays(1);
+        await Login(browser, Email, Password, true);
+        await Login(other, Email, Password, false);
+        var notices = await db.NewEnvironmentNotices.Include(n => n.Event).ToListAsync();
+        Assert.Equal(3, notices.Select(n => n.EventId).Distinct().Count());
+        Assert.Equal(2, notices.Count(n => n.Event.UserId == subject));
+        Assert.All(notices, n =>
+        {
+            Assert.Equal("login.new_environment", n.Event.EventType);
+            Assert.Null(n.Event.IpAddress);
+            Assert.Null(n.Event.UserAgent);
+            Assert.Null(n.Event.Metadata);
+            Assert.NotNull(n.AvailableAt);
+            Assert.Null(n.Accepted);
+        });
+    }
+
+    [PostgresFact]
+    public async Task SharedLoginStagesOnlyAfterMfaAndSilentSsoNeverStages()
+    {
+        await using var fixture = await Fixture(new RegistrationMail(), "Shared", new MarkerClock());
+        await using var db = fixture.Context();
+        await fixture.EnableTotpAsync(administrator: false);
+        await db.Users.Where(u => u.Id == fixture.UserId).ExecuteUpdateAsync(s =>
+            s.SetProperty(u => u.Audience, AccountAudience.Public));
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(false));
+        using var wrong = await SignIn(browser, await Page(browser, "/login"), Member, "wrong");
+        Assert.Empty(Markers(wrong));
+        using var challenge = await SignIn(browser, await wrong.Content.ReadAsStringAsync(), Member, fixture.AdminPassword);
+        Assert.Equal("/verify", challenge.Headers.Location?.OriginalString);
+        Assert.Empty(Markers(challenge));
+        using var invalid = await Submit(browser, "/verify", await Page(browser, "/verify"), ("Code", "invalid"));
+        Assert.Empty(Markers(invalid));
+        Assert.Empty(await db.NewEnvironmentNotices.ToListAsync());
+        var page = await invalid.Content.ReadAsStringAsync();
+        var results = await Task.WhenAll(Enumerable.Range(0, 2)
+            .Select(_ => Submit(browser, "/verify", page, ("Code", fixture.CurrentTotpCode()))));
+        using var winner = Assert.Single(results, r => r.StatusCode == HttpStatusCode.Redirect);
+        using var stale = Assert.Single(results, r => r.StatusCode == HttpStatusCode.Conflict);
+        Assert.Single(Markers(winner));
+        Assert.Empty(Markers(stale));
+        using var finish = await browser.GetAsync(winner.Headers.Location);
+        Assert.Equal(Callback, finish.Headers.Location?.GetLeftPart(UriPartial.Path));
+        using var silent = await browser.GetAsync(Request(false, "reuse", "none"));
+        Assert.True(QueryHelpers.ParseQuery(silent.Headers.Location!.Query).ContainsKey("code"));
+        Assert.Empty(Markers(silent));
+        Assert.Equal(fixture.UserId, (await db.NewEnvironmentNotices.Include(n => n.Event).SingleAsync()).Event.UserId);
     }
 
     private const string Member = "security-admin@example.test";

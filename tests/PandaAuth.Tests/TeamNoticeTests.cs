@@ -339,6 +339,27 @@ public sealed class TeamNoticeTests : IDisposable
                 Assert.Contains(registrations, item => item.ImplementationType == typeof(TeamNoticeDelivery));
             }
             Configure();
+            // A private team roster never opts a verified address in to login notices.
+            var config = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+            var email = config.GetSection(EmailOptions.SectionName).Get<EmailOptions>()!;
+            NewEnvironmentRecipients? LoginRecipients() => NewEnvironmentDelivery.Validate(config, email, true, Issuer);
+            Assert.Null(LoginRecipients());
+            config[NewEnvironmentDelivery.Detection] = "true";
+            Assert.Throws<InvalidOperationException>(LoginRecipients);
+            config[NewEnvironmentDelivery.Enabled] = "true";
+            Assert.Throws<InvalidOperationException>(LoginRecipients);
+            const string roster = "Email:NewEnvironmentRecipientsFile";
+            config[roster] = settings["TeamNotices:RecipientsFile"];
+            Assert.Throws<InvalidOperationException>(LoginRecipients);
+            config[roster] = FileInRoot("wildcard", System.Text.Encoding.UTF8.GetBytes("*@example.invalid"));
+            Assert.Throws<InvalidOperationException>(LoginRecipients);
+            config[roster] = FileInRoot("security", System.Text.Encoding.UTF8.GetBytes(Address));
+            Assert.True(LoginRecipients()!.Allows(Address));
+            Assert.False(LoginRecipients()!.Allows("other@example.invalid"));
+            config[NewEnvironmentDelivery.Detection] = "false";
+            Assert.True(LoginRecipients()!.Allows(Address));
+            File.SetUnixFileMode(config[roster]!, UnixFileMode.UserRead | UnixFileMode.GroupRead);
+            Assert.Throws<InvalidOperationException>(LoginRecipients);
             Assert.Throws<InvalidOperationException>(() => Configure("Development"));
             Assert.Throws<InvalidOperationException>(() => Configure("Staging"));
             void Deny(string field, string? value) =>

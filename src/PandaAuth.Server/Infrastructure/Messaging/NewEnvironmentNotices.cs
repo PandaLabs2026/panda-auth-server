@@ -6,7 +6,8 @@ using PandaAuth.Shared;
 
 namespace PandaAuth.Server.Infrastructure.Messaging;
 
-internal sealed class NewEnvironmentNotices(PandaAuthDbContext db, IDataProtectionProvider protection, TimeProvider clock)
+internal sealed class NewEnvironmentNotices(PandaAuthDbContext db, IDataProtectionProvider protection, TimeProvider clock,
+    NewEnvironmentRecipients approved)
 {
     private const string Kind = "login.new_environment";
 
@@ -41,7 +42,7 @@ internal sealed class NewEnvironmentNotices(PandaAuthDbContext db, IDataProtecti
         }).SingleOrDefaultAsync(ct);
         var now = clock.GetUtcNow();
         var language = contact?.Language == "en" ? "en" : "zh-CN";
-        var eligible = !string.IsNullOrWhiteSpace(contact?.Email);
+        var eligible = approved.Allows(contact?.Email);
         db.NewEnvironmentNotices.Add(new NewEnvironmentNotice
         {
             EventId = eventId,
@@ -78,7 +79,7 @@ internal sealed class NewEnvironmentNotices(PandaAuthDbContext db, IDataProtecti
         bool? accepted;
         try
         {
-            accepted = user != null && await sender.SendNewEnvironmentLoginAsync(
+            accepted = user != null && approved.Allows(email) && await sender.SendNewEnvironmentLoginAsync(
                 user, item.EventId, subject, email, item.Language, ct);
         }
         catch (NotifyEmailSender.TerminalNotifyReplayException)

@@ -77,6 +77,19 @@ public sealed class LoginSessionService(UserService users, TimeProvider clock, I
     public Task<LoginOutcome> CheckPasswordSignInAsync(PandaUser user, string password, bool lockoutOnFailure)
         => users.VerifyLoginAsync(user, password, lockoutOnFailure);
 
+    // Credential renewal and SSO reuse do not represent interactive verification.
+    internal Task CompleteLoginAsync(HttpContext context, PandaUser user, AccountAudience audience,
+        bool emailLogin, string? method = null, bool registration = false)
+    {
+        Task SignIn() => method is null
+            ? SignInAsync(context, user, false, audience, emailLogin)
+            : SignInWithMfaAsync(context, user, method, audience, emailLogin);
+
+        return audience == AccountAudience.Public && context.RequestServices?.GetService<NewEnvironmentLogin>() is { } login
+            ? login.CompleteAsync(context, user, registration, SignIn)
+            : SignIn();
+    }
+
     public async Task SignInAsync(HttpContext context, PandaUser user, bool isPersistent, AccountAudience? audience = null, bool emailLogin = false)
     {
         var sessionAudience = audience ?? user.Audience;

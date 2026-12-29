@@ -1,8 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Mail;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
@@ -47,7 +45,7 @@ internal sealed class TeamNoticeDelivery(IServiceScopeFactory scopes, ILogger<Te
                 throw new InvalidOperationException("Team notices require independent private transports.");
             file = PrivateInputFile.Require(file, 4096);
             recipients = TeamNoticeRecipients.Load(section["RecipientsFile"]);
-            ValidateCertificates(accountCa, email);
+            NotifyTransportHandler.ValidateProducer(email, accountCa);
         }
         else if (!environment.Equals(Environments.Development, StringComparison.OrdinalIgnoreCase) ||
             section["RecipientsFile"] is not null ||
@@ -98,26 +96,6 @@ internal sealed class TeamNoticeDelivery(IServiceScopeFactory scopes, ILogger<Te
         if (secret.Length is < 32 or > 256 || secret.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not '-' and not '_'))
             throw new InvalidOperationException("Invalid team notice credential.");
         return secret;
-    }
-
-    private static void ValidateCertificates(string accountCa, EmailOptions email)
-    {
-        PrivateInputFile.Require(email.NotifyClientCertificateFile, 1024 * 1024);
-        if (!string.IsNullOrWhiteSpace(email.NotifyClientCertificatePasswordFile))
-            PrivateInputFile.Require(email.NotifyClientCertificatePasswordFile, 4096);
-        try
-        {
-            using var queueRoot = X509CertificateLoader.LoadCertificateFromFile(accountCa);
-            using var mailRoot = X509CertificateLoader.LoadCertificateFromFile(email.NotifyServerCaFile);
-            using var handler = NotifyTransportHandler.Create(email);
-            if (queueRoot.Equals(mailRoot) || handler.ClientCertificates.Count != 1 ||
-                handler.ClientCertificates[0] is not X509Certificate2 { HasPrivateKey: true })
-                throw new InvalidOperationException("Team notices require separate trust and a producer identity.");
-        }
-        catch (CryptographicException)
-        {
-            throw new InvalidOperationException("Invalid team notice certificate.");
-        }
     }
 
     private static HttpClientHandler Handler(EmailOptions options)

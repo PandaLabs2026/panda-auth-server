@@ -94,7 +94,7 @@ public sealed class TenantTotpEnrollmentController(
             pending.User.Id, "user", pending.User.Id, MfaClaimTypes.Totp, null, null, null, HttpContext.TraceIdentifier),
             cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        await sessions.SignInWithMfaAsync(HttpContext, pending.User, MfaClaimTypes.Totp, pending.Audience, pending.EmailLogin);
+        await sessions.CompleteLoginAsync(HttpContext, pending.User, pending.Audience, pending.EmailLogin, MfaClaimTypes.Totp);
         challenges.Clear(HttpContext);
         return BrowserLogin.Complete(this, pending.ReturnUrl);
     }
