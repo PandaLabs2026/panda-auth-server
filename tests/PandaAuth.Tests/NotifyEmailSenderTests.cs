@@ -395,6 +395,65 @@ public sealed class NotifyEmailSenderTests
         Assert.Equal(1, calls);
     }
 
+    [Fact]
+    public async Task New_environment_notice_uses_only_the_committed_event_and_verified_recipient()
+    {
+        var attempts = new List<JsonElement>();
+        var messageId = Guid.NewGuid();
+        using var handler = new StubHandler(request =>
+        {
+            Assert.Equal("/v1/messages", request.RequestUri!.AbsolutePath);
+            attempts.Add(JsonSerializer.Deserialize<JsonElement>(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult()));
+            if (attempts.Count == 1) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            if (attempts.Count == 2) return new HttpResponseMessage(HttpStatusCode.OK);
+            return new HttpResponseMessage(HttpStatusCode.Accepted)
+            {
+                Content = System.Net.Http.Json.JsonContent.Create(new { messageId, status = "pending", replayed = attempts.Count == 4 })
+            };
+        });
+        using var http = new HttpClient(handler);
+        var sender = new NotifyEmailSender(http, Options.Create(new EmailOptions
+        {
+            NotifyUrl = "https://notify.example", NotifyTenantId = "account-test",
+            NotifyClientCertificateFile = "test-client"
+        }), NullLogger<NotifyEmailSender>.Instance);
+        const string address = "fixture@example.test";
+        var user = new PandaAuth.Server.Domain.PandaUser { Email = address };
+        var id = Guid.NewGuid();
+        Task<bool> Deliver(Guid eventId) => sender.SendNewEnvironmentLoginAsync(
+            user, eventId, user.Id, address, "en", CancellationToken.None);
+        Assert.False(await Deliver(id));
+        user.EmailConfirmed = true;
+        Assert.False(await Deliver(Guid.Empty));
+        user.EmailActivationPending = true;
+        Assert.False(await Deliver(id));
+        user.EmailActivationPending = false;
+        Assert.False(await sender.SendNewEnvironmentLoginAsync(user, id, user.Id, address, "", CancellationToken.None));
+        Assert.False(await sender.SendNewEnvironmentLoginAsync(user, id, "someone-else", address, "en", CancellationToken.None));
+        user.Email = "changed@example.test";
+        Assert.False(await Deliver(id));
+        user.Email = address;
+        Assert.Empty(attempts);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Deliver(id));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Deliver(id));
+        Assert.True(await Deliver(id));
+        Assert.True(await Deliver(id));
+        Assert.True(await Deliver(Guid.NewGuid()));
+        Assert.Equal(5, attempts.Count);
+        Assert.All(attempts.Take(4), body => Assert.Equal(attempts[0].GetRawText(), body.GetRawText()));
+        Assert.Equal($"auth-new-environment:{id:N}", attempts[0].GetProperty("idempotencyKey").GetString());
+        Assert.NotEqual(attempts[0].GetProperty("idempotencyKey").GetString(), attempts[4].GetProperty("idempotencyKey").GetString());
+        Assert.All(attempts, body =>
+        {
+            Assert.Equal("new-environment-login-notice", body.GetProperty("templateKey").GetString());
+            Assert.Equal("en", body.GetProperty("locale").GetString());
+            Assert.Equal(address, body.GetProperty("to").GetString());
+            Assert.Empty(body.GetProperty("variables").EnumerateObject());
+            Assert.DoesNotContain(user.Id, body.GetRawText());
+        });
+    }
+
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
