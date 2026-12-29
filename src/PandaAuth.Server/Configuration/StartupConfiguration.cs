@@ -72,12 +72,14 @@ public static class StartupConfiguration
                 options.Mgmt.RateLimit.ReadPerMinute, options.Mgmt.RateLimit.WritePerMinute, options.Mgmt.RateLimit.SecretPerMinute,
                 options.Audit.RetentionDays }.Any(value => value <= 0)) throw new InvalidOperationException();
         });
+        Check("TeamNotices", "team_notices_invalid", () => TeamNoticeDelivery.Configure(
+            null, configuration, environment.EnvironmentName, options.Issuer));
         Check("Email", "email_invalid", () =>
         {
             var email = configuration.GetSection(EmailOptions.SectionName).Get<EmailOptions>() ?? new();
             if (!EmailIsValid(email, production)) throw new InvalidOperationException();
             if (configuration.GetValue<bool>(NewEnvironmentDelivery.Enabled))
-                NewEnvironmentDelivery.Validate(email, production, options.Issuer);
+                NotifyTransportHandler.ValidatePublicPair(email, production, options.Issuer);
         });
         return new(1, errors.Count == 0, errors.ToArray());
     }

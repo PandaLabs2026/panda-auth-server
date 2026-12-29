@@ -24,20 +24,20 @@ public sealed class NewEnvironmentNoticeTests
             NotifyClientCertificateFile = "fixture-client", NotifyServerCaFile = "fixture-ca"
         };
         const string issuer = "https://auth.pandacloud.cc/";
-        NewEnvironmentDelivery.Validate(options, true, issuer);
-        Assert.Throws<InvalidOperationException>(() => NewEnvironmentDelivery.Validate(options, false, issuer));
-        Assert.Throws<InvalidOperationException>(() => NewEnvironmentDelivery.Validate(options, true, "https://other.invalid/"));
+        NotifyTransportHandler.ValidatePublicPair(options, true, issuer);
+        Assert.Throws<InvalidOperationException>(() => NotifyTransportHandler.ValidatePublicPair(options, false, issuer));
+        Assert.Throws<InvalidOperationException>(() => NotifyTransportHandler.ValidatePublicPair(options, true, "https://other.invalid/"));
         options.NotifyUrls = "https://notify.invalid,http://other.invalid";
-        Assert.Throws<InvalidOperationException>(() => NewEnvironmentDelivery.Validate(options, true, issuer));
+        Assert.Throws<InvalidOperationException>(() => NotifyTransportHandler.ValidatePublicPair(options, true, issuer));
         options.NotifyUrls = "";
         options.NotifyTenantId = "account-test";
-        Assert.Throws<InvalidOperationException>(() => NewEnvironmentDelivery.Validate(options, true, issuer));
+        Assert.Throws<InvalidOperationException>(() => NotifyTransportHandler.ValidatePublicPair(options, true, issuer));
         options.NotifyTenantId = "fixture";
         options.NotifyTokenFile = "development-token";
-        Assert.Throws<InvalidOperationException>(() => NewEnvironmentDelivery.Validate(options, true, issuer));
+        Assert.Throws<InvalidOperationException>(() => NotifyTransportHandler.ValidatePublicPair(options, true, issuer));
         options.NotifyTokenFile = "";
         options.NotifyClientCertificateFile = "";
-        Assert.Throws<InvalidOperationException>(() => NewEnvironmentDelivery.Validate(options, true, issuer));
+        Assert.Throws<InvalidOperationException>(() => NotifyTransportHandler.ValidatePublicPair(options, true, issuer));
     }
 
     private sealed class Clock : TimeProvider

@@ -58,7 +58,7 @@ public sealed class NotifyTransportHandlerTests
         }
     }
 
-    private static X509Certificate2 CreateCertificateAuthority()
+    internal static X509Certificate2 CreateCertificateAuthority()
     {
         using var key = RSA.Create(2048);
         var request = new CertificateRequest("CN=notify-test-ca", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);

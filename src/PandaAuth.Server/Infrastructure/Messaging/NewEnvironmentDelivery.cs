@@ -1,5 +1,4 @@
 using Microsoft.Extensions.Options;
-using PandaAuth.Server.Configuration;
 
 namespace PandaAuth.Server.Infrastructure.Messaging;
 
@@ -8,25 +7,11 @@ internal sealed class NewEnvironmentDelivery(IServiceScopeFactory scopes, ILogge
 {
     internal const string Enabled = "Email:NewEnvironmentDeliveryEnabled";
 
-    internal static void Validate(EmailOptions options, bool production, string issuer)
-    {
-        if (!production || (issuer != ApplicationGrantAuditCommand.Issuer && issuer + "/" != ApplicationGrantAuditCommand.Issuer) ||
-            !options.Transport.Equals("Notify", StringComparison.OrdinalIgnoreCase) ||
-            options.NotifyProducer != "panda-auth-server" || string.IsNullOrWhiteSpace(options.NotifyTenantId) ||
-            options.NotifyTenantId.Equals("account-test", StringComparison.OrdinalIgnoreCase) ||
-            !string.IsNullOrWhiteSpace(options.NotifyTokenFile) || string.IsNullOrWhiteSpace(options.NotifyClientCertificateFile) ||
-            string.IsNullOrWhiteSpace(options.NotifyServerCaFile) ||
-            NotifyEmailSender.ResolveUrls(options).Any(url =>
-                !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
-                uri.UserInfo.Length + uri.Fragment.Length + uri.Query.Length != 0 || uri.AbsolutePath != "/"))
-            throw new InvalidOperationException("New environment delivery requires the public Auth and private Notify pair.");
-    }
-
     internal static void Register(WebApplicationBuilder builder, string issuer)
     {
         if (!builder.Configuration.GetValue<bool>(Enabled)) return;
         var options = builder.Configuration.GetSection(EmailOptions.SectionName).Get<EmailOptions>() ?? new();
-        Validate(options, builder.Environment.IsProduction(), issuer);
+        NotifyTransportHandler.ValidatePublicPair(options, builder.Environment.IsProduction(), issuer);
         builder.Services.AddScoped<NewEnvironmentNotices>();
         builder.Services.AddHttpClient("new-environment-notices", client =>
         {

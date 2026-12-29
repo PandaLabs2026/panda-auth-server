@@ -560,7 +560,7 @@ static async Task RunServerAsync(string[] args)
 
     builder.Services.AddSingleton(TimeProvider.System);
     NewEnvironmentDelivery.Register(builder, authOptions.Issuer);
-    TeamNoticeDelivery.Register(builder.Services, builder.Configuration, builder.Environment.IsDevelopment(),
+    TeamNoticeDelivery.Configure(builder.Services, builder.Configuration, builder.Environment.EnvironmentName,
         authOptions.Issuer);
     builder.Services.AddScoped<AccountVerificationService>();
     builder.Services.AddScoped<PublicRegistrationService>();
