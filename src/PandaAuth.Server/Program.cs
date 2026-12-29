@@ -536,6 +536,8 @@ static async Task RunServerAsync(string[] args)
     {
         if (emailTransport.Equals("Notify", StringComparison.OrdinalIgnoreCase))
         {
+            // Request locale selection is independent of the optional password work limiter.
+            builder.Services.AddHttpContextAccessor();
             builder.Services
                 .AddHttpClient<IEmailSender, NotifyEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(15))
                 .ConfigurePrimaryHttpMessageHandler(services =>

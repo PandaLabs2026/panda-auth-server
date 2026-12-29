@@ -11,6 +11,11 @@ public interface IEmailSender
 
     Task SendAsync(string email, string subject, string htmlBody, CancellationToken ct);
 
+    // Preserve the existing direct sender and test-host contract. Notify uses its template instead.
+    Task SendPublicRegistrationAsync(string email, string proof, Guid challengeId, CancellationToken ct) =>
+        SendAsync(email, "验证你的邮箱",
+            $"<p>你的注册验证码为 <strong>{proof}</strong>，20 分钟内有效。</p>", ct);
+
     // Must explicitly support the separate template and durable delivery identity.
     Task SendProfileContactVerificationAsync(string email, string token, Guid deliveryId, CancellationToken ct)
         => throw new NotSupportedException("Profile contact delivery is not configured.");

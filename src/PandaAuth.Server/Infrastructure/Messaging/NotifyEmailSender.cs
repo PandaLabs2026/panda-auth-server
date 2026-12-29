@@ -59,6 +59,13 @@ public sealed class NotifyEmailSender : IEmailSender
     public Task SendEmailConfirmationAsync(string email, string token, CancellationToken ct) =>
         SendTemplateAsync(email, "email-confirmation", TokenVariables(token), ct);
 
+    public Task SendPublicRegistrationAsync(string email, string proof, Guid challengeId, CancellationToken ct)
+    {
+        if (challengeId == Guid.Empty) throw new ArgumentException("Missing registration challenge.", nameof(challengeId));
+        return SendTemplateAsync(email, "email-confirmation", TokenVariables(proof), ct,
+            $"auth-registration:{challengeId:N}", privateContact: true, verifyReceipt: true);
+    }
+
     public Task SendCurrentEmailProofAsync(string email, string token, CancellationToken ct) =>
         SendTemplateAsync(email, "email-change-current", TokenVariables(token), ct, privateContact: true);
 
