@@ -1,17 +1,55 @@
 using Microsoft.Extensions.Options;
+using PandaAuth.Server.Configuration;
+using PandaAuth.Server.Infrastructure.Security;
 
 namespace PandaAuth.Server.Infrastructure.Messaging;
+
+// Only the dedicated, operator-approved address list applies to this pilot.
+// An invitation grant or a team subject grant cannot authorize a login notice.
+internal sealed class NewEnvironmentRecipients(IReadOnlySet<string> addresses)
+{
+    internal bool Allows(string? email) => email is not null && addresses.Contains(email);
+
+    internal static NewEnvironmentRecipients Load(string? path)
+    {
+        var addresses = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var address in File.ReadLines(PrivateInputFile.Require(path, 1024 * 1024)))
+            if (!TeamNoticeRecipients.ValidAddress(address) || !addresses.Add(address))
+                throw new InvalidOperationException("Invalid new environment notice roster.");
+        if (addresses.Count == 0) throw new InvalidOperationException("Empty new environment notice roster.");
+        return new(addresses);
+    }
+}
 
 internal sealed class NewEnvironmentDelivery(IServiceScopeFactory scopes, ILogger<NewEnvironmentDelivery> logger)
     : BackgroundService
 {
     internal const string Enabled = "Email:NewEnvironmentDeliveryEnabled";
 
+    internal const string Detection = "Auth:NewEnvironmentDetectionEnabled";
+
+    internal static NewEnvironmentRecipients? Validate(IConfiguration config, EmailOptions options, bool production, string issuer)
+    {
+        if (!config.GetValue<bool>(Enabled))
+        {
+            if (config.GetValue<bool>(Detection))
+                throw new InvalidOperationException("Login notices require delivery and an approved roster.");
+            return null;
+        }
+
+        NotifyTransportHandler.ValidatePublicPair(options, production, issuer);
+        NotifyTransportHandler.ValidateProducer(options);
+        return NewEnvironmentRecipients.Load(config["Email:NewEnvironmentRecipientsFile"]);
+    }
+
     internal static void Register(WebApplicationBuilder builder, string issuer)
     {
-        if (!builder.Configuration.GetValue<bool>(Enabled)) return;
         var options = builder.Configuration.GetSection(EmailOptions.SectionName).Get<EmailOptions>() ?? new();
-        NotifyTransportHandler.ValidatePublicPair(options, builder.Environment.IsProduction(), issuer);
+        var approved = Validate(builder.Configuration, options, builder.Environment.IsProduction(), issuer);
+        if (approved is null) return;
+        builder.Services.AddSingleton(approved);
+        if (builder.Configuration.GetValue<bool>(Detection))
+            builder.Services.AddScoped<NewEnvironmentLogin>();
         builder.Services.AddScoped<NewEnvironmentNotices>();
         builder.Services.AddHttpClient("new-environment-notices", client =>
         {

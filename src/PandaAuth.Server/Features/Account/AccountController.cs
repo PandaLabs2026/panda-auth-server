@@ -265,7 +265,7 @@ public sealed class AccountController(
             return Redirect($"/account/mfa/challenge?returnUrl={Uri.EscapeDataString(SafeReturnUrl(model.ReturnUrl))}");
         }
 
-        await signInManager.SignInAsync(HttpContext, verifiedUser, isPersistent: false, audience, useEmail);
+        await signInManager.CompleteLoginAsync(HttpContext, verifiedUser, audience, useEmail);
         if (decision is not null) await decision.CommitAsync(cancellationToken);
         return BrowserLogin.Complete(this, model.ReturnUrl);
 

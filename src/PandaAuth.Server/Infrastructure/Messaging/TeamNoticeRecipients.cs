@@ -17,6 +17,10 @@ internal sealed class TeamNoticeRecipients
     internal static bool ValidSubject(string? subject) =>
         subject is { Length: > 0 and <= 255 } && subject.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
 
+    internal static bool ValidAddress(string email) =>
+        email.Length is > 0 and <= 254 && !email.Contains('*') && !email.Any(char.IsControl) &&
+        MailAddress.TryCreate(email, out var parsed) && parsed.Address == email;
+
     internal static TeamNoticeRecipients Load(string? file)
     {
         var recipients = new TeamNoticeRecipients();
@@ -24,8 +28,7 @@ internal sealed class TeamNoticeRecipients
         {
             var fields = line.Split('\t');
             var email = fields[^1];
-            if (email.Length is 0 or > 254 || email.Contains('*') || email.Any(char.IsControl) ||
-                !MailAddress.TryCreate(email, out var parsed) || parsed.Address != email ||
+            if (!ValidAddress(email) ||
                 !(fields switch
                 {
                     ["invite", _] => recipients.invitations.Add(email),

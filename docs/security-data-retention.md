@@ -25,9 +25,15 @@
 
 [增量迁移](../src/PandaAuth.Server/Migrations/20261229053448_NewEnvironmentNoticeRecovery.cs) 在 AccountEntryTransactions 之后添加待投递表。按现有独立迁移流程备份、核对历史及运行角色授权。启动不建表。应用回退保留新表、事件及 Data Protection 密钥卷，不执行删除表的 Down。
 
-只有 Auth 权威判定方可以用原事件 UUID 和主体调用 [StageAsync](../src/PandaAuth.Server/Infrastructure/Messaging/NewEnvironmentNotices.cs)，在同一个显式事务内随安全事件一次提交。尚未接入判定方。普通登录、IP、浏览器和会话建立都不会触发此路径。通知请求在事务外发出，恢复只重试通知，不重做登录。相同事件编号不能换主体。无有效已验证邮箱时记录跳过，日后补验证不补发。
+[07-16 已确认口径](https://github.com/PandaLabs2026/panda-account/issues/92#issuecomment-8191803870)由 [Auth 登录入口](../src/PandaAuth.Server/Infrastructure/Security/NewEnvironmentLogin.cs)执行。仅在公众账户完成交互验证时判定。新注册只建立基线。当前登录域缺少有效标记的首次成功登录会提醒，包括首次启用、更换浏览器、清除标记和过期后。密码失败、未完成两步验证、续期和单点复用不触发。平台账户即使进入公众客户端也不参与。
 
-`Email:NewEnvironmentDeliveryEnabled` 默认关闭。启用前独立核对公众签发方、既有 Notify 服务身份、私有 HTTPS、客户端证书、服务端 CA、租户、模板、去重期限、积压告警及实投批准。禁止以测试租户或直发替代。处理时沿用原语言及受保护的原邮箱，另核当前状态和邮箱。换邮或失去资格后停止投递。Notify 受理或停止投递后清除受保护地址和语言。受理不代表供应商送达或本人收件。
+在 `auth.pandacloud.cc` 和 `account.pandacloud.cc` 分域使用 Secure、HttpOnly、SameSite=Lax 的 `__Host-PandaLoginEnvironment-` 随机槽。Data Protection 绑定域、主体和槽名，密文内只有签发时间。逐账户固定 30 天，登录不续期。标记不能用于登录、授权或跳过验证。此判定与事件不采集 IP、原始 UA 或设备指纹。
+
+Auth 为当次交互生成独立 UUID，同一决策一直沿用。仅在本地事务内调用 [StageAsync](../src/PandaAuth.Server/Infrastructure/Messaging/NewEnvironmentNotices.cs)，随安全事件一次提交。签入失败回滚，标记只随成功响应写入。通知请求在事务外发出，恢复只重试通知，不重做登录。相同事件编号不能换主体。无有效已验证邮箱时不投递，日后补验证不补发。
+
+`Auth:NewEnvironmentDetectionEnabled` 和 `Email:NewEnvironmentDeliveryEnabled` 均默认关闭。启用判定必须同时启用投递。仅开投递可排空已有记录。两种运行方式均要求 `Email:NewEnvironmentRecipientsFile` 指向独立私有文件，每行一个精确获准邮箱，启动时读取。禁止复用团队名单。判定、入库和投递均核对名单。新名单生效后，待投项若已失去资格则停止投递。切换到不支持名单的前驱前关闭两项开关，保留未完成记录，恢复后按原号继续。
+
+启用前独立核对公众签发方、既有 Notify 服务身份、私有 HTTPS、客户端证书、服务端 CA、租户、模板、去重期限、积压告警及实投批准。禁止以测试租户或直发替代。处理时沿用原语言及受保护的原邮箱，另核当前状态和邮箱。换邮或失去资格后停止投递。Notify 受理或停止投递后清除受保护地址和语言。受理不代表供应商送达或本人收件。
 
 仅核对待处理数量、最早可领取时间和失败日志，不输出收件人或请求内容。同号重放返回 expired、failed 或 rejected 时停止重试，清除收件信息，记录警告，按 Accepted 和 AvailableAt 均为空的数量核对待复查项，不视为送达。其他未确认受理时保留原事件号，领取租约到期后同库恢复。暂停消费者不会清空积压。恢复前核对密钥、原租户、积压时间与去重范围，超出可核实范围时保持关闭。事件清理会级联移除相应投递记录，须在保留期内处置积压。未另设保留期限。
 

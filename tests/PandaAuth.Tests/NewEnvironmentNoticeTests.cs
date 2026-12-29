@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Http;
+using PandaAuth.Server.Infrastructure.Security;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -64,6 +66,37 @@ public sealed class NewEnvironmentNoticeTests
     }
 
     [PostgresFact]
+    public async Task FailedSignInRollsBackAndTheSameDecisionCanOnlyStageOnce()
+    {
+        await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
+        await using var scope = fixture.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
+        var user = new PandaUser { Email = "eligible@example.test", EmailConfirmed = true };
+        db.Users.Add(user);
+        await db.SaveChangesAsync();
+        var keys = new EphemeralDataProtectionProvider();
+        var clock = new Clock();
+        var approved = new NewEnvironmentRecipients(new HashSet<string> { user.Email });
+        var queue = new NewEnvironmentNotices(db, keys, clock, approved);
+        var login = new NewEnvironmentLogin(db, queue, approved, keys, clock);
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("other.invalid");
+        await login.CompleteAsync(context, user, false, () => Task.CompletedTask);
+        context.Request.Host = new HostString("auth.pandacloud.cc");
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            login.CompleteAsync(context, user, false, () => throw new InvalidOperationException("Account changed.")));
+        Assert.False(await db.SecurityEvents.AnyAsync());
+        Assert.False(await db.NewEnvironmentNotices.AnyAsync());
+        Assert.False(context.Response.Headers.ContainsKey("Set-Cookie"));
+
+        await login.CompleteAsync(context, user, false, () => Task.CompletedTask);
+        await login.CompleteAsync(context, user, false, () => Task.CompletedTask);
+        Assert.Single(await db.SecurityEvents.ToListAsync());
+        Assert.Single(await db.NewEnvironmentNotices.ToListAsync());
+    }
+
+    [PostgresFact]
     public async Task CommittedDeliverySurvivesRestartAndNeverRetargetsOrRepeatsLogin()
     {
         await using var fixture = await AuthQualityPostgresFixture.CreateAsync();
@@ -77,6 +110,8 @@ public sealed class NewEnvironmentNoticeTests
         }), NullLogger<NotifyEmailSender>.Instance);
         const string address = "original@example.test";
         var user = new PandaUser { Email = address, EmailConfirmed = true };
+        var addresses = new HashSet<string> { address, "changed@example.test" };
+        var approved = new NewEnvironmentRecipients(addresses);
         var id = Guid.NewGuid();
         await using var control = fixture.Services.CreateAsyncScope();
         var db = control.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
@@ -90,7 +125,7 @@ public sealed class NewEnvironmentNoticeTests
             await using var scope = fixture.Services.CreateAsyncScope();
             var store = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
             await using var tx = await store.Database.BeginTransactionAsync();
-            var queue = new NewEnvironmentNotices(store, keys, clock);
+            var queue = new NewEnvironmentNotices(store, keys, clock, approved);
             await queue.StageAsync(eventId, user.Id, default);
             await queue.StageAsync(eventId, user.Id, default);
             await store.SaveChangesAsync();
@@ -102,7 +137,7 @@ public sealed class NewEnvironmentNoticeTests
         {
             await using var scope = fixture.Services.CreateAsyncScope();
             var store = scope.ServiceProvider.GetRequiredService<PandaAuthDbContext>();
-            return await new NewEnvironmentNotices(store, keys, clock).DeliverNextAsync(sender, default);
+            return await new NewEnvironmentNotices(store, keys, clock, approved).DeliverNextAsync(sender, default);
         }
 
         Assert.False(await Run());
@@ -112,7 +147,7 @@ public sealed class NewEnvironmentNoticeTests
         await Task.WhenAll(Record(id), Record(id));
         var staged = await db.NewEnvironmentNotices.AsNoTracking().SingleAsync();
         Assert.DoesNotContain(address, staged.ProtectedRecipient);
-        var producer = new NewEnvironmentNotices(db, keys, clock);
+        var producer = new NewEnvironmentNotices(db, keys, clock, approved);
         await Assert.ThrowsAsync<InvalidOperationException>(() => producer.StageAsync(id, user.Id, default));
         await using (var tx = await db.Database.BeginTransactionAsync())
         {
@@ -154,6 +189,13 @@ public sealed class NewEnvironmentNoticeTests
         Assert.False(await Run());
         Assert.Equal(3, gateway.Requests.Count);
         Assert.Equal(2, await db.NewEnvironmentNotices.CountAsync(n => n.Accepted == false && n.ProtectedRecipient == null));
+        var withdrawn = Guid.NewGuid();
+        await Record(withdrawn);
+        addresses.Remove(user.Email!);
+        Assert.True(await Run());
+        Assert.False((await db.NewEnvironmentNotices.AsNoTracking().SingleAsync(n => n.EventId == withdrawn)).Accepted);
+        Assert.Equal(3, gateway.Requests.Count);
+        addresses.Add(user.Email!);
         foreach (var status in new[] { "expired", "failed", "rejected" })
         {
             gateway.Status = status;
