@@ -45,7 +45,7 @@ internal sealed class TeamNoticeDelivery(IServiceScopeFactory scopes, ILogger<Te
                 NotifyEmailSender.ResolveUrls(email).Any(url => new Uri(url) == queue) ||
                 !Path.IsPathFullyQualified(accountCa) || !Path.IsPathFullyQualified(email.NotifyServerCaFile))
                 throw new InvalidOperationException("Team notices require independent private transports.");
-            file = TeamNoticeRecipients.PrivateFile(file, 4096);
+            file = PrivateInputFile.Require(file, 4096);
             recipients = TeamNoticeRecipients.Load(section["RecipientsFile"]);
             ValidateCertificates(accountCa, email);
         }
@@ -102,9 +102,9 @@ internal sealed class TeamNoticeDelivery(IServiceScopeFactory scopes, ILogger<Te
 
     private static void ValidateCertificates(string accountCa, EmailOptions email)
     {
-        TeamNoticeRecipients.PrivateFile(email.NotifyClientCertificateFile, 1024 * 1024);
+        PrivateInputFile.Require(email.NotifyClientCertificateFile, 1024 * 1024);
         if (!string.IsNullOrWhiteSpace(email.NotifyClientCertificatePasswordFile))
-            TeamNoticeRecipients.PrivateFile(email.NotifyClientCertificatePasswordFile, 4096);
+            PrivateInputFile.Require(email.NotifyClientCertificatePasswordFile, 4096);
         try
         {
             using var queueRoot = X509CertificateLoader.LoadCertificateFromFile(accountCa);
