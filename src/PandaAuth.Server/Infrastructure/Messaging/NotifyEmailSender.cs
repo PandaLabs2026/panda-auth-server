@@ -75,6 +75,22 @@ public sealed class NotifyEmailSender : IEmailSender
         SendTemplateAsync(email, "profile-contact-verification", TokenVariables(token), ct,
             $"auth-profile-contact:{deliveryId:N}", privateContact: true);
 
+    // Only for a committed Auth event. The producer owns the frozen recipient,
+    // locale and delivery ID. A retry must not consult the current HTTP request.
+    internal async Task<bool> SendNewEnvironmentLoginAsync(
+        PandaAuth.Server.Domain.PandaUser user, Guid eventId, string subject,
+        string verifiedEmail, string locale, CancellationToken ct)
+    {
+        if (eventId == Guid.Empty || string.IsNullOrWhiteSpace(subject) || user.Id != subject ||
+            !user.EmailConfirmed || user.EmailActivationPending || string.IsNullOrWhiteSpace(verifiedEmail) ||
+            user.Email != verifiedEmail || locale is not ("zh-CN" or "en"))
+            return false;
+
+        await SendTemplateAsync(verifiedEmail, "new-environment-login-notice", null, ct,
+            $"auth-new-environment:{eventId:N}", privateContact: true, language: locale, verifyReceipt: true);
+        return true;
+    }
+
     internal Task SendTeamNoticeAsync(string email, string kind, Guid deliveryId, string language, CancellationToken ct)
         => SendTemplateAsync(email, kind switch
         {
