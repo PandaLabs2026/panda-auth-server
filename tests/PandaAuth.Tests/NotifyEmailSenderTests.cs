@@ -1,4 +1,7 @@
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Http;
+using PandaAuth.Server.Infrastructure.Security;
 using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -10,6 +13,73 @@ namespace PandaAuth.Tests;
 
 public sealed class NotifyEmailSenderTests
 {
+    [PostgresFact]
+    public async Task Public_registration_uses_the_confirmation_template_and_the_persisted_challenge_id()
+    {
+        var calls = new List<(string Path, JsonElement Payload)>();
+        var message = Guid.NewGuid();
+        var gateway = new StubHandler(request =>
+        {
+            calls.Add((request.RequestUri!.AbsolutePath,
+                JsonSerializer.Deserialize<JsonElement>(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult())));
+            return new HttpResponseMessage(HttpStatusCode.Accepted)
+            {
+                Content = System.Net.Http.Json.JsonContent.Create(new { messageId = message, status = "pending", replayed = false })
+            };
+        });
+        await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
+        {
+            // Keep the production typed sender. Only the outbound HTTP transport is replaced.
+            services.PostConfigure<HttpClientFactoryOptions>(nameof(IEmailSender), options =>
+            {
+                options.HttpMessageHandlerBuilderActions.Clear();
+                options.HttpMessageHandlerBuilderActions.Add(builder => builder.PrimaryHandler = gateway);
+            });
+        }, new Dictionary<string, string>
+        {
+            ["Email:Transport"] = "Notify",
+            ["Auth:Issuer"] = "https://auth.pandacloud.cc/",
+            ["Auth:HttpsRequired"] = "true",
+            ["Email:NotifyUrl"] = "https://notify.example.invalid",
+            ["Email:NotifyTenantId"] = "fixture-public",
+            ["Email:NotifyClientCertificateFile"] = "test-client",
+            ["Auth:PasswordWorkLimitEnabled"] = "false",
+        }, environmentName: "Production");
+        await using var scope = fixture.Host.Services.CreateAsyncScope();
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("account.pandacloud.cc");
+        context.Request.Headers.AcceptLanguage = "en-US";
+        scope.ServiceProvider.GetRequiredService<IHttpContextAccessor>().HttpContext = context;
+        var sender = Assert.IsType<NotifyEmailSender>(scope.ServiceProvider.GetRequiredService<IEmailSender>());
+        var registration = scope.ServiceProvider.GetRequiredService<PublicRegistrationService>();
+        const string address = "signup@example.test";
+        var id = await registration.BeginAsync(Guid.NewGuid(), address, default);
+        var first = Assert.Single(calls);
+        Assert.Equal("/v1/messages", first.Path);
+        Assert.Equal("email-confirmation", first.Payload.GetProperty("templateKey").GetString());
+        Assert.Equal("en", first.Payload.GetProperty("locale").GetString());
+        Assert.Equal($"auth-registration:{id:N}", first.Payload.GetProperty("idempotencyKey").GetString());
+        var code = first.Payload.GetProperty("variables").GetProperty("token").GetString()!;
+        Assert.Equal(32, code.Length);
+        Assert.False(first.Payload.TryGetProperty("html", out _));
+        context.Request.Headers["Sec-Fetch-Mode"] = "navigate";
+        context.Request.Headers.Cookie = "panda.entry.lang=zh-CN";
+        var second = await registration.BeginAsync(Guid.NewGuid(), address, default);
+        Assert.Equal(2, calls.Count);
+        Assert.NotEqual(id, second);
+        Assert.Equal("zh-CN", calls[1].Payload.GetProperty("locale").GetString());
+        Assert.Equal($"auth-registration:{second:N}", calls[1].Payload.GetProperty("idempotencyKey").GetString());
+        Assert.NotEqual(code, calls[1].Payload.GetProperty("variables").GetProperty("token").GetString());
+        context.Request.Headers.Cookie = "panda.entry.lang=en";
+        await sender.SendPublicRegistrationAsync(address, code, id, default);
+        Assert.Equal(3, calls.Count);
+        Assert.True(JsonElement.DeepEquals(first.Payload, calls[2].Payload));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            sender.SendPublicRegistrationAsync(address, code, Guid.Empty, default));
+        Assert.Equal(3, calls.Count);
+    }
+
     [Fact]
     public async Task Sends_raw_transactional_payload_to_the_gateway()
     {

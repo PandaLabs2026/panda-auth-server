@@ -60,8 +60,7 @@ internal sealed class PublicRegistrationService(
 
         try
         {
-            await email.SendAsync(address, "验证你的邮箱",
-                $"<p>你的注册验证码为 <strong>{proof}</strong>，20 分钟内有效。</p>", ct);
+            await email.SendPublicRegistrationAsync(address, proof, id, ct);
         }
         catch (Exception error) when (error is not OperationCanceledException || !ct.IsCancellationRequested)
         {
