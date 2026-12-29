@@ -100,6 +100,11 @@ public sealed class NotifyEmailSender : IEmailSender
             _ => throw new ArgumentOutOfRangeException(nameof(kind)),
         }, null, ct, $"auth-team:{deliveryId:N}", privateContact: true, language: language, verifyReceipt: true);
 
+    internal sealed class TerminalNotifyReplayException(string status) : InvalidOperationException
+    {
+        public string Status { get; } = status;
+    }
+
     private sealed record Acceptance(Guid MessageId, string Status, bool Replayed);
     private static readonly System.Text.Json.JsonSerializerOptions ReceiptJson = new(System.Text.Json.JsonSerializerDefaults.Web)
     {
@@ -193,12 +198,18 @@ public sealed class NotifyEmailSender : IEmailSender
                     throw new InvalidOperationException($"Notify API returned {(int)response.StatusCode}.");
                 }
 
-                if (verifyReceipt && (response.StatusCode != HttpStatusCode.Accepted ||
-                    response.Content.Headers.ContentType?.MediaType != "application/json" ||
-                    await response.Content.ReadFromJsonAsync<Acceptance>(ReceiptJson, ct) is not { } accepted ||
-                    accepted.MessageId == Guid.Empty ||
-                    accepted.Status is not ("pending" or "leased" or "retrying" or "delivered" or "unknown")))
-                    throw new InvalidOperationException("Notify acceptance is unconfirmed.");
+                if (verifyReceipt)
+                {
+                    if (response.StatusCode != HttpStatusCode.Accepted ||
+                        response.Content.Headers.ContentType?.MediaType != "application/json" ||
+                        await response.Content.ReadFromJsonAsync<Acceptance>(ReceiptJson, ct) is not { } accepted ||
+                        accepted.MessageId == Guid.Empty)
+                        throw new InvalidOperationException("Notify acceptance is unconfirmed.");
+                    if (accepted.Replayed && accepted.Status is "expired" or "failed" or "rejected")
+                        throw new TerminalNotifyReplayException(accepted.Status);
+                    if (accepted.Status is not ("pending" or "leased" or "retrying" or "delivered" or "unknown"))
+                        throw new InvalidOperationException("Notify acceptance is unconfirmed.");
+                }
             }
 
             _logger.LogInformation("Notify transactional delivery accepted email={Email} subject={Subject}", privateContact ? "[profile-contact]" : MaskEmail(email), subjectForLog);
@@ -225,7 +236,7 @@ public sealed class NotifyEmailSender : IEmailSender
         }
     }
 
-    private static string[] ResolveUrls(EmailOptions options)
+    internal static string[] ResolveUrls(EmailOptions options)
     {
         var configured = string.IsNullOrWhiteSpace(options.NotifyUrls) ? options.NotifyUrl : options.NotifyUrls;
         var urls = configured.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);

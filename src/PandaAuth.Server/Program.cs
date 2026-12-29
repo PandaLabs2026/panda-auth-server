@@ -559,6 +559,7 @@ static async Task RunServerAsync(string[] args)
     }
 
     builder.Services.AddSingleton(TimeProvider.System);
+    NewEnvironmentDelivery.Register(builder, authOptions.Issuer);
     TeamNoticeDelivery.Register(builder.Services, builder.Configuration, builder.Environment.IsDevelopment(),
         authOptions.Issuer);
     builder.Services.AddScoped<AccountVerificationService>();

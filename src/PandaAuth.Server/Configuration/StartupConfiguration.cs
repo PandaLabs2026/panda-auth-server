@@ -76,6 +76,8 @@ public static class StartupConfiguration
         {
             var email = configuration.GetSection(EmailOptions.SectionName).Get<EmailOptions>() ?? new();
             if (!EmailIsValid(email, production)) throw new InvalidOperationException();
+            if (configuration.GetValue<bool>(NewEnvironmentDelivery.Enabled))
+                NewEnvironmentDelivery.Validate(email, production, options.Issuer);
         });
         return new(1, errors.Count == 0, errors.ToArray());
     }

@@ -698,6 +698,41 @@ namespace PandaAuth.Server.Migrations
                     b.ToTable("panda_totp_factors", (string)null);
                 });
 
+            modelBuilder.Entity("PandaAuth.Server.Domain.NewEnvironmentNotice", b =>
+                {
+                    b.Property<Guid>("EventId")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool?>("Accepted")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTimeOffset?>("AvailableAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Language")
+                        .HasMaxLength(5)
+                        .HasColumnType("character varying(5)");
+
+                    b.Property<Guid?>("Lease")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ProtectedRecipient")
+                        .HasColumnType("text");
+
+                    b.Property<long>("SecurityEventId")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("EventId");
+
+                    b.HasIndex("SecurityEventId")
+                        .IsUnique();
+
+                    b.HasIndex("AvailableAt", "EventId")
+                        .HasFilter("\"AvailableAt\" IS NOT NULL");
+
+                    b.ToTable("panda_new_environment_notices", (string)null);
+                });
+
             modelBuilder.Entity("PandaAuth.Server.Domain.PandaRole", b =>
                 {
                     b.Property<string>("Id")
@@ -1565,6 +1600,17 @@ namespace PandaAuth.Server.Migrations
                         .HasForeignKey("UserId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("PandaAuth.Server.Domain.NewEnvironmentNotice", b =>
+                {
+                    b.HasOne("PandaAuth.Server.Domain.SecurityEvent", "Event")
+                        .WithOne()
+                        .HasForeignKey("PandaAuth.Server.Domain.NewEnvironmentNotice", "SecurityEventId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Event");
                 });
 
             modelBuilder.Entity("PandaAuth.Server.Domain.PandaRoleClaim", b =>
