@@ -1,3 +1,4 @@
+using PandaAuth.Server.Configuration;
 using System.Net.Mail;
 
 namespace PandaAuth.Server.Infrastructure.Messaging;
@@ -16,20 +17,10 @@ internal sealed class TeamNoticeRecipients
     internal static bool ValidSubject(string? subject) =>
         subject is { Length: > 0 and <= 255 } && subject.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
 
-    internal static string PrivateFile(string? file, long limit)
-    {
-        if (!OperatingSystem.IsLinux() || string.IsNullOrWhiteSpace(file) || !Path.IsPathFullyQualified(file) ||
-            !File.Exists(file) || new FileInfo(file) is not { LinkTarget: null, Length: > 0 } info || info.Length > limit ||
-            (File.GetUnixFileMode(file) & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
-                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
-            throw new InvalidOperationException("A private team notice file is required.");
-        return file;
-    }
-
     internal static TeamNoticeRecipients Load(string? file)
     {
         var recipients = new TeamNoticeRecipients();
-        foreach (var line in File.ReadLines(PrivateFile(file, 1024 * 1024)))
+        foreach (var line in File.ReadLines(PrivateInputFile.Require(file, 1024 * 1024)))
         {
             var fields = line.Split('\t');
             var email = fields[^1];

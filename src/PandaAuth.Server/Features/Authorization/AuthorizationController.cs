@@ -245,6 +245,9 @@ public sealed class AuthorizationController(
         if (request.IsClientCredentialsGrantType())
         {
             if (request.GetScopes().Any(IsNativeOnlyScope)) return InvalidNativeScope();
+            if (request.HasScope(HostedOperationProofApi.ServiceScope) &&
+                !HostedOperationServiceChannel.Allows(HttpContext, configuration, request.ClientId))
+                return InvalidGrant("操作核销服务当前不可用。");
 
             // 服务间调用：仅授予客户端身份，不涉及终端用户。
             var clientIdentity = new ClaimsIdentity(

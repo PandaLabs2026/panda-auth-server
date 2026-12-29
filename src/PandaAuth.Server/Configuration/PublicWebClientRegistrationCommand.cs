@@ -24,7 +24,7 @@ internal static class PublicWebClientRegistrationCommand
 
     internal const string DriveArgument = "--register-public-drive-client-only";
     internal const string AccountSessionClient = "panda-account-session-api";
-    private const string AccountWebClient = "panda-account-web";
+    internal const string AccountWebClient = "panda-account-web";
     private const string AccountAdminClient = "panda-account-admin-web";
     private static readonly Uri AccountOrigin = new("https://account.pandacloud.cc/");
     private const string DriveSection = "Auth:PublicDriveClientRegistration";

@@ -55,6 +55,8 @@ public static class StartupConfiguration
             if (options.Seed.Enabled) Check("Auth:Seed", "seed_permissions_invalid", () => SeedPermissionPolicy.Validate(options.Seed));
             return new(1, errors.Count == 0, errors.ToArray());
         }
+        if (production) Check("Profile:HostedOperationServiceClientId", "hosted_operation_pair_invalid",
+            () => MachineRegistrationCommand.ValidateProofRuntime(configuration));
         Check("Auth:ApplicationGrants", "account_cutover_invalid", () => ValidateAccountCutover(configuration));
         Check("Auth:NativeLogin", "native_login_invalid", () =>
             NativeLoginRoute.ReadSettings(configuration, environment, options.TenantRouting));

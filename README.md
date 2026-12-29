@@ -112,6 +112,25 @@ Run the server with `--register-machine-only` under the deployment's migration i
 
 The command checks the database schema, takes the migration lease and creates the scope and two clients in one transaction. Repeating an identical registration verifies the existing records and credentials. Conflicting or pre-existing registrations cause the command to fail. After registration, verify token issuance and introspection against the running issuer through the deployment's normal adoption process.
 
+### Hosted operation proof service registration
+
+The public Account team pilot uses the [dedicated redemption contract](https://github.com/PandaLabs2026/panda-auth/blob/44e702c9badc7aa09c42415fe2b4db1c4d328fff/docs/contracts/account-operation-proof.md). Registration, service pairing and pilot opening require separate authorization. The read-only machine command above cannot grant this permission.
+
+An approved maintenance process uses `--register-hosted-operation-service-only` on its own, with the existing migration identity and Production configuration. Set `Auth:Issuer` to the public issuer with its trailing slash. Pair `Profile:HostedSecurityClientId` with `panda-account-web` and `Profile:HostedOperationServiceClientId` with a distinct registered caller. Keep service redemption disabled. Supply only these values under `Auth:HostedOperationRegistration` in the maintenance process.
+
+| Setting | Requirement |
+| --- | --- |
+| `Enabled` | Explicitly true for this maintenance operation only. |
+| `Issuer`, `Database` | Exact public issuer and migration database. |
+| `CallerId` | Same service caller as the profile setting. Use the existing machine identifier rules. |
+| `CallerSecretFile` | Dedicated absolute Linux file, private to the service account. Supply 32–256 non-whitespace characters, independent of other credentials. Never pass the value in arguments or application configuration. |
+
+The migration lock and one serializable transaction protect the single audience and caller. The token endpoint, client credentials grant and `profile.hosted-operation-proof.redeem` are the only permissions. No introspection identity is created. A repeat checks the registration and secret. Stop on an existing consumer, a partial registration or drift. The command cannot take ownership or rotate secrets.
+
+Remove maintenance configuration before starting a web process. Both `Profile:HostedOperationProofEnabled` and `Profile:HostedOperationServiceProofEnabled` are required for redemption. Only the dedicated loopback TLS site should forward the two exact POST paths for token exchange and redemption. Preserve the `127.0.0.1` host, HTTPS scheme and original loopback peer via the approved proxy. Do not import the routes into public or organization sites. Check the paired issuer, service identity and one-use receipts before enabling the pilot.
+
+Stop new transfers before disabling the service path. Preserve original receipts, consumed proofs and the registration for reconciliation. Registration removal and credential changes require separate authorization.
+
 ### Organization provisioning identity boundary
 
 The optional HTTPS-only `POST /internal/v1/provisioning/resolve` route requires separate `ProvisioningDirectory:AccountToken` and `ProvisioningDirectory:OasisToken` service credentials. Leave both unset to disable it. Keep the route on the trusted service network. Account may submit one exact verified email or accountId. Oasis may submit accountId only. The response contains the verified accountId, email and displayName. No credentials, client registrations or role grants are created. An absent public Oasis client fails closed.

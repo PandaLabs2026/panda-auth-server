@@ -1,3 +1,4 @@
+using System.Net;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Mvc;
 using OpenIddict.Abstractions;
@@ -7,6 +8,23 @@ using PandaAuth.Shared;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 
 namespace PandaAuth.Server.Features.Profile;
+
+internal static class HostedOperationServiceChannel
+{
+    // Both requests arrive through the same private TLS site. Use the peer already
+    // resolved by the trusted forwarder middleware, never caller-supplied headers.
+    internal static bool Allows(HttpContext context, IConfiguration? config, string? clientId)
+    {
+        if (!context.RequestServices.GetRequiredService<IHostEnvironment>().IsProduction()) return true;
+        var request = context.Request;
+        return config != null && config.GetValue<bool>("Profile:HostedOperationServiceProofEnabled") &&
+            config.GetValue<bool>(HostedOperationProof.EnabledKey) &&
+            !string.IsNullOrWhiteSpace(clientId) && clientId == config["Profile:HostedOperationServiceClientId"] &&
+            request.IsHttps && request.Host.Host == "127.0.0.1" && !request.QueryString.HasValue &&
+            context.Connection.RemoteIpAddress is { } peer && IPAddress.IsLoopback(peer) &&
+            !request.Headers.ContainsKey("Cookie") && !request.Headers.ContainsKey("Proxy-Authorization");
+    }
+}
 
 [ApiController]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
@@ -21,7 +39,8 @@ public sealed class HostedOperationServiceProofController : ControllerBase
         var clientId = config["Profile:HostedOperationServiceClientId"];
         if (!config.GetValue<bool>("Profile:HostedOperationServiceProofEnabled") ||
             !config.GetValue<bool>(HostedOperationProof.EnabledKey) || string.IsNullOrWhiteSpace(clientId) ||
-            clientId == config["Profile:HostedSecurityClientId"])
+            clientId == config["Profile:HostedSecurityClientId"] ||
+            !HostedOperationServiceChannel.Allows(HttpContext, config, clientId))
             return NotFound();
         if (!Request.IsHttps || Request.Headers.ContainsKey("Cookie") || Request.Headers.Authorization.Count != 1)
             return Unauthenticated();
