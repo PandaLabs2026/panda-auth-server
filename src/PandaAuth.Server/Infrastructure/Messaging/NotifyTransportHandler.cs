@@ -1,5 +1,6 @@
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
+using PandaAuth.Server.Configuration;
 
 namespace PandaAuth.Server.Infrastructure.Messaging;
 
@@ -10,6 +11,20 @@ namespace PandaAuth.Server.Infrastructure.Messaging;
 /// </summary>
 public static class NotifyTransportHandler
 {
+    internal static void ValidatePublicPair(EmailOptions options, bool production, string issuer)
+    {
+        if (!production || (issuer != ApplicationGrantAuditCommand.Issuer && issuer + "/" != ApplicationGrantAuditCommand.Issuer) ||
+            !options.Transport.Equals("Notify", StringComparison.OrdinalIgnoreCase) ||
+            options.NotifyProducer != "panda-auth-server" || string.IsNullOrWhiteSpace(options.NotifyTenantId) ||
+            options.NotifyTenantId.Equals("account-test", StringComparison.OrdinalIgnoreCase) ||
+            !string.IsNullOrWhiteSpace(options.NotifyTokenFile) || string.IsNullOrWhiteSpace(options.NotifyClientCertificateFile) ||
+            string.IsNullOrWhiteSpace(options.NotifyServerCaFile) ||
+            NotifyEmailSender.ResolveUrls(options).Any(url =>
+                !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+                uri.UserInfo.Length + uri.Fragment.Length + uri.Query.Length != 0 || uri.AbsolutePath != "/"))
+            throw new InvalidOperationException("Notification delivery requires the public Auth and private Notify pair.");
+    }
+
     public static HttpClientHandler Create(EmailOptions options)
     {
         var handler = new HttpClientHandler();
