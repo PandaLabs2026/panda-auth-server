@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
 using OpenIddict.Abstractions;
+using OpenIddict.EntityFrameworkCore.Models;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
@@ -159,21 +160,36 @@ public sealed partial class OrganizationProtocolJointTests
         }
 
         await Verify(true);
-        clock.Now = clock.Now.AddMinutes(6);
-        await Verify(false);
         if (registered)
         {
+            // Simulate a separate registration writer that cannot invalidate this issuer's cache.
             using var scope = issuer.Services.CreateScope();
             var apps = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
-            var app = await apps.FindByClientIdAsync(FirstPartyClients.CloudConsoleWeb);
+            var store = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationStore<OpenIddictEntityFrameworkCoreApplication>>();
+            var app = await store.FindByClientIdAsync(FirstPartyClients.CloudConsoleWeb, default);
             Assert.NotNull(app);
             var descriptor = new OpenIddictApplicationDescriptor();
             await apps.PopulateAsync(descriptor, app);
+            var permission = Permissions.Prefixes.Scope + testScope;
+            Assert.True(descriptor.Permissions.Remove(permission));
+            await apps.PopulateAsync(app, descriptor);
+            await store.UpdateAsync(app, default);
+            await Verify(true, removed: true);
+            descriptor.Permissions.Add(permission);
+            await apps.PopulateAsync(app, descriptor);
+            await store.UpdateAsync(app, default);
+            await Verify(true);
             descriptor.Properties.Remove("operator_proof_scope");
             await apps.PopulateAsync(app, descriptor);
-            await apps.UpdateAsync(app);
-            await Verify(false, removed: true);
+            await store.UpdateAsync(app, default);
+            await Verify(true, removed: true);
+            descriptor.Properties["operator_proof_scope"] = JsonSerializer.SerializeToElement(testScope);
+            await apps.PopulateAsync(app, descriptor);
+            await store.UpdateAsync(app, default);
+            await Verify(true);
         }
+        clock.Now = clock.Now.AddMinutes(6);
+        await Verify(false);
         await Withdraw();
         using var after = await client.GetAsync(PandaAuthEndpoints.Userinfo);
         Assert.Equal(HttpStatusCode.Unauthorized, after.StatusCode);
