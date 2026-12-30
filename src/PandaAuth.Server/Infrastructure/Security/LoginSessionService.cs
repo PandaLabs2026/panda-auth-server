@@ -342,9 +342,8 @@ public static class UserStoreRegistration
     public static IServiceCollection AddUserStore(this IServiceCollection services,
         PandaAuth.Server.Configuration.CookieSecurePolicy cookieSecure, bool passwordWorkLimitEnabled)
     {
-        // CookieSecure 与 HttpsRequired（OpenIddict transport requirement）解耦：网关终止 TLS 后
-        // 回源为 http 的部署（fleet 控制面等，HttpsRequired=false）下，Secure 若跟随回源协议
-        // （SameAsRequest）会被网关链路剥离（auth.appliket.com 实测），需单独收紧为 Always。
+        // 登录会话的 Secure 属性由 CookieSecure 决定。网关终止 TLS 后，若应用看到的是 HTTP，
+        // SameAsRequest 会使 Cookie 缺少 Secure 属性，此时部署配置须显式选择 Always。
         var securePolicy = cookieSecure == PandaAuth.Server.Configuration.CookieSecurePolicy.Always
             ? CookieSecurePolicy.Always
             : CookieSecurePolicy.SameAsRequest;
