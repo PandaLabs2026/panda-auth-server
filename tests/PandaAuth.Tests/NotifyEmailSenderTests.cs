@@ -1,6 +1,8 @@
 using Microsoft.AspNetCore.Http;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Http;
+using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Security;
 using System.Net;
 using System.Text.Json;
@@ -13,21 +15,8 @@ namespace PandaAuth.Tests;
 
 public sealed class NotifyEmailSenderTests
 {
-    [PostgresFact]
-    public async Task Public_registration_uses_the_confirmation_template_and_the_persisted_challenge_id()
-    {
-        var calls = new List<(string Path, JsonElement Payload)>();
-        var message = Guid.NewGuid();
-        var gateway = new StubHandler(request =>
-        {
-            calls.Add((request.RequestUri!.AbsolutePath,
-                JsonSerializer.Deserialize<JsonElement>(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult())));
-            return new HttpResponseMessage(HttpStatusCode.Accepted)
-            {
-                Content = System.Net.Http.Json.JsonContent.Create(new { messageId = message, status = "pending", replayed = false })
-            };
-        });
-        await using var fixture = await SecurityProtocolFixture.CreateAsync(services =>
+    private static Task<SecurityProtocolFixture> WithNotifyAsync(HttpMessageHandler gateway) =>
+        SecurityProtocolFixture.CreateAsync(services =>
         {
             // Keep the production typed sender. Only the outbound HTTP transport is replaced.
             services.PostConfigure<HttpClientFactoryOptions>(nameof(IEmailSender), options =>
@@ -45,6 +34,99 @@ public sealed class NotifyEmailSenderTests
             ["Email:NotifyClientCertificateFile"] = "test-client",
             ["Auth:PasswordWorkLimitEnabled"] = "false",
         }, environmentName: "Production");
+
+    [PostgresFact]
+    public async Task Pending_activation_uses_the_saved_proof_and_stays_neutral_if_delivery_is_refused()
+    {
+        const string address = "pending@example.test";
+        const string refused = "refused@example.test";
+        var calls = new List<(string Path, JsonElement Payload)>();
+        await using var fixture = await WithNotifyAsync(new StubHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var body = JsonSerializer.Deserialize<JsonElement>(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            calls.Add((path, body));
+            if (path != "/v1/messages" || body.GetProperty("to").GetString() == refused)
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            return new HttpResponseMessage(HttpStatusCode.Accepted)
+            {
+                Content = System.Net.Http.Json.JsonContent.Create(new { messageId = Guid.NewGuid(), status = "pending", replayed = false })
+            };
+        }));
+        await using var scope = fixture.Host.Services.CreateAsyncScope();
+        var service = scope.ServiceProvider.GetRequiredService<AccountVerificationService>();
+        await using var db = fixture.Context();
+        foreach (var email in new[] { address, refused })
+            db.Users.Add(new PandaUser { Email = email, NormalizedEmail = email.ToUpperInvariant(), EmailActivationPending = true });
+        await db.SaveChangesAsync();
+
+        var neutral = await service.BeginActivationAsync("absent@example.test");
+        Assert.True(neutral.Succeeded);
+        Assert.Empty(calls);
+        Assert.Equal(neutral, await service.BeginActivationAsync(address));
+        Assert.Equal(neutral, await service.BeginActivationAsync(address));
+        var (path, body) = Assert.Single(calls);
+        var proof = await db.PasswordResetRequests.SingleAsync(r => r.SubjectId != null);
+        Assert.Equal(PasswordResetPurpose.AdminActivation, proof.Purpose);
+        Assert.Equal("/v1/messages", path);
+        Assert.Equal("panda-auth", body.GetProperty("product").GetString());
+        Assert.Equal("account-activation", body.GetProperty("templateKey").GetString());
+        Assert.Contains(body.GetProperty("locale").GetString(), new[] { "en", "zh-CN" });
+        Assert.Equal(address, body.GetProperty("to").GetString());
+        Assert.Equal($"auth-activation:{proof.Id:N}", body.GetProperty("idempotencyKey").GetString());
+        Assert.False(body.TryGetProperty("html", out _) || body.TryGetProperty("text", out _) || body.TryGetProperty("subject", out _));
+        var variable = Assert.Single(body.GetProperty("variables").EnumerateObject());
+        Assert.Equal("token", variable.Name);
+        var code = variable.Value.GetString()!;
+        Assert.True((await service.ConsumeActivationAsync(address, code, "Activated!Pass123")).Succeeded);
+        Assert.False((await service.ConsumeActivationAsync(address, code, "Another!Pass123")).Succeeded);
+        Assert.True(await db.Users.AnyAsync(u => u.Email == address && !u.EmailActivationPending && u.EmailConfirmed));
+
+        Assert.Equal(neutral, await service.BeginActivationAsync(refused));
+        Assert.Equal(2, calls.Count);
+        Assert.Equal("/v1/messages", calls[1].Path);
+        Assert.True(await db.Users.AnyAsync(u => u.Email == refused && u.EmailActivationPending && !u.EmailConfirmed));
+    }
+
+    [Fact]
+    public async Task Activation_requires_a_proof_id_and_a_confirmed_notify_receipt()
+    {
+        var calls = 0;
+        using var http = new HttpClient(new StubHandler(_ =>
+        {
+            calls++;
+            return new HttpResponseMessage(HttpStatusCode.Accepted)
+            {
+                Content = System.Net.Http.Json.JsonContent.Create(new { messageId = Guid.Empty, status = "pending", replayed = false })
+            };
+        }));
+        var sender = new NotifyEmailSender(http, Options.Create(new EmailOptions
+        {
+            NotifyUrl = "https://notify.example", NotifyTenantId = "account-test",
+            NotifyClientCertificateFile = "test-client"
+        }), NullLogger<NotifyEmailSender>.Instance);
+        Task Send(Guid id) => sender.SendAdminActivationAsync("pending@example.test", "fixture-code", id, default);
+        await Assert.ThrowsAsync<ArgumentException>(() => Send(Guid.Empty));
+        Assert.Equal(0, calls);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Send(Guid.NewGuid()));
+        Assert.Equal(1, calls);
+    }
+
+    [PostgresFact]
+    public async Task Public_registration_uses_the_confirmation_template_and_the_persisted_challenge_id()
+    {
+        var calls = new List<(string Path, JsonElement Payload)>();
+        var message = Guid.NewGuid();
+        var gateway = new StubHandler(request =>
+        {
+            calls.Add((request.RequestUri!.AbsolutePath,
+                JsonSerializer.Deserialize<JsonElement>(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult())));
+            return new HttpResponseMessage(HttpStatusCode.Accepted)
+            {
+                Content = System.Net.Http.Json.JsonContent.Create(new { messageId = message, status = "pending", replayed = false })
+            };
+        });
+        await using var fixture = await WithNotifyAsync(gateway);
         await using var scope = fixture.Host.Services.CreateAsyncScope();
         var context = new DefaultHttpContext();
         context.Request.Scheme = "https";
