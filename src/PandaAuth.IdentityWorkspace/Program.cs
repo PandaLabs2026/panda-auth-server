@@ -306,15 +306,27 @@ static async Task<(int Status, byte[]? Body)> QueryAuthAsync(HttpContext context
     {
         using var client = context.RequestServices.GetRequiredService<IHttpClientFactory>().CreateClient("auth-admin");
         using var response = await client.SendAsync(request, context.RequestAborted);
-        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-            return ((int)response.StatusCode, null);
-        if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentType?.MediaType != "application/json")
-            return (StatusCodes.Status503ServiceUnavailable, null);
-        return (StatusCodes.Status200OK, await response.Content.ReadAsByteArrayAsync(context.RequestAborted));
+        return await Program.ReadAdminResponseAsync(request.RequestUri!, response, context.RequestAborted);
     }
     catch (HttpRequestException) { return (StatusCodes.Status503ServiceUnavailable, null); }
     catch (OperationCanceledException) when (!context.RequestAborted.IsCancellationRequested)
     { return (StatusCodes.Status503ServiceUnavailable, null); }
 }
 
-public partial class Program;
+public partial class Program
+{
+    internal static async Task<(int Status, byte[]? Body)> ReadAdminResponseAsync(
+        Uri endpoint, HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            return ((int)response.StatusCode, null);
+        if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentType?.MediaType != "application/json")
+            return (StatusCodes.Status503ServiceUnavailable, null);
+        // The workspace sets its own no-store. A successful user list must also have it at the issuer.
+        if (endpoint.AbsolutePath == PandaAuthAdminApi.UsersV2 &&
+            (!response.Headers.NonValidated.TryGetValues("Cache-Control", out var directives) ||
+             !CacheControlHeaderValue.TryParse(directives.ToString(), out var policy) || !policy.NoStore))
+            return (StatusCodes.Status503ServiceUnavailable, null);
+        return (StatusCodes.Status200OK, await response.Content.ReadAsByteArrayAsync(cancellationToken));
+    }
+}
