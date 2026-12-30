@@ -136,7 +136,7 @@ public sealed class NotifyEmailSenderTests
         var sender = Assert.IsType<NotifyEmailSender>(scope.ServiceProvider.GetRequiredService<IEmailSender>());
         var registration = scope.ServiceProvider.GetRequiredService<PublicRegistrationService>();
         const string address = "signup@example.test";
-        var id = await registration.BeginAsync(Guid.NewGuid(), address, default);
+        var id = await registration.BeginAsync(Guid.NewGuid(), address, scoped: false, default);
         var first = Assert.Single(calls);
         Assert.Equal("/v1/messages", first.Path);
         Assert.Equal("email-confirmation", first.Payload.GetProperty("templateKey").GetString());
@@ -147,7 +147,7 @@ public sealed class NotifyEmailSenderTests
         Assert.False(first.Payload.TryGetProperty("html", out _));
         context.Request.Headers["Sec-Fetch-Mode"] = "navigate";
         context.Request.Headers.Cookie = "panda.entry.lang=zh-CN";
-        var second = await registration.BeginAsync(Guid.NewGuid(), address, default);
+        var second = await registration.BeginAsync(Guid.NewGuid(), address, scoped: false, default);
         Assert.Equal(2, calls.Count);
         Assert.NotEqual(id, second);
         Assert.Equal("zh-CN", calls[1].Payload.GetProperty("locale").GetString());

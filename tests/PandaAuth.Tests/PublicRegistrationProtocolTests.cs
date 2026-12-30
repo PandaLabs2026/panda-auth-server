@@ -109,7 +109,7 @@ public sealed class PublicRegistrationProtocolTests
         async Task Issue(string address)
         {
             await using var scope = fixture.Host.Services.CreateAsyncScope();
-            await scope.ServiceProvider.GetRequiredService<PublicRegistrationService>().BeginAsync(Guid.NewGuid(), address, default);
+            await scope.ServiceProvider.GetRequiredService<PublicRegistrationService>().BeginAsync(Guid.NewGuid(), address, scoped: false, default);
         }
         await Issue("first-registration@example.test");
         Assert.Equal("first-registration@example.test", mail.Address);
@@ -142,14 +142,14 @@ public sealed class PublicRegistrationProtocolTests
         var registration = services.GetRequiredService<PublicRegistrationService>();
         configuration[enabled] = "true";
         var transaction = Guid.NewGuid();
-        var challenge = await registration.BeginAsync(transaction, address, default);
+        var challenge = await registration.BeginAsync(transaction, address, scoped: false, default);
         Assert.Equal(address, mail.Address);
         Assert.NotNull(mail.Proof);
 
         configuration[enabled] = "false";
-        Assert.Null(await registration.CompleteAsync(transaction, challenge, mail.Proof, password, default));
+        Assert.Null(await registration.CompleteAsync(transaction, challenge, mail.Proof, password, scoped: false, default));
         configuration[enabled] = "true";
-        var account = Assert.IsType<PandaUser>(await registration.CompleteAsync(transaction, challenge, mail.Proof, password, default));
+        var account = Assert.IsType<PandaUser>(await registration.CompleteAsync(transaction, challenge, mail.Proof, password, scoped: false, default));
         Assert.Equal(address, account.Email);
         Assert.Equal(AccountEmailLogin.CompatibilityUserName(account), account.UserName);
         Assert.True(account.EmailConfirmed);

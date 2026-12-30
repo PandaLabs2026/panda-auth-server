@@ -63,7 +63,7 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
             return Page(transaction, new PublicRegistrationForm { Intent = form.Intent });
 
         var registration = HttpContext.RequestServices.GetRequiredService<PublicRegistrationService>();
-        var challenge = await registration.BeginAsync(transaction.Id, form.Email, ct);
+        var challenge = await registration.BeginAsync(transaction.Id, form.Email, transaction.Scoped, ct);
         if (AccountEntryFlow.Current(HttpContext) is { } entry)
         {
             entry.Challenge = challenge;
@@ -89,7 +89,7 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
 
         var registration = HttpContext.RequestServices.GetRequiredService<PublicRegistrationService>();
         if (!ModelState.IsValid || form.Proof is null || form.Password is null ||
-            await registration.CompleteAsync(transaction.Id, challenge, form.Proof, form.Password, ct) is not { } account)
+            await registration.CompleteAsync(transaction.Id, challenge, form.Proof, form.Password, transaction.Scoped, ct) is not { } account)
         {
             ModelState.Clear();
             ModelState.AddModelError(string.Empty, new AccountPageText(Request).T("无法完成注册。请检查验证码和密码，或返回登录。"));

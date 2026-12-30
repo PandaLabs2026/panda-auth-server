@@ -3,21 +3,53 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
+using PandaAuth.Server.Configuration;
 using PandaAuth.Server.Domain;
+using PandaAuth.Server.Features.Account;
 using PandaAuth.Server.Infrastructure.Messaging;
 using PandaAuth.Server.Infrastructure.Persistence;
 
 namespace PandaAuth.Server.Infrastructure.Security;
 
+// New accounts do not have a subject yet. An invitation or login notice is not registration approval.
+internal sealed class PublicRegistrationRecipients(IReadOnlySet<string> approved)
+{
+    internal const string Key = "Auth:PublicRegistration:RecipientsFile";
+    internal bool Allows(string email) => approved.Contains(email);
+
+    internal static PublicRegistrationRecipients? Validate(
+        IConfiguration config, EmailOptions email, bool production, string issuer)
+    {
+        var file = config.GetSection(Key);
+        string[] clients = [PublicWebClientRegistrationCommand.AccountWebClient,
+            AccountEmailLogin.BambooWeb, AccountEmailLogin.OasisSharedWeb];
+        if (!production || !clients.Any(id => PublicSso.Includes(config, id) &&
+                                              PublicRegistrationController.EnabledFor(config, id)))
+        {
+            if (file.Exists()) throw new InvalidOperationException("Inactive registration roster.");
+            return null;
+        }
+        bool SamePath(string key) => config[key] is { Length: > 0 } other &&
+            Path.GetFullPath(other) == Path.GetFullPath(file.Value!);
+        if (file.GetChildren().Any() || string.IsNullOrWhiteSpace(file.Value) ||
+            SamePath("Email:NewEnvironmentRecipientsFile") || SamePath("TeamNotices:RecipientsFile"))
+            throw new InvalidOperationException("A separate registration roster is required.");
+        NotifyTransportHandler.ValidatePublicPair(email, production, issuer);
+        NotifyTransportHandler.ValidateProducer(email);
+        return new(ApprovedAddresses.Load(file.Value));
+    }
+}
+
 internal sealed class PublicRegistrationService(
     PandaAuthDbContext db, UserService users, IEmailSender email, IPwnedPasswordChecker passwords, TimeProvider clock,
-    IConfiguration configuration, ILogger<PublicRegistrationService> logger)
+    IConfiguration configuration, ILogger<PublicRegistrationService> logger, PublicRegistrationRecipients? recipients = null)
 {
-    internal async Task<Guid> BeginAsync(Guid transactionId, string address, CancellationToken ct)
+    internal async Task<Guid> BeginAsync(Guid transactionId, string address, bool scoped, CancellationToken ct)
     {
         var id = Guid.NewGuid();
         address = address.Trim();
-        if (transactionId == Guid.Empty || address.Length > 254 || !new EmailAddressAttribute().IsValid(address))
+        if (transactionId == Guid.Empty || address.Length > 254 || !new EmailAddressAttribute().IsValid(address) ||
+            (scoped && recipients?.Allows(address) != true))
             return id;
 
         var issuanceBudget = configuration.GetValue("Auth:PublicRegistration:IssuanceBudget", 120);
@@ -70,7 +102,7 @@ internal sealed class PublicRegistrationService(
     }
 
     internal async Task<PandaUser?> CompleteAsync(Guid transactionId, Guid challengeId, string proof,
-        string password, CancellationToken ct)
+        string password, bool scoped, CancellationToken ct)
     {
         if (transactionId == Guid.Empty || proof.Length != 32 || password.Length is < 1 or > 128)
             return null;
@@ -79,6 +111,7 @@ internal sealed class PublicRegistrationService(
         var challenge = await db.PublicRegistrationChallenges.AsNoTracking().SingleOrDefaultAsync(
             x => x.Id == challengeId && x.TransactionId == transactionId, ct);
         if (challenge is null || challenge.ConsumedAt is not null || challenge.ExpiresAt <= clock.GetUtcNow() ||
+            (scoped && recipients?.Allows(challenge.Email) != true) ||
             !CryptographicOperations.FixedTimeEquals(Convert.FromHexString(challenge.ProofHash), Convert.FromHexString(Hash(proof, useEmail))))
             return null;
         if ((await passwords.CheckAsync(password, ct)).Rejected)

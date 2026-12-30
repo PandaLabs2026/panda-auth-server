@@ -565,6 +565,10 @@ static async Task RunServerAsync(string[] args)
     TeamNoticeDelivery.Configure(builder.Services, builder.Configuration, builder.Environment.EnvironmentName,
         authOptions.Issuer);
     builder.Services.AddScoped<AccountVerificationService>();
+    var registrationRecipients = PublicRegistrationRecipients.Validate(builder.Configuration,
+        builder.Configuration.GetSection(EmailOptions.SectionName).Get<EmailOptions>() ?? new(),
+        builder.Environment.IsProduction(), authOptions.Issuer);
+    if (registrationRecipients is not null) builder.Services.AddSingleton(registrationRecipients);
     builder.Services.AddScoped<PublicRegistrationService>();
     // login_logs / admin_audit_logs 保留策略：后台按天删除超期审计记录（Auth:Audit:RetentionDays，默认 90 天）。
     builder.Services.AddHostedService<LoginLogRetentionService>();

@@ -4,21 +4,23 @@ using PandaAuth.Server.Infrastructure.Security;
 
 namespace PandaAuth.Server.Infrastructure.Messaging;
 
-// Only the dedicated, operator-approved address list applies to this pilot.
-// An invitation grant or a team subject grant cannot authorize a login notice.
-internal sealed class NewEnvironmentRecipients(IReadOnlySet<string> addresses)
+// Share the file format only. Each purpose loads and registers its own approval.
+internal static class ApprovedAddresses
 {
-    internal bool Allows(string? email) => email is not null && addresses.Contains(email);
-
-    internal static NewEnvironmentRecipients Load(string? path)
+    internal static IReadOnlySet<string> Load(string? path)
     {
         var addresses = new HashSet<string>(StringComparer.Ordinal);
         foreach (var address in File.ReadLines(PrivateInputFile.Require(path, 1024 * 1024)))
             if (!TeamNoticeRecipients.ValidAddress(address) || !addresses.Add(address))
-                throw new InvalidOperationException("Invalid new environment notice roster.");
-        if (addresses.Count == 0) throw new InvalidOperationException("Empty new environment notice roster.");
-        return new(addresses);
+                throw new InvalidOperationException("Invalid recipient roster.");
+        if (addresses.Count == 0) throw new InvalidOperationException("Empty recipient roster.");
+        return addresses;
     }
+}
+
+internal sealed class NewEnvironmentRecipients(IReadOnlySet<string> addresses)
+{
+    internal bool Allows(string? email) => email is not null && addresses.Contains(email);
 }
 
 internal sealed class NewEnvironmentDelivery(IServiceScopeFactory scopes, ILogger<NewEnvironmentDelivery> logger)
@@ -39,7 +41,7 @@ internal sealed class NewEnvironmentDelivery(IServiceScopeFactory scopes, ILogge
 
         NotifyTransportHandler.ValidatePublicPair(options, production, issuer);
         NotifyTransportHandler.ValidateProducer(options);
-        return NewEnvironmentRecipients.Load(config["Email:NewEnvironmentRecipientsFile"]);
+        return new(ApprovedAddresses.Load(config["Email:NewEnvironmentRecipientsFile"]));
     }
 
     internal static void Register(WebApplicationBuilder builder, string issuer)
