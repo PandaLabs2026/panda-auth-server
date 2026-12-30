@@ -330,7 +330,7 @@ public sealed class AccountVerificationService(
             .ToListAsync(cancellationToken);
         foreach (var request in previous)
             request.ConsumedAt = now;
-        db.PasswordResetRequests.Add(new PasswordResetRequest
+        var proof = new PasswordResetRequest
         {
             Purpose = purpose,
             SubjectId = eligible ? user!.Id : null,
@@ -338,15 +338,23 @@ public sealed class AccountVerificationService(
             TokenHash = ProofHash(token, eligible ? user!.SecurityStamp : null),
             CreatedAt = now,
             ExpiresAt = now.AddMinutes(TokenTtlMinutes),
-        });
+        };
+        db.PasswordResetRequests.Add(proof);
         await db.SaveChangesAsync(cancellationToken);
 
         if (eligible)
         {
             if (purpose == PasswordResetPurpose.AdminActivation)
             {
-                var (subject, html) = EmailTemplates.AdminActivation(token);
-                await emailSender.SendAsync(user!.Email!, subject, html, cancellationToken);
+                try
+                {
+                    await emailSender.SendAdminActivationAsync(user!.Email!, token, proof.Id, cancellationToken);
+                }
+                catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    // A rejected or unconfirmed delivery must not reveal which emails are pending activation.
+                    logger?.LogWarning("Activation email delivery unconfirmed ({ErrorType})", error.GetType().Name);
+                }
             }
             else
             {

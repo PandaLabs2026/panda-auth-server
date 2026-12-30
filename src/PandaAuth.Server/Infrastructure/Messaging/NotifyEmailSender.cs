@@ -66,6 +66,13 @@ public sealed class NotifyEmailSender : IEmailSender
             $"auth-registration:{challengeId:N}", privateContact: true, verifyReceipt: true);
     }
 
+    public Task SendAdminActivationAsync(string email, string token, Guid proofId, CancellationToken ct)
+    {
+        if (proofId == Guid.Empty) throw new ArgumentException("Missing activation proof.", nameof(proofId));
+        return SendTemplateAsync(email, "account-activation", TokenVariables(token), ct,
+            $"auth-activation:{proofId:N}", privateContact: true, verifyReceipt: true);
+    }
+
     public Task SendCurrentEmailProofAsync(string email, string token, CancellationToken ct) =>
         SendTemplateAsync(email, "email-change-current", TokenVariables(token), ct, privateContact: true);
 

@@ -16,6 +16,12 @@ public interface IEmailSender
         SendAsync(email, "验证你的邮箱",
             $"<p>你的注册验证码为 <strong>{proof}</strong>，20 分钟内有效。</p>", ct);
 
+    Task SendAdminActivationAsync(string email, string token, Guid proofId, CancellationToken ct)
+    {
+        var (subject, html) = EmailTemplates.AdminActivation(token);
+        return SendAsync(email, subject, html, ct);
+    }
+
     // Must explicitly support the separate template and durable delivery identity.
     Task SendProfileContactVerificationAsync(string email, string token, Guid deliveryId, CancellationToken ct)
         => throw new NotSupportedException("Profile contact delivery is not configured.");
