@@ -69,7 +69,7 @@ public sealed partial class OrganizationProtocolJointTests
         Assert.True((await keys.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("keys").GetArrayLength() > 0);
     }
 
-    private static WebApplication Issuer(LoginClock clock, bool actions, bool? console = null)
+    private static WebApplication Issuer(LoginClock clock, bool actions, bool? console = null, bool registered = false)
     {
         var builder = Builder();
         builder.Configuration["Auth:Issuer"] = Center.Issuer;
@@ -77,6 +77,7 @@ public sealed partial class OrganizationProtocolJointTests
         {
             builder.Configuration["Auth:EmailLogin:CloudConsoleWebEnabled"] = "true";
             builder.Configuration[OrganizationOperator.Enabled] = project.ToString();
+            builder.Configuration["Auth:Organization:RegisteredProof"] = registered.ToString();
         }
         builder.Configuration["Auth:EmailLogin:AccountWebEnabled"] = "true";
         builder.Configuration[LoginSessionService.AccountSsoKey] = "true";
@@ -93,6 +94,7 @@ public sealed partial class OrganizationProtocolJointTests
         builder.Services.AddOpenIddict().AddServer(options =>
         {
             if (console.HasValue) options.RegisterScopes(ConsoleScopes);
+            if (registered) options.RegisterScopes("account.organizations.preview.read");
             options.SetIssuer(new Uri(Center.Issuer))
                 .AllowAuthorizationCodeFlow().RequireProofKeyForCodeExchange()
                 .AllowClientCredentialsFlow().AllowRefreshTokenFlow()
