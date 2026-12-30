@@ -64,6 +64,8 @@ def main():
     subprocess.run(PSQL, check=True, input=b"""
 CREATE ROLE panda_account_runtime LOGIN;
 CREATE ROLE panda_account_admin_runtime LOGIN;
+-- Account migration 040 grants notice functions to this role. The entry fixture never sends mail.
+CREATE ROLE panda_account_team_mail NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE DATABASE panda_account;
 """)
     for migration in sorted((ACCOUNT / "db").glob("*.sql")):

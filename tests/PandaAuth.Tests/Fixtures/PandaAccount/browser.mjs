@@ -21,7 +21,7 @@ const selfCloud = journeyMode === 'self-cloud';
 const publicRoles = selfCloud || inlineRoles || journeyMode === 'roles-account' || journeyMode === 'roles-issuer';
 const orderRead = ['orders-identity', 'orders-business'].includes(journeyMode);
 const dualAdmission = orderRead || ['dual-identity', 'dual-business'].includes(journeyMode);
-const identityJourney = dualAdmission || publicRoles || ['admin-tabs', 'user-search', 'pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
+const identityJourney = dualAdmission || publicRoles || ['admin-tabs', 'user-list', 'user-search', 'pending-user', 'identity-grant', 'made-grant', 'cloud-grant', 'grant-migration', 'single-admin', 'identity-admin', 'personal-first'].includes(journeyMode);
 const operatorLogin = emailOnly ? 'security-admin@example.test' : 'security-admin';
 const registrationEmail = 'account-browser-joint@example.test';
 const registrationPassword = 'Fixture!BrowserAccount1234';
@@ -989,16 +989,41 @@ async function identityAdmin(users = '/admin/identity/users') {
     const current = await evaluate("fetch('/admin/api/session').then(r => r.json()).then(s => s.sessionStamp)");
     assert(current && previous && current !== previous, 'expected a new shell session');
   }
-  if (journeyMode === 'user-search') {
+  if (journeyMode === 'user-list' || journeyMode === 'user-search') {
+    await rendered('当前列表为只读，管理操作尚未开放。');
+    assert.equal(await evaluate("[...document.querySelectorAll('th')].some(cell => cell.textContent.trim() === '操作')"), false);
     const usersApi = '/admin/api/identity/users';
-    const read = (filter, path = usersApi) => evaluate(`fetch(${JSON.stringify(path)}, {
-      headers: { 'X-Panda-User-Filter': ${JSON.stringify(filter)} }
-    }).then(async r => r.ok ? [r.status, r.headers.get('X-Panda-User-Filter'), (await r.json()).total] : [r.status])`);
+    const read = async (filter, path = usersApi) => {
+      const headers = filter === null ? {} : { 'X-Panda-User-Filter': filter };
+      const [status, cache, applied, total, page] = await evaluate(`fetch(${JSON.stringify(path)}, {
+        headers: ${JSON.stringify(headers)}
+      }).then(async r => {
+        const { total, page } = r.ok ? await r.json() : {};
+        return [r.status, r.headers.get('Cache-Control'), r.headers.get('X-Panda-User-Filter'), total, page];
+      })`);
+      assert.equal(cache, 'no-store');
+      if (status === 200) return [status, applied, total, page];
+      assert.equal(applied, null);
+      return [status];
+    };
+    const [status, applied, total, page] = await read(null);
+    assert.equal(status, 200);
+    assert.equal(applied, null);
+    assert.equal(page, 1);
+    assert(total > 1);
+    assert.deepEqual(await read(null, usersApi + '?page=2'), [200, null, total, 2]);
+    for (const query of ['?query=test', '?status=Active'])
+      assert.deepEqual(await read(null, usersApi + query), [400]);
+    if (journeyMode === 'user-list') {
+      for (const filter of ['query=test', 'status=Active'])
+        assert.deepEqual(await read(filter), [400]);
+      return;
+    }
     const name = new URLSearchParams({ query: '张+用户 & 测试', status: 'Active' }).toString();
-    assert.deepEqual(await read(name), [200, 'applied', 1]);
-    assert.deepEqual(await read(name, usersApi + '?page=2'), [200, 'applied', 1]);
-    assert.deepEqual(await read('query=BROWSER-ROLE-TARGET%40example.test'), [200, 'applied', 1]);
-    assert.deepEqual(await read('status=Frozen'), [200, 'applied', 0]);
+    assert.deepEqual(await read(name), [200, 'applied', 1, 1]);
+    assert.deepEqual(await read(name, usersApi + '?page=2'), [200, 'applied', 1, 2]);
+    assert.deepEqual(await read('query=BROWSER-ROLE-TARGET%40example.test'), [200, 'applied', 1, 1]);
+    assert.deepEqual(await read('status=Frozen'), [200, 'applied', 0, 1]);
     for (const invalid of ['status=invalid', 'query=a&query=b', 'pageSize=1', 'query=%0A', 'query=' + 'a'.repeat(255)])
       assert.deepEqual(await read(invalid), [400]);
     assert.deepEqual(await read(name, '/admin/api/identity/roles'), [400]);
