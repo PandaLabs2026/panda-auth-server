@@ -32,12 +32,13 @@ public sealed class AccountEntryFlowTests
     private const string Password = "Synthetic!Password7890";
 
     private static async Task<SecurityProtocolFixture> Fixture(RegistrationMail mail, string mode = "Isolated",
-        MarkerClock? markerClock = null, bool publicSso = false)
+        MarkerClock? markerClock = null, bool publicSso = false, IReadOnlySet<string>? approved = null)
     {
         var fixture = await SecurityProtocolFixture.CreateAsync(services =>
         {
             services.RemoveAll<IEmailSender>();
             services.AddSingleton<IEmailSender>(mail);
+            if (approved is not null) services.AddSingleton(new PublicRegistrationRecipients(approved));
             services.RemoveAll<IPwnedPasswordChecker>();
             services.AddSingleton<IPwnedPasswordChecker>(new StubPwnedChecker());
             if (markerClock is not null)
@@ -363,11 +364,13 @@ public sealed class AccountEntryFlowTests
         Assert.True(denied.Headers.Location?.OriginalString is "/entry-error" or "/login");
     }
 
-    [PostgresFact]
-    public async Task RecoveryRetainsNoCredentialsAndAlwaysRequiresFreshLogin()
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecoveryRetainsNoCredentialsAndAlwaysRequiresFreshLogin(bool publicSso)
     {
         var mail = new RegistrationMail();
-        await using var fixture = await Fixture(mail);
+        await using var fixture = await Fixture(mail, publicSso ? "Shared" : "Isolated", publicSso: publicSso);
         using var browser = Browser(fixture);
         using var start = await browser.GetAsync(Request(false));
         using var forgot = await Submit(browser, "/login", await Page(browser, "/login"), ("EntryAction", "forgot"));
@@ -395,10 +398,79 @@ public sealed class AccountEntryFlowTests
     }
 
     [PostgresFact]
-    public async Task PublicScopeBindsRegistrationAndRejectsContinuationAfterModeChange()
+    public async Task PublicScopeWithoutRegistrationApprovalsDoesNotSendOrReserveOnRetry()
     {
         var mail = new RegistrationMail();
         await using var fixture = await Fixture(mail, "Shared", publicSso: true);
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(true));
+        using var sent = await Submit(browser, "/register", await Page(browser, "/register"), ("Email", Email));
+        Assert.Equal(HttpStatusCode.OK, sent.StatusCode);
+        var verify = await sent.Content.ReadAsStringAsync();
+        Assert.Null(mail.Address);
+        using var retry = await Submit(browser, "/register", verify, ("EntryAction", "resend"));
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        Assert.Null(mail.Address);
+        await using var db = fixture.Context();
+        Assert.False(await db.PublicRegistrationChallenges.AnyAsync());
+    }
+
+    [PostgresFact]
+    public async Task PublicScopeRechecksOriginalAddressBeforeCompletionAndResend()
+    {
+        const string other = "other@example.test";
+        var approved = new HashSet<string> { Email };
+        var mail = new RegistrationMail();
+        await using var fixture = await Fixture(mail, "Shared", publicSso: true, approved: approved);
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(true));
+        using var sent = await Submit(browser, "/register", await Page(browser, "/register"), ("Email", Email));
+        var verify = await sent.Content.ReadAsStringAsync();
+        Assert.Equal(Email, mail.Address);
+        var proof = Assert.IsType<string>(mail.Proof);
+        approved.Remove(Email);
+        approved.Add(other);
+        using var refused = await Submit(browser, "/register", verify,
+            ("Email", other), ("Proof", proof), ("Password", Password));
+        Assert.Equal(HttpStatusCode.OK, refused.StatusCode);
+        using var retry = await Submit(browser, "/register", await refused.Content.ReadAsStringAsync(),
+            ("EntryAction", "resend"), ("Email", other));
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        Assert.Equal(proof, mail.Proof);
+        await using var db = fixture.Context();
+        Assert.Null((await db.PublicRegistrationChallenges.SingleAsync()).ConsumedAt);
+        Assert.False(await db.Users.AnyAsync(u => u.Email == Email || u.Email == other));
+    }
+
+    [PostgresFact]
+    public async Task PublicScopeUsesTheSameApprovalAtTheIssuerAndTheShortEntry()
+    {
+        var mail = new RegistrationMail();
+        await using var fixture = await Fixture(mail, "Shared", publicSso: true, approved: new HashSet<string> { Email });
+        using var browser = Browser(fixture, "auth");
+        using var start = await browser.GetAsync(Request(true));
+        using var entry = await browser.GetAsync(start.Headers.Location);
+        var html = await entry.Content.ReadAsStringAsync();
+        Task<HttpResponseMessage> Send(string address) => browser.PostAsync("/account/public/register/send", Form(
+            ("Intent", Field(html, "Intent")), ("Email", address),
+            ("__RequestVerificationToken", Field(html, "__RequestVerificationToken"))));
+        using var denied = await Send(Email.ToUpperInvariant());
+        Assert.Equal(HttpStatusCode.OK, denied.StatusCode);
+        Assert.True(Guid.TryParse(Field(await denied.Content.ReadAsStringAsync(), "Challenge"), out _));
+        Assert.Null(mail.Address);
+        await using var db = fixture.Context();
+        Assert.False(await db.PublicRegistrationChallenges.AnyAsync());
+        using var sent = await Send(Email);
+        Assert.Equal(denied.StatusCode, sent.StatusCode);
+        Assert.Equal(Email, mail.Address);
+        Assert.Equal(Email, (await db.PublicRegistrationChallenges.SingleAsync()).Email);
+    }
+
+    [PostgresFact]
+    public async Task PublicScopeBindsRegistrationAndRejectsContinuationAfterModeChange()
+    {
+        var mail = new RegistrationMail();
+        await using var fixture = await Fixture(mail, "Shared", publicSso: true, approved: new HashSet<string> { Email });
         using var browser = Browser(fixture);
         using var start = await browser.GetAsync(Request(true));
         using var sent = await Submit(browser, "/register", await Page(browser, "/register"), ("Email", Email));

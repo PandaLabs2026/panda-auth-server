@@ -28,7 +28,7 @@ public sealed class PublicSsoProtocolTests
     private static readonly Uri Issuer = new("https://auth.pandacloud.cc/");
     private static readonly Uri Logout = new("https://localhost/signed-out");
 
-    private static Dictionary<string, string> Settings(string mode) => new()
+    internal static Dictionary<string, string> Settings(string mode) => new()
     {
         ["Auth:Issuer"] = Issuer.AbsoluteUri, ["Auth:HttpsRequired"] = "true",
         [AccountAdmission.UnifiedConfigurationKey] = "true", [Mode] = mode,
