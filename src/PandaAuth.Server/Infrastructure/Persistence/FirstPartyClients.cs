@@ -41,7 +41,7 @@ public static class FirstPartyClients
     public const string PandyMobile = "pandy-mobile";
     public const string PandyServer = "pandy-server";
 
-    // ---- 宿主机操作命令注册（不经 DbSeeder；auth.appliket.com 专用实例）----
+    // Cloud Operation 客户端由 WebsiteAdminClientCommand 在目标实例注册，DbSeeder 不负责播种。
     public const string CloudOperationWeb = "cloud-operation-web";
 
     // ---- 演示客户端（DbSeeder 可选播种；同样受种子对账保护）----

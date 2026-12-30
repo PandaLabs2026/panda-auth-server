@@ -11,12 +11,10 @@ public sealed class AuthOptions
     public bool HttpsRequired { get; set; } = true;
 
     /// <summary>
-    /// 登录会话 cookie 的 Secure 属性策略；默认 SameAsRequest 保本地 http 直连开发。
-    /// 与 <see cref="HttpsRequired"/> 分工：后者管 OpenIddict 端点的 transport requirement
-    /// （是否要求 HTTPS 回源），本项管 cookie 属性——网关终止 TLS 后回源为 http 的部署
-    /// （fleet 控制面等，HttpsRequired=false）下 SameAsRequest 会跟随回源协议丢掉 Secure
-    /// （auth.appliket.com 实测），生产经 compose 注入 Always。防伪 cookie 不走本配置，
-    /// 恒为 Always（见 Program.cs 注册处注释）。
+    /// 登录会话 Cookie 的 Secure 策略默认使用 SameAsRequest，便于本地 HTTP 开发。
+    /// <see cref="HttpsRequired"/> 控制 OpenIddict 端点的传输要求。
+    /// 网关终止 TLS 后，若应用看到的是 HTTP，部署时须显式选择 Always 才能保留 Secure 属性。
+    /// Program.cs 单独配置防伪 Cookie。Development 使用 SameAsRequest，其他环境使用 Always。
     /// </summary>
     public CookieSecurePolicy CookieSecure { get; set; } = CookieSecurePolicy.SameAsRequest;
 
