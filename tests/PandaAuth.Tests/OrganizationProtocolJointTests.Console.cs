@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.DependencyInjection;
 using OpenIddict.Abstractions;
+using OpenIddict.EntityFrameworkCore.Models;
 using PandaAuth.Server.Domain;
 using PandaAuth.Server.Infrastructure.Persistence;
 using PandaAuth.Server.Infrastructure.Security;
@@ -41,17 +42,22 @@ public sealed partial class OrganizationProtocolJointTests
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]
+    [InlineData(false, false, true)]
 #if ORGANIZATION_CONSOLE_JOINT
     [InlineData(true, true)]
 #endif
-    public async Task Console_requires_explicit_scope_and_role_and_checks_departure(bool projection, bool throughConsole)
+    public async Task Console_requires_explicit_scope_and_role_and_checks_departure(bool projection, bool throughConsole, bool registered = false)
     {
         var clock = new LoginClock();
         var factor = RandomNumberGenerator.GetBytes(20);
         static string RandomValue() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var password = "Ax!7" + RandomValue();
         var credential = RandomValue();
-        await using var issuer = Issuer(clock, false, projection);
+        const string testScope = "account.organizations.preview.read";
+        const string testRole = "organization-preview-reader";
+        var expectedScope = registered ? testScope : DirectoryRead;
+        var expectedRole = registered ? testRole : "organization-reader";
+        await using var issuer = Issuer(clock, false, projection, registered);
         await issuer.StartAsync();
         await CheckDiscovery(issuer.GetTestServer());
         var user = new PandaUser { Audience = AccountAudience.Platform, UserName = "operator",
@@ -62,7 +68,7 @@ public sealed partial class OrganizationProtocolJointTests
             var users = services.GetRequiredService<UserService>();
             Assert.True((await users.CreateAsync(user, password)).Succeeded);
             var roles = services.GetRequiredService<RoleService>();
-            foreach (var role in new[] { "cloud-admin", "organization-reader", "organization-auditor" })
+            foreach (var role in new[] { "cloud-admin", expectedRole, "organization-auditor" })
             {
                 Assert.True((await roles.CreateAsync(new PandaRole { Name = role })).Succeeded);
                 Assert.True((await users.AddToRoleAsync(user, role)).Succeeded);
@@ -82,6 +88,12 @@ public sealed partial class OrganizationProtocolJointTests
                     Requirements = { Requirements.Features.ProofKeyForCodeExchange },
                     Properties = { [AccountAdmission.AudienceProperty] = JsonSerializer.SerializeToElement("platform") }
                 };
+            if (registered)
+            {
+                registration.Properties["operator_proof_role"] = JsonSerializer.SerializeToElement(testRole);
+                registration.Properties["operator_proof_scope"] = JsonSerializer.SerializeToElement(testScope);
+                registration.Permissions.Add(Permissions.Prefixes.Scope + testScope);
+            }
             if (throughConsole)
                 foreach (var scopeName in ConsoleScopes)
                     registration.Permissions.Add(Permissions.Prefixes.Scope + scopeName);
@@ -94,7 +106,7 @@ public sealed partial class OrganizationProtocolJointTests
             using var scope = issuer.Services.CreateScope();
             var users = scope.ServiceProvider.GetRequiredService<UserService>();
             var current = await users.FindByIdAsync(user.Id);
-            Assert.True((await users.RemoveFromRoleAsync(current!, "organization-reader")).Succeeded);
+            Assert.True((await users.RemoveFromRoleAsync(current!, expectedRole)).Succeeded);
         }
 #if ORGANIZATION_CONSOLE_JOINT
         if (throughConsole)
@@ -109,7 +121,7 @@ public sealed partial class OrganizationProtocolJointTests
         var query = QueryHelpers.AddQueryString(PandaAuthEndpoints.Authorization, new Dictionary<string, string?>
         {
             ["client_id"] = FirstPartyClients.CloudConsoleWeb, ["redirect_uri"] = ConsoleCallback,
-            ["scope"] = $"openid email profile roles {DirectoryRead} {DirectoryRegister}",
+            ["scope"] = $"openid email profile roles {expectedScope} {DirectoryRegister}",
             ["response_type"] = "code", ["nonce"] = RandomValue(), ["state"] = state,
             ["code_challenge_method"] = "S256",
             ["code_challenge"] = WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)))
@@ -134,19 +146,48 @@ public sealed partial class OrganizationProtocolJointTests
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
             document.RootElement.GetProperty("access_token").GetString());
 
-        async Task Verify(bool fresh)
+        async Task Verify(bool fresh, bool removed = false)
         {
             using var result = await client.GetAsync(PandaAuthEndpoints.Userinfo);
             Assert.Equal(HttpStatusCode.OK, result.StatusCode);
             using var json = JsonDocument.Parse(await result.Content.ReadAsStringAsync());
             var info = json.RootElement;
             Assert.Equal(user.Id, info.GetProperty("sub").GetString());
-            Assert.Equal(projection, info.TryGetProperty("organization_scopes", out var grants));
-            if (projection) Assert.Equal(DirectoryRead, Assert.Single(grants.EnumerateArray()).GetString());
-            Assert.Equal(projection && fresh, info.TryGetProperty("organization_totp_at", out _));
+            var granted = (projection || registered) && !removed;
+            Assert.Equal(granted, info.TryGetProperty("organization_scopes", out var grants));
+            if (granted) Assert.Equal(expectedScope, Assert.Single(grants.EnumerateArray()).GetString());
+            Assert.Equal(granted && fresh, info.TryGetProperty("organization_totp_at", out _));
         }
 
         await Verify(true);
+        if (registered)
+        {
+            // Simulate a separate registration writer that cannot invalidate this issuer's cache.
+            using var scope = issuer.Services.CreateScope();
+            var apps = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+            var store = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationStore<OpenIddictEntityFrameworkCoreApplication>>();
+            var app = await store.FindByClientIdAsync(FirstPartyClients.CloudConsoleWeb, default);
+            Assert.NotNull(app);
+            var descriptor = new OpenIddictApplicationDescriptor();
+            await apps.PopulateAsync(descriptor, app);
+            var permission = Permissions.Prefixes.Scope + testScope;
+            Assert.True(descriptor.Permissions.Remove(permission));
+            await apps.PopulateAsync(app, descriptor);
+            await store.UpdateAsync(app, default);
+            await Verify(true, removed: true);
+            descriptor.Permissions.Add(permission);
+            await apps.PopulateAsync(app, descriptor);
+            await store.UpdateAsync(app, default);
+            await Verify(true);
+            descriptor.Properties.Remove("operator_proof_scope");
+            await apps.PopulateAsync(app, descriptor);
+            await store.UpdateAsync(app, default);
+            await Verify(true, removed: true);
+            descriptor.Properties["operator_proof_scope"] = JsonSerializer.SerializeToElement(testScope);
+            await apps.PopulateAsync(app, descriptor);
+            await store.UpdateAsync(app, default);
+            await Verify(true);
+        }
         clock.Now = clock.Now.AddMinutes(6);
         await Verify(false);
         await Withdraw();

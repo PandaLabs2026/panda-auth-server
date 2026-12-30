@@ -488,11 +488,16 @@ public sealed class AuthorizationController(
 
         if (presenters.Length == 1 && presenters[0] == FirstPartyClients.CloudConsoleWeb &&
             !independent && tenantContextAccessor.Current is null && subjectTypes.Length == 1 &&
-            config?.GetValue<bool>(OrganizationOperator.Enabled) == true &&
             AccountEmailLogin.Required(config, FirstPartyClients.CloudConsoleWeb) &&
-            HttpContext.RequestServices.GetService<IHostEnvironment>()?.IsDevelopment() == true &&
             (!user.LockoutEnabled || user.LockoutEnd is null || user.LockoutEnd <= clock.GetUtcNow()))
-            OrganizationOperator.Project(principal, clock.GetUtcNow(), response);
+        {
+            if (config?.GetValue<bool>(OrganizationOperator.RegisteredProof) == true)
+                await OrganizationOperator.ProjectRegisteredAsync(principal, clock.GetUtcNow(), response,
+                    HttpContext.RequestServices.GetRequiredService<IOpenIddictApplicationManager>(), HttpContext.RequestAborted);
+            else if (config?.GetValue<bool>(OrganizationOperator.Enabled) == true &&
+                HttpContext.RequestServices.GetService<IHostEnvironment>()?.IsDevelopment() == true)
+                OrganizationOperator.Project(principal, clock.GetUtcNow(), response);
+        }
 
         // A positive, short-lived fact for the platform BFF only. This carries no business grant.
         if (business && presenters.Length == 1 && presenters[0] == "panda-account-admin-web" &&
@@ -687,8 +692,9 @@ public sealed class AuthorizationController(
 
         // MFA 事实只从已验签的 IDP Cookie 或 OpenIddict 票据继承，绝不读取客户端参数。
         var strictMfa = client == OrganizationClient.Id || (client == FirstPartyClients.CloudConsoleWeb &&
-            HttpContext.RequestServices?.GetService<IConfiguration>()?.GetValue<bool>(OrganizationOperator.Enabled) == true &&
-            HttpContext.RequestServices.GetService<IHostEnvironment>()?.IsDevelopment() == true);
+            (HttpContext.RequestServices?.GetService<IConfiguration>()?.GetValue<bool>(OrganizationOperator.RegisteredProof) == true ||
+             (HttpContext.RequestServices?.GetService<IConfiguration>()?.GetValue<bool>(OrganizationOperator.Enabled) == true &&
+              HttpContext.RequestServices.GetService<IHostEnvironment>()?.IsDevelopment() == true)));
         if ((!strictMfa || (mfaSource?.FindAll(MfaClaimTypes.Method).Count() == 1 &&
                 mfaSource.FindAll(MfaClaimTypes.VerifiedAt).Count() == 1)) &&
             mfaSource?.FindFirst(MfaClaimTypes.Method)?.Value is { Length: > 0 } method &&
