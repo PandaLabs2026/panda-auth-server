@@ -23,7 +23,7 @@ public sealed partial class MfaController
     {
         if (!config.GetValue<bool>(HostedOperationProof.EnabledKey)) return NotFound();
         var browser = HostedSecurityHandoff.Current(HttpContext);
-        if (browser?.Scheme != LoginSessionService.PublicScheme || await CurrentAsync() is not
+        if (browser is null || !LoginSessionService.IsPublic(browser.Scheme) || await CurrentAsync() is not
             { Audience: AccountAudience.Public, Status: PandaAuth.Shared.UserStatus.Active, EmailConfirmed: true } user ||
             user.Id != browser.Subject || user.EmailActivationPending) return RejectHostedProof("session");
         if (input?.Operation is not { } operation || !operation.IsValid() ||

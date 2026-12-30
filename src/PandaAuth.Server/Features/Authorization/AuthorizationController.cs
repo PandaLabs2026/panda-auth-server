@@ -89,6 +89,9 @@ public sealed class AuthorizationController(
         var workspace = ApplicationGrantValidation.IdentityCallback(HttpContext.RequestServices.GetService<IConfiguration>(), request);
         var independent = workspace || ApplicationGrantValidation.UsesIndependentAdmission(
             HttpContext.RequestServices.GetService<IConfiguration>(), request.ClientId);
+        var publicSso = signInManager.UsesPublicSso(request.ClientId);
+        if (publicSso && (audience != AccountAudience.Public || independent || tenantContextAccessor.Current is not null))
+            return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         if (independent && (audience != AccountAudience.Platform || tenantContextAccessor.Current is not null))
             return Forbid(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         var loginAudience = independent ? AccountAudience.Public : audience.Value;
@@ -126,7 +129,7 @@ public sealed class AuthorizationController(
             {
                 var transaction = new PublicRegistrationIntent(Guid.NewGuid(), request.ClientId!, request.Nonce!,
                     PublicRegistrationController.HashState(request.State!), BuildAuthenticationRedirectUri(request, removeRegistrationIntent: true),
-                    request.RedirectUri == "https://bamboo.pandacloud.cc/callback/pandaauth");
+                    request.RedirectUri == "https://bamboo.pandacloud.cc/callback/pandaauth", publicSso);
                 var protector = HttpContext.RequestServices.GetRequiredService<IDataProtectionProvider>()
                     .CreateProtector(PublicRegistrationController.IntentPurpose).ToTimeLimitedDataProtector();
                 var intent = protector.Protect(JsonSerializer.Serialize(transaction), TimeSpan.FromMinutes(20));
@@ -179,7 +182,7 @@ public sealed class AuthorizationController(
         var requiresReauthentication = request.HasPromptValue(PromptValues.Login) ||
             !AccountEmailLogin.Satisfied(HttpContext.RequestServices.GetService<IConfiguration>(), request.ClientId, authResult.Principal, user, workspace) ||
             (!independent && audience == AccountAudience.Platform && !AccountAdmission.MatchesPlatformVersion(user, authResult.Principal)) ||
-            !AccountSecurityVersion.Matches(authResult.Principal, user) ||
+            !AccountSecurityVersion.Matches(authResult.Principal, user, publicSso) ||
             ExceedsMaxAge(request.MaxAge, authenticatedAt, clock.GetUtcNow().ToUnixTimeSeconds());
         if (requiresReauthentication)
         {
@@ -282,7 +285,8 @@ public sealed class AuthorizationController(
         }
 
         var user = await userManager.FindByIdAsync(userId);
-        if (user is null || user.Status != UserStatus.Active || !AccountSecurityVersion.Matches(authResult.Principal, user))
+        var publicSso = signInManager.UsesPublicSso(request.ClientId);
+        if (user is null || user.Status != UserStatus.Active || !AccountSecurityVersion.Matches(authResult.Principal, user, publicSso))
         {
             return InvalidGrant("账号不存在或已被冻结。");
         }
@@ -291,6 +295,8 @@ public sealed class AuthorizationController(
         var audience = await admission.ResolveAsync(request.ClientId, HttpContext.RequestAborted);
         var workspace = ApplicationGrantValidation.IdentityTicket(authResult.Principal);
         var independent = workspace || ApplicationGrantValidation.UsesIndependentAdmission(configuration, request.ClientId);
+        if (publicSso && (audience != AccountAudience.Public || independent || tenantContextAccessor.Current is not null))
+            return InvalidGrant("公众会话准入已变更。");
         if (request.ClientId == OrganizationClient.Id &&
             (!request.IsAuthorizationCodeGrantType() || request.RedirectUri != OrganizationClient.Callback ||
              !signInManager.AccountSsoEnabled || audience != AccountAudience.Public || tenantContextAccessor.Current is not null ||
@@ -435,6 +441,7 @@ public sealed class AuthorizationController(
             return UserinfoError(Errors.InvalidToken);
         }
         var presenters = principal.GetPresenters();
+        var publicSso = presenters is [var client] && signInManager.UsesPublicSso(client);
         var config = HttpContext.RequestServices.GetService<IConfiguration>();
         var independent = presenters.Length == 1 &&
             ApplicationGrantValidation.UsesIndependentAdmission(config, presenters[0]);
@@ -465,7 +472,7 @@ public sealed class AuthorizationController(
         var currentEmailClient = presenters.Any(presenter =>
             IncludesClient(config?["Profile:CurrentVerifiedEmailClients"], presenter));
         if ((currentEmailClient || presenters.Contains(FirstPartyClients.OasisWeb, StringComparer.Ordinal))
-            && (presenters.Length != 1 || !AccountSecurityVersion.Matches(principal, user)))
+            && (presenters.Length != 1 || !AccountSecurityVersion.Matches(principal, user, publicSso)))
             return UserinfoError(Errors.InvalidToken);
         var response = new Dictionary<string, object?>
         {
@@ -536,7 +543,7 @@ public sealed class AuthorizationController(
             tenantContextAccessor.Current is null && subjectTypes.Length == 1 &&
             user is { Audience: AccountAudience.Public, EmailConfirmed: true, EmailActivationPending: false } &&
             principal.FindAll(AccountAdmission.PublicLoginContextClaim).ToArray() is [{ Value: "true" }] &&
-            AccountSecurityVersion.Matches(principal, user) &&
+            AccountSecurityVersion.Matches(principal, user, publicSso) &&
             (!user.LockoutEnabled || user.LockoutEnd is null || user.LockoutEnd <= clock.GetUtcNow()) &&
             HttpContext.RequestServices.GetService<SelfProfileService>() is { } profiles)
         {
@@ -603,6 +610,10 @@ public sealed class AuthorizationController(
                 scheme = LoginSessionService.PublicScheme;
             }
 
+            if (scheme == LoginSessionService.PublicScheme && signInManager.UsesPublicSso(request.ClientId) &&
+                (hintedSid is null || protocol.Principal?.GetAudiences() is [var recipient] && recipient == request.ClientId))
+                scheme = PublicSso.Scheme;
+
             if (Guid.TryParseExact(hintedSid, "N", out _) &&
                 HttpContext.RequestServices.GetRequiredService<IConfiguration>()
                     .GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled))
@@ -610,7 +621,7 @@ public sealed class AuthorizationController(
                 await HttpContext.RequestServices.GetRequiredService<PandaAuth.Server.Features.SessionState.SessionRevocationService>()
                     .RevokeAsync(PandaAuthSessionApi.SsoPartition, hintedSid!, HttpContext.RequestAborted);
                 // A redirect alone does not prove that shared logout was enabled.
-                if (HttpMethods.IsPost(Request.Method) && (request.ClientId == "panda-account-admin-web" ||
+                if (HttpMethods.IsPost(Request.Method) && (scheme == PublicSso.Scheme || request.ClientId == "panda-account-admin-web" ||
                     (request.ClientId is OrganizationClient.Id or AccountEmailLogin.BambooWeb or AccountEmailLogin.OasisSharedWeb or
                         FirstPartyClients.CloudConsoleWeb or FirstPartyClients.PandamadeAdmin &&
                      signInManager.AccountSsoEnabled &&
@@ -634,7 +645,7 @@ public sealed class AuthorizationController(
                 await HttpContext.SignOutAsync(other);
         }
 
-        if (scheme == LoginSessionService.PublicScheme && !signInManager.AccountSsoEnabled)
+        if (LoginSessionService.IsPublic(scheme) && !signInManager.AccountSsoEnabled)
             return SignOut(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 
         // 登出兜底清理 MFA 会话残留：pending 挑战 cookie（5 分钟 TTL 内可凭验证码重入完成登录）
@@ -656,7 +667,7 @@ public sealed class AuthorizationController(
     {
         var context = audience ?? user.Audience;
         // Callers select only the validated login-cookie or OpenIddict-ticket claim, explicitly.
-        if (!AccountSecurityVersion.Matches(mfaSource, user))
+        if (!AccountSecurityVersion.Matches(mfaSource, user, signInManager.UsesPublicSso(client)))
             throw new InvalidOperationException("Account security version changed or is missing.");
         var identity = new ClaimsIdentity(
             TokenValidationParameters.DefaultAuthenticationType, Claims.Name, Claims.Role);

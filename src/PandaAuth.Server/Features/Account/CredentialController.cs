@@ -391,7 +391,7 @@ public sealed class CredentialController(
             return StatusCode(StatusCodes.Status429TooManyRequests, new { error = "rate_limited" });
         if (!outcome.Succeeded) return CredentialPanelError(model, "email_unavailable", "无法变更邮箱，请检查目标地址。");
         if (CredentialPanelRequest) return NoContent();
-        if (scheme == LoginSessionService.PublicScheme)
+        if (LoginSessionService.IsPublic(scheme))
         {
             Response.Headers.CacheControl = "no-store";
             ModelState.Clear();
@@ -447,7 +447,7 @@ public sealed class CredentialController(
             }
         }
         if (CredentialPanelRequest) return NoContent();
-        if (scheme == LoginSessionService.PublicScheme)
+        if (LoginSessionService.IsPublic(scheme))
         {
             Response.Headers.CacheControl = "no-store";
             return View("PublicEmailChanged", model.FromProfile);
@@ -589,12 +589,10 @@ public sealed class CredentialController(
             hosted.Location.StartsWith("https://account.pandacloud.cc/me/security#state=", StringComparison.Ordinal) &&
             HttpContext.RequestServices.GetRequiredService<IConfiguration>().GetValue<bool>("Profile:PasswordSessionRenewal"))
         {
-            var audience = browserScheme == LoginSessionService.PublicScheme ? AccountAudience.Public : AccountAudience.Platform;
+            var audience = LoginSessionService.IsPublic(browserScheme) ? AccountAudience.Public : AccountAudience.Platform;
             var emailLogin = hosted.Ticket.Principal.HasClaim(AccountEmailLogin.Evidence, "true");
-            if (enrolled)
-                await signInManager.SignInWithMfaAsync(HttpContext, user, MfaClaimTypes.Totp, audience, emailLogin);
-            else
-                await signInManager.SignInAsync(HttpContext, user, false, audience, emailLogin);
+            await signInManager.SignInCoreAsync(HttpContext, user, false, audience, emailLogin, enrolled ? MfaClaimTypes.Totp : null,
+                browserScheme == PublicSso.Scheme ? Configuration.PublicWebClientRegistrationCommand.AccountWebClient : null);
             Response.Headers.CacheControl = "no-store";
             return Ok(new { state = new Uri(hosted.Location).Fragment["#state=".Length..] });
         }

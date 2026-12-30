@@ -97,7 +97,8 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
         }
 
         await HttpContext.RequestServices.GetRequiredService<LoginSessionService>()
-            .CompleteLoginAsync(HttpContext, account, account.Audience, emailLogin: true, registration: true);
+            .CompleteLoginAsync(HttpContext, account, account.Audience, emailLogin: true, registration: true,
+                publicClient: transaction.Scoped ? transaction.ClientId : null);
         if (AccountEntryFlow.Current(HttpContext) is { } entry)
             return LocalRedirect(entry.ReturnUrl);
 
@@ -129,7 +130,8 @@ public sealed class PublicRegistrationController(IDataProtectionProvider protect
         {
             var intent = JsonSerializer.Deserialize<PublicRegistrationIntent>(
                 protection.CreateProtector(IntentPurpose).ToTimeLimitedDataProtector().Unprotect(protectedIntent));
-            if (intent is null || !EnabledFor(configuration, intent.ClientId))
+            if (intent is null || !EnabledFor(configuration, intent.ClientId) ||
+                intent.Scoped != PublicSso.Includes(configuration, intent.ClientId))
                 return null;
             var admission = HttpContext.RequestServices.GetRequiredService<AccountAdmission>();
             return await admission.AllowsRegistrationAsync(intent.ClientId, ct) ? intent : null;
@@ -174,5 +176,6 @@ public sealed class PublicRegistrationForm
     public string? Password { get; init; }
 }
 
-internal sealed record PublicRegistrationIntent(Guid Id, string ClientId, string Nonce, string StateHash, string ReturnUrl, bool Bamboo);
+internal sealed record PublicRegistrationIntent(Guid Id, string ClientId, string Nonce, string StateHash, string ReturnUrl,
+    bool Bamboo, bool Scoped = false);
 internal sealed record PublicRegistrationResult(Guid Challenge, string Subject, string ClientId, string Nonce, string StateHash);

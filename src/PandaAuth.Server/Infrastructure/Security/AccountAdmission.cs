@@ -36,8 +36,16 @@ internal sealed class AccountAdmission(IOpenIddictApplicationManager application
             : values.Length == 1 && values[0].Value == account.PlatformAccessVersion.ToString(CultureInfo.InvariantCulture);
     }
 
+    internal bool UsesPublicSso(ClaimsPrincipal principal) =>
+        principal.GetPresenters() is [var client] && PublicSso.Includes(configuration, client);
+
     internal async Task<bool> AllowsTokenAsync(PandaUser account, ClaimsPrincipal principal, CancellationToken cancellationToken)
     {
+        if (UsesPublicSso(principal) && (!account.EmailConfirmed || account.EmailActivationPending ||
+            !AccountEmailLogin.ValidAddress(account.Email, account.NormalizedEmail) ||
+            !principal.HasClaim(PublicLoginContextClaim, "true") || principal.HasClaim(c => c.Type == PlatformAccessVersionClaim) ||
+            await ResolveAsync(principal.GetPresenters()[0], cancellationToken) != AccountAudience.Public))
+            return false;
         if (grants is not null && !await grants.ValidateTokenAsync(account.Id, principal, cancellationToken))
             return false;
         var presenters = principal.GetPresenters();

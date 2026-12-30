@@ -136,6 +136,7 @@ public sealed class AccountController(
     {
         ViewData["PublicLogin"] = audience == AccountAudience.Public;
         var useEmail = emailFlow is not null || UsesEmailLogin(audience, model.Continuation);
+        var publicClient = emailFlow is { Scoped: true } ? emailFlow.ClientId : null;
         var entry = AccountEntryFlow.Current(HttpContext);
         if (entry is not null) model.ReturnUrl = "/login";
         var submittedAsEmail = entry is not null ? useEmail : Request.Path.Value?.EndsWith("/email", StringComparison.OrdinalIgnoreCase) == true;
@@ -250,7 +251,7 @@ public sealed class AccountController(
         {
             if (entry is not null) return StatusCode(StatusCodes.Status403Forbidden);
             loginMfaChallenges!.IssueEnrollment(HttpContext, verifiedUser.Id, verifiedUser.SecurityStamp!,
-                SafeReturnUrl(model.ReturnUrl), revision, audience, verifiedUser.PlatformAccessVersion, useEmail);
+                SafeReturnUrl(model.ReturnUrl), revision, audience, verifiedUser.PlatformAccessVersion, useEmail, publicClient);
             if (decision is not null) await decision.CommitAsync(cancellationToken);
             return LocalRedirect("/account/mfa/enroll");
         }
@@ -258,14 +259,14 @@ public sealed class AccountController(
         if (hasFactor && loginMfaChallenges is not null)
         {
             loginMfaChallenges.Issue(HttpContext, verifiedUser.Id, verifiedUser.SecurityStamp ?? "", audience,
-                verifiedUser.PlatformAccessVersion, SafeReturnUrl(model.ReturnUrl), useEmail);
+                verifiedUser.PlatformAccessVersion, SafeReturnUrl(model.ReturnUrl), useEmail, publicClient);
             await RecordSecurityEventAsync("login.mfa_challenge_required", verifiedUser.Id, cancellationToken);
             if (decision is not null) await decision.CommitAsync(cancellationToken);
             if (entry is not null) return LocalRedirect(entry.Path = "/verify");
             return Redirect($"/account/mfa/challenge?returnUrl={Uri.EscapeDataString(SafeReturnUrl(model.ReturnUrl))}");
         }
 
-        await signInManager.CompleteLoginAsync(HttpContext, verifiedUser, audience, useEmail);
+        await signInManager.CompleteLoginAsync(HttpContext, verifiedUser, audience, useEmail, publicClient: publicClient);
         if (decision is not null) await decision.CommitAsync(cancellationToken);
         return BrowserLogin.Complete(this, model.ReturnUrl);
 

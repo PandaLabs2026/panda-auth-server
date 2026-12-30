@@ -87,6 +87,7 @@ public static class StartupConfiguration
 
     private static void ValidateAccountCutover(IConfiguration config)
     {
+        PublicSso.Validate(config);
         var unified = AccountAdmission.IsUnified(config);
         if (config.GetValue<bool>(LoginSessionService.AccountSsoKey) &&
             (!unified || !config.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled)))

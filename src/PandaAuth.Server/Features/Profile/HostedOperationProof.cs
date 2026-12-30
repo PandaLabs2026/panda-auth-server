@@ -36,7 +36,7 @@ public sealed class HostedOperationProof(
 
     // The legacy TwoFactorEnabled flag denotes reconfiguration, not an active authenticator.
     private async Task<bool> IsEligibleAsync(string subject, string sid, CancellationToken ct) =>
-        await sessions.LiveSessionsAsync(subject, sid, ct) is not null &&
+        await sessions.LiveSessionsAsync(subject, sid, ct, PublicSso.Enabled(config)) is not null &&
         !await TenantTotpPolicyService.IsDisabledForAsync(db, subject, ct) &&
         await db.TotpFactors.AnyAsync(factor => factor.UserId == subject &&
             factor.ConfirmedAt != null && factor.RevokedAt == null, ct);
