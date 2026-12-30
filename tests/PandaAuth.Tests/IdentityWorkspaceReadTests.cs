@@ -1,5 +1,6 @@
 extern alias IdentityWorkspace;
 
+using Microsoft.AspNetCore.Http;
 using System.Net;
 using System.Text;
 using PandaAuth.Shared;
@@ -10,6 +11,29 @@ namespace PandaAuth.Tests;
 
 public class IdentityWorkspaceReadTests
 {
+    [Theory]
+    [InlineData("", null, false, "")]
+    [InlineData("?page=2", null, false, "?page=2")]
+    [InlineData("", "query=test", false, null)]
+    [InlineData("?page=2", "status=Active", false, null)]
+    [InlineData("", "", false, null)]
+    [InlineData("?query=test", null, false, null)]
+    [InlineData("?query=test", "status=Active", true, null)]
+    [InlineData("?page=2&Status=Active", null, false, null)]
+    [InlineData("?page=2", "status=Active", true, "?page=2&status=Active")]
+    [InlineData("", "query=test", true, "?query=test")]
+    [InlineData("", "query=test&query=test", true, null)]
+    [InlineData("", "status=unknown", true, null)]
+    public void UserListOnlyForwardsApprovedFilters(string query, string? filter, bool enabled, string? suffix)
+    {
+        var request = new DefaultHttpContext().Request;
+        request.QueryString = new QueryString(query);
+        if (filter is not null) request.Headers[Workspace.UserFilterHeader] = filter;
+        var path = Workspace.ReadPath(request, "users", PandaAuthAdminApi.UsersV2, enabled, out var filtered);
+        Assert.Equal(suffix is null ? null : PandaAuthAdminApi.UsersV2 + suffix, path);
+        if (path is not null) Assert.Equal(filter is not null, filtered);
+    }
+
     [Theory]
     [InlineData("", null, 503)]
     [InlineData("?page=2", "private, no-cache", 503)]

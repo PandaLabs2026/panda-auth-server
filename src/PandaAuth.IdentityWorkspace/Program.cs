@@ -17,11 +17,11 @@ const string cookieScheme = "AccountIdentityWorkspace";
 const string oidcScheme = "AccountIdentityWorkspaceOidc";
 const string root = "/admin/identity";
 const string api = "/admin/api/identity";
-const string userFilterHeader = "X-Panda-User-Filter";
 const string cleanup = "/internal/identity/shell-revocations";
 
 var builder = WebApplication.CreateBuilder(args);
 var settings = WorkspaceSettings.Read(builder.Configuration);
+var userSearchEnabled = builder.Configuration.GetValue<bool>("IdentityWorkspace:UserSearchEnabled");
 var cleanupAuthorization = Encoding.ASCII.GetBytes("Bearer " + settings.ShellSecret);
 builder.Services.AddSingleton(settings);
 builder.Services.AddSingleton<AccountShell>();
@@ -168,7 +168,7 @@ app.MapGet(root + "/challenge", async (HttpContext context, AccountShell shell) 
     var section = context.Request.Query["section"];
     var landing = section.Count == 1 && section[0] is "users" or "roles" or "clients" or "audit"
         ? section[0] : "users";
-    var state = new AuthenticationProperties { RedirectUri = root + "/" + landing + PageQuery(context.Request, landing) };
+    var state = new AuthenticationProperties { RedirectUri = root + "/" + landing + Program.PageQuery(context.Request, landing) };
     state.Items[AccountShell.SessionProperty] = binding.Session;
     state.Items[AccountShell.SubjectProperty] = binding.Subject;
     return Results.Challenge(state, [oidcScheme]);
@@ -193,26 +193,8 @@ app.MapGet(api + "/{section}", async (string section, HttpContext context, Accou
         if (section == "session") app.Logger.LogWarning("Workspace session rejected before issuer check at shell binding");
         return Results.StatusCode(403);
     }
-    var path = upstream + PageQuery(context.Request, section);
-    // Keep search terms out of browser URLs and OIDC return paths. Only forward
-    // the two supported fields to the existing issuer-side user search.
-    var filtered = context.Request.Headers.TryGetValue(userFilterHeader, out var filter);
-    if (filtered)
-    {
-        if (section != "users" || filter.Count != 1 || filter[0] is not { Length: > 0 and <= 3072 } raw)
-            return Results.BadRequest();
-        var terms = QueryHelpers.ParseQuery(raw);
-        if (terms.Count == 0) return Results.BadRequest();
-        foreach (var (name, values) in terms)
-        {
-            if (values.Count != 1 || values[0] is not { } value) return Results.BadRequest();
-            if (name == "query" && value.Length <= 254 && !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl))
-                path = QueryHelpers.AddQueryString(path, name, value.Trim());
-            else if (name == "status" && value is "Active" or "Frozen" or "Deleted")
-                path = QueryHelpers.AddQueryString(path, name, value);
-            else return Results.BadRequest();
-        }
-    }
+    var path = Program.ReadPath(context.Request, section, upstream, userSearchEnabled, out var filtered);
+    if (path is null) return Results.BadRequest();
     var response = await QueryAuthAsync(context, path, ticket.Properties?.GetTokenValue("access_token"));
     if (section == "session" && response.Status is StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden)
     {
@@ -229,7 +211,7 @@ app.MapGet(api + "/{section}", async (string section, HttpContext context, Accou
         if (section == "session") app.Logger.LogWarning("Workspace session rejected after issuer check at shell binding");
         return Results.StatusCode(403);
     }
-    if (filtered) context.Response.Headers[userFilterHeader] = "applied";
+    if (filtered) context.Response.Headers[Program.UserFilterHeader] = "applied";
     return Results.Bytes(response.Body!, "application/json");
 });
 if (settings.ActionChannelSecret is not null)
@@ -292,11 +274,6 @@ void AddBackend(string name, Uri origin)
     }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
 }
 
-static string PageQuery(HttpRequest request, string? section) =>
-    section is "users" or "roles" or "clients" or "audit" && request.Query["page"] is { Count: 1 } index
-        && int.TryParse(index[0], out var page) && page is >= 1 and <= 10000
-        ? "?page=" + page.ToString(System.Globalization.CultureInfo.InvariantCulture) : "";
-
 static async Task<(int Status, byte[]? Body)> QueryAuthAsync(HttpContext context, string path, string? token)
 {
     if (string.IsNullOrEmpty(token)) return (StatusCodes.Status401Unauthorized, null);
@@ -315,6 +292,41 @@ static async Task<(int Status, byte[]? Body)> QueryAuthAsync(HttpContext context
 
 public partial class Program
 {
+    internal const string UserFilterHeader = "X-Panda-User-Filter";
+
+    internal static string PageQuery(HttpRequest request, string? section) =>
+        section is "users" or "roles" or "clients" or "audit" && request.Query["page"] is { Count: 1 } index
+            && int.TryParse(index[0], out var page) && page is >= 1 and <= 10000
+            ? "?page=" + page.ToString(System.Globalization.CultureInfo.InvariantCulture) : "";
+
+    internal static string? ReadPath(HttpRequest request, string section, string upstream, bool userSearchEnabled,
+        out bool filtered)
+    {
+        var path = upstream + PageQuery(request, section);
+        // Keep search terms out of browser URLs and OIDC return paths. Only forward
+        // the two supported fields to the existing issuer-side user search.
+        filtered = request.Headers.TryGetValue(UserFilterHeader, out var filter);
+        if (section == "users" && (request.Query.ContainsKey("query") || request.Query.ContainsKey("status")))
+            return null;
+        if (filtered)
+        {
+            if (!userSearchEnabled || section != "users" || filter.Count != 1 || filter[0] is not { Length: > 0 and <= 3072 } raw)
+                return null;
+            var terms = QueryHelpers.ParseQuery(raw);
+            if (terms.Count == 0) return null;
+            foreach (var (name, values) in terms)
+            {
+                if (values.Count != 1 || values[0] is not { } value) return null;
+                if (name == "query" && value.Length <= 254 && !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl))
+                    path = QueryHelpers.AddQueryString(path, name, value.Trim());
+                else if (name == "status" && value is "Active" or "Frozen" or "Deleted")
+                    path = QueryHelpers.AddQueryString(path, name, value);
+                else return null;
+            }
+        }
+        return path;
+    }
+
     internal static async Task<(int Status, byte[]? Body)> ReadAdminResponseAsync(
         Uri endpoint, HttpResponseMessage response, CancellationToken cancellationToken)
     {
