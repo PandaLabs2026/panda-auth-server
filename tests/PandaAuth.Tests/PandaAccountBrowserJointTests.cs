@@ -591,6 +591,7 @@ public sealed partial class PandaAccountBrowserJointTests(ITestOutputHelper outp
         {
             builder.UseEnvironment(Environments.Development).UseContentRoot(workspaceKeys.Path);
             builder.UseSetting("IdentityWorkspace:PublicOrigin", AccountOrigin);
+            builder.UseSetting("IdentityWorkspace:UserSearchEnabled", (publicJourney == "user-search").ToString());
             builder.UseSetting("IdentityWorkspace:Issuer", Issuer);
             builder.UseSetting("IdentityWorkspace:ShellOrigin", "http://127.0.0.1:5212/");
             builder.UseSetting("IdentityWorkspace:AuthApiOrigin", "http://127.0.0.1:5200/");
