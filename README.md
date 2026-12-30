@@ -83,6 +83,10 @@ are development defaults, not production port assignments.
 
 ## PandaAccount client provisioning
 
+`Auth:SessionState:PublicSso` defaults to `Off`. On the HTTPS internet issuer, `Bamboo` shares a verified browser login between `panda-account-web` and `bamboo-web`. `BambooAndSales` also admits `oasis-shared-web`. Each client must be registered as public and require verified email. Both modes require unified account admission and shared logout. Startup rejects tenant routing, global Account SSO and isolated short entry in these modes.
+
+The [public session policy](src/PandaAuth.Server/Infrastructure/Security/PublicSso.cs) keeps platform and unrelated browser logins separate. It grants no product rights. Stop new entries and revoke affected sessions before withdrawing a client. Keep the revocation store and shared logout through rollback. [Protocol tests](tests/PandaAuth.Tests/PublicSsoProtocolTests.cs) cover both scopes, device selection, reconfiguration and token validation with disposable PostgreSQL.
+
 Run `--register-public-web-client-only` with private configuration under `Auth:PublicWebClientRegistration` and the existing migration identity. The command checks the database name and requires the schema to be current. It creates or matches the client's exact configuration.
 
 - Set `Kind=account-center` for the public Web client and register the exact login and logout callbacks under `https://auth.pandacloud.cc/public/me/`. Set `AllowAccountCenterRegistration=true` at initial provisioning if this client is eligible to offer registration after launch approval. Keep `Auth:PublicRegistration:Enabled` disabled until that approval.

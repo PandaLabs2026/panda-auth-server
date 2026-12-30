@@ -35,6 +35,7 @@ public sealed class StartupConfigurationProcessTests
     [InlineData("Auth__ApplicationGrants__Enforce__cloud-console", "true", "account_cutover_invalid")]
     [InlineData("Auth__ApplicationGrants__AdminShell", "true", "account_cutover_invalid")]
     [InlineData("Auth__SessionState__AccountSsoEnabled", "true", "account_cutover_invalid")]
+    [InlineData("Auth__SessionState__PublicSso", "Bamboo", "account_cutover_invalid")]
     [InlineData("IdentityWorkspace__GrantActionsOnly", "true", "account_cutover_invalid")]
     [InlineData("IdentityWorkspace__GrantMigrationOnly", "true", "account_cutover_invalid")]
     [InlineData("Auth__DataProtectionKeyPath", "", "dp_required")]

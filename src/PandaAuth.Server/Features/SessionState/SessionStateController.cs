@@ -52,8 +52,11 @@ public sealed class SessionStateController(SessionRevocationService revocations,
         [FromBody] SessionStateCheckRequest? request, CancellationToken cancellationToken)
     {
         Response.Headers.CacheControl = "no-store";
-        if (!TryGetClientId(out _)) return Forbid();
+        if (!TryGetClientId(out var clientId)) return Forbid();
         if (!TryGetSsoId(request?.SessionId, out var sid)) return BadRequest();
+        if (clientId == PublicWebClientRegistrationCommand.AccountSessionClient && PublicSso.Enabled(configuration) &&
+            !await revocations.IsPublicSessionAsync(sid, cancellationToken))
+            return Ok(new SessionStateCheckResponse(true));
         return Ok(new SessionStateCheckResponse(await revocations.IsRevokedAsync(
             PandaAuthSessionApi.SsoPartition, sid, cancellationToken)));
     }
@@ -64,14 +67,17 @@ public sealed class SessionStateController(SessionRevocationService revocations,
     {
         Response.Headers.CacheControl = "no-store";
         if (!TryGetClientId(out var clientId)) return Forbid();
+        var scoped = PublicSso.Enabled(configuration);
         var standalone = clientId == PublicWebClientRegistrationCommand.AccountSessionClient &&
-            configuration?.GetValue<bool>(LoginSessionService.AccountSsoKey) == true &&
-            AccountAdmission.IsUnified(configuration);
+            (scoped || (configuration?.GetValue<bool>(LoginSessionService.AccountSsoKey) == true &&
+            AccountAdmission.IsUnified(configuration)));
         if (!standalone && clientId is not (PandaAuthSessionApi.AdminClientId or PandaAuthSessionApi.MeClientId))
             return Forbid();
         if (!TryGetSsoId(request?.SessionId, out var sid)) return BadRequest();
         if (configuration?.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled) != true)
             return StatusCode(StatusCodes.Status503ServiceUnavailable);
+        if (scoped && standalone != await revocations.IsPublicSessionAsync(sid, cancellationToken))
+            return Forbid();
         await revocations.RevokeAsync(PandaAuthSessionApi.SsoPartition, sid, cancellationToken);
         return NoContent();
     }
@@ -79,8 +85,8 @@ public sealed class SessionStateController(SessionRevocationService revocations,
     private bool CanManageSessions() =>
         User.FindAll(OpenIddict.Abstractions.OpenIddictConstants.Claims.ClientId).Select(c => c.Value).ToArray()
             is [PublicWebClientRegistrationCommand.AccountSessionClient] &&
-        configuration?.GetValue<bool>(LoginSessionService.AccountSsoKey) == true &&
-        AccountAdmission.IsUnified(configuration) && configuration.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled);
+        (PublicSso.Enabled(configuration) || (configuration?.GetValue<bool>(LoginSessionService.AccountSsoKey) == true &&
+         AccountAdmission.IsUnified(configuration) && configuration.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled)));
 
     [HttpPost("~" + PandaAuthSessionApi.SsoList)]
     public async Task<IActionResult> ListSessions([FromBody] BrowserSessionListRequest? request, CancellationToken cancellationToken)
@@ -89,7 +95,7 @@ public sealed class SessionStateController(SessionRevocationService revocations,
         if (!CanManageSessions()) return Forbid();
         if (request is null || string.IsNullOrWhiteSpace(request.Subject) ||
             !TryGetSsoId(request.SessionId, out var sid)) return BadRequest();
-        var live = await revocations.LiveSessionsAsync(request.Subject, sid, cancellationToken);
+        var live = await revocations.LiveSessionsAsync(request.Subject, sid, cancellationToken, PublicSso.Enabled(configuration));
         if (live is null) return Forbid();
         return Ok(live.Select(s => SessionRevocationService.Describe(s, sid)).OrderByDescending(s => s.Current).ToArray());
     }
@@ -101,7 +107,8 @@ public sealed class SessionStateController(SessionRevocationService revocations,
         if (!CanManageSessions()) return Forbid();
         if (request is null || string.IsNullOrWhiteSpace(request.Subject) || string.IsNullOrWhiteSpace(request.Target) ||
             !TryGetSsoId(request.SessionId, out var sid)) return BadRequest();
-        return await revocations.RevokeOthersAsync(request.Subject, sid, request.Target, cancellationToken) switch
+        return await revocations.RevokeOthersAsync(request.Subject, sid, request.Target, cancellationToken,
+            PublicSso.Enabled(configuration)) switch
         {
             null => Forbid(),
             false => NotFound(),

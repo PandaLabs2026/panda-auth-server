@@ -31,7 +31,8 @@ public sealed class AccountEntryFlowTests
     private const string Email = "writer@entry.example.test";
     private const string Password = "Synthetic!Password7890";
 
-    private static async Task<SecurityProtocolFixture> Fixture(RegistrationMail mail, string mode = "Isolated", MarkerClock? markerClock = null)
+    private static async Task<SecurityProtocolFixture> Fixture(RegistrationMail mail, string mode = "Isolated",
+        MarkerClock? markerClock = null, bool publicSso = false)
     {
         var fixture = await SecurityProtocolFixture.CreateAsync(services =>
         {
@@ -55,7 +56,9 @@ public sealed class AccountEntryFlowTests
             ["Auth:AccountEntry:DisplayName"] = "Bamboo",
             ["Auth:EmailLogin:BambooWebEnabled"] = "true",
             [AccountAdmission.UnifiedConfigurationKey] = "true",
-            [LoginSessionService.AccountSsoKey] = "true",
+            [LoginSessionService.AccountSsoKey] = (!publicSso).ToString(),
+            [PublicSso.Key] = publicSso ? "Bamboo" : "Off",
+            ["Auth:EmailLogin:AccountWebEnabled"] = publicSso.ToString(),
             [PandaAuthSessionApi.SharedLogoutEnabled] = "true",
             [PublicRegistrationController.EnabledConfiguration] = "true",
             ["Auth:PublicRegistration:ClientAllowlist"] = Client
@@ -278,10 +281,12 @@ public sealed class AccountEntryFlowTests
         });
     }
 
-    [PostgresFact]
-    public async Task SharedLoginStagesOnlyAfterMfaAndSilentSsoNeverStages()
+    [PostgresTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SharedLoginStagesOnlyAfterMfaAndSilentSsoNeverStages(bool publicSso)
     {
-        await using var fixture = await Fixture(new RegistrationMail(), "Shared", new MarkerClock());
+        await using var fixture = await Fixture(new RegistrationMail(), "Shared", new MarkerClock(), publicSso);
         await using var db = fixture.Context();
         await fixture.EnableTotpAsync(administrator: false);
         await db.Users.Where(u => u.Id == fixture.UserId).ExecuteUpdateAsync(s =>
@@ -387,6 +392,33 @@ public sealed class AccountEntryFlowTests
         Assert.True(login.Headers.Location?.OriginalString.StartsWith("/connect/authorize?", StringComparison.Ordinal) == true);
         using var resumed = await browser.GetAsync(login.Headers.Location);
         Assert.True(resumed.Headers.Location?.GetLeftPart(UriPartial.Path) == Callback);
+    }
+
+    [PostgresFact]
+    public async Task PublicScopeBindsRegistrationAndRejectsContinuationAfterModeChange()
+    {
+        var mail = new RegistrationMail();
+        await using var fixture = await Fixture(mail, "Shared", publicSso: true);
+        using var browser = Browser(fixture);
+        using var start = await browser.GetAsync(Request(true));
+        using var sent = await Submit(browser, "/register", await Page(browser, "/register"), ("Email", Email));
+        using var complete = await Submit(browser, "/register", await sent.Content.ReadAsStringAsync(),
+            ("Proof", mail.Proof!), ("Password", Password));
+        var cookies = complete.Headers.GetValues("Set-Cookie");
+        Assert.Contains(cookies, c => c.StartsWith(PublicSso.Scheme + "=", StringComparison.Ordinal));
+        Assert.DoesNotContain(cookies, c => c.StartsWith(LoginSessionService.PublicScheme + "=", StringComparison.Ordinal));
+        using var finish = await browser.GetAsync(complete.Headers.Location);
+        Assert.Equal(Callback, finish.Headers.Location?.GetLeftPart(UriPartial.Path));
+        using var other = Browser(fixture);
+        using var login = await other.GetAsync(Request(false));
+        Assert.Equal("/login", login.Headers.Location?.OriginalString);
+        var config = fixture.Host.Services.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>();
+        config[PublicSso.Key] = "Off";
+        config[LoginSessionService.AccountSsoKey] = "true";
+        using var stale = await other.GetAsync("/account/entry/login");
+        Assert.Equal(HttpStatusCode.Gone, stale.StatusCode);
+        using var silent = await browser.GetAsync(Request(false, "changed", "none"));
+        Assert.Equal("login_required", QueryHelpers.ParseQuery(silent.Headers.Location!.Query)["error"].ToString());
     }
 
     [PostgresFact]

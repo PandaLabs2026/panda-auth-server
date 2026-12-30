@@ -164,7 +164,8 @@ public sealed class LoginMfaChallengeController(
 
     private async Task CompleteChallengeAsync(PandaUser user, LoginMfaChallenge challenge, string method, CancellationToken cancellationToken)
     {
-        await sessions.CompleteLoginAsync(HttpContext, user, challenge.Audience ?? user.Audience, challenge.EmailLogin, method);
+        await sessions.CompleteLoginAsync(HttpContext, user, challenge.Audience ?? user.Audience, challenge.EmailLogin,
+            method, publicClient: challenge.PublicClient);
         challenges.Clear(HttpContext);
         await RecordSecurityEventAsync("login.mfa_challenge_succeeded", user.Id, method, cancellationToken);
     }

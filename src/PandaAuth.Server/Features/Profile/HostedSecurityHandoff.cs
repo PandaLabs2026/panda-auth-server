@@ -24,7 +24,9 @@ public sealed class HostedSecurityHandoff(IDataProtectionProvider protection, IO
         var values = context.Request.Headers[PandaAuthProfileApi.HostedSecurityTicketHeader];
         if (values.Count == 1)
         {
-            foreach (var scheme in new[] { LoginSessionService.Scheme, LoginSessionService.PublicScheme })
+            string[] schemes = PublicSso.Includes(context.RequestServices?.GetService<IConfiguration>(), options.Value.HostedSecurityClientId)
+                ? [PublicSso.Scheme] : [LoginSessionService.Scheme, LoginSessionService.PublicScheme];
+            foreach (var scheme in schemes)
             {
                 var session = await context.AuthenticateAsync(scheme);
                 var principal = session.Principal;

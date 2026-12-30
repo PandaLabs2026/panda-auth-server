@@ -69,16 +69,32 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
         return record is not null && record.ExpiresAt > clock.GetUtcNow() && retention > TimeSpan.Zero;
     }
 
+    // A machine can only attest to its own login family. A public web login
+    // may belong to a platform-capable account, so audience alone is insufficient.
+    internal async Task<bool> IsPublicSessionAsync(string sid, CancellationToken ct)
+    {
+        var hash = HashSessionId(PandaAuthSessionApi.SsoPartition, sid);
+        var now = clock.GetUtcNow();
+        var row = await (from session in db.AccountBrowserSessions.AsNoTracking()
+                         join account in db.Users.AsNoTracking() on session.UserId equals account.Id
+                         where session.SessionIdHash == hash && session.PlatformVersion == null && session.ExpiresAt > now
+                            && account.Status == UserStatus.Active && account.EmailConfirmed && !account.EmailActivationPending
+                         select new { session.SecurityVersion, User = account }).SingleOrDefaultAsync(ct);
+        return row is not null && !string.IsNullOrEmpty(row.User.SecurityStamp) &&
+            row.SecurityVersion == AccountSecurityVersion.ForSession(row.User, publicSso: true);
+    }
+
     internal async Task<List<AccountBrowserSession>?> LiveSessionsAsync(
-        string subject, string sid, CancellationToken cancellationToken)
+        string subject, string sid, CancellationToken cancellationToken, bool publicSso = false)
     {
         var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == subject, cancellationToken);
         if (user is not { Status: UserStatus.Active } || string.IsNullOrEmpty(user.SecurityStamp)) return null;
-        var version = AccountSecurityVersion.From(user);
+        if (publicSso && (!user.EmailConfirmed || user.EmailActivationPending)) return null;
+        var version = AccountSecurityVersion.ForSession(user, publicSso);
         var now = clock.GetUtcNow();
         var sessions = await db.AccountBrowserSessions.AsNoTracking()
             .Where(s => s.UserId == subject && s.SecurityVersion == version && s.ExpiresAt > now &&
-                (s.PlatformVersion == null || (user.Audience == AccountAudience.Platform &&
+                (s.PlatformVersion == null || (!publicSso && user.Audience == AccountAudience.Platform &&
                     s.PlatformVersion == user.PlatformAccessVersion)) &&
                 !db.SessionRevocations.Any(r => r.ClientId == PandaAuthSessionApi.SsoPartition &&
                     r.SessionIdHash == s.SessionIdHash && r.ExpiresAt > now))
@@ -99,11 +115,12 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
         };
     }
 
-    internal async Task<bool?> RevokeOthersAsync(string subject, string sid, string target, CancellationToken cancellationToken)
+    internal async Task<bool?> RevokeOthersAsync(string subject, string sid, string target, CancellationToken cancellationToken,
+        bool publicSso = false)
     {
         // A machine request for one device must never expand into a live bulk selection.
         if (target == PandaAuthSessionApi.AllOtherSessions) return null;
-        var live = await LiveSessionsAsync(subject, sid, cancellationToken);
+        var live = await LiveSessionsAsync(subject, sid, cancellationToken, publicSso);
         if (live is null) return null;
         var selected = live.SingleOrDefault(s =>
         {
@@ -117,10 +134,10 @@ public sealed class SessionRevocationService(PandaAuthDbContext db, TimeProvider
 
     // Only for the hosted reauthentication flow. Never trust a caller-supplied wildcard.
     internal async Task<bool> RevokeConfirmedOthersAsync(string subject, string sid,
-        IReadOnlyCollection<string> expected, CancellationToken ct)
+        IReadOnlyCollection<string> expected, CancellationToken ct, bool publicSso = false)
     {
         if (expected.Count == 0) return false;
-        var live = await LiveSessionsAsync(subject, sid, ct);
+        var live = await LiveSessionsAsync(subject, sid, ct, publicSso);
         if (live is null || live.Count != expected.Count + 1) return false;
         var selectors = expected.ToHashSet(StringComparer.Ordinal);
         var hashes = new List<string>(expected.Count);

@@ -12,6 +12,8 @@ PandaAuth IDP 核心：自研用户与角色存储层、EF Core/PostgreSQL 与 O
 
 ## 当前实现与限制
 
+- [公众共享登录](src/PandaAuth.Server/Infrastructure/Security/PublicSso.cs)默认关闭。`Auth:SessionState:PublicSso` 取 `Bamboo` 时仅关联 Account 与 Bamboo 的公众 Web 客户端，取 `BambooAndSales` 时另含共享 Sales。要求互联网 HTTPS 签发方、统一准入、共享退出和逐客户端已验证邮箱挑战。与租户路由、全局 Account SSO 及独立短入口互斥。平台和其他产品不能复用这组登录。产品另验准入和业务权限。退批前停止新入口并撤销需终止的会话，保留撤销存储和共享退出。[协议测试](tests/PandaAuth.Tests/PublicSsoProtocolTests.cs)使用一次性 PostgreSQL。
+
 - [协议注册](src/PandaAuth.Server/Program.cs)启用授权码配合 PKCE、客户端凭证和刷新令牌；配置 authorize/token/userinfo/logout/introspect/revoke 端点。
 - [密码哈希](src/PandaAuth.Server/Infrastructure/Security/Argon2idPasswordHasher.cs)采用 Argon2id；[限流](src/PandaAuth.Server/Infrastructure/Security/LoginRateLimiter.cs)为内存 IP/账号双维固定窗口，条目按 TTL 回收；登录审计写入数据库，并由后台任务按默认 90 天的保留期清理（口径见[部署说明](deploy/README.md)）。
 - [密钥存储](src/PandaAuth.Server/Infrastructure/Security/SigningKeyStore.cs)在启动时检查签名密钥轮换，不是运行中的定时轮换；加密密钥仅在缺失时创建。新旧密钥生效需要测试。

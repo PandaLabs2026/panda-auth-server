@@ -29,11 +29,12 @@ public sealed partial class MfaController
         [FromServices] MfaChallengeStore challenges, [FromServices] SessionRevocationService directory,
         [FromServices] IConfiguration config, [FromServices] TimeProvider clock, CancellationToken ct)
     {
-        if (!config.GetValue<bool>(LoginSessionService.AccountSsoKey) || !AccountAdmission.IsUnified(config) ||
-            !config.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled) || mfa is null) return Forbid();
         var browser = HostedSecurityHandoff.Current(HttpContext);
+        if (!(config.GetValue<bool>(LoginSessionService.AccountSsoKey) ||
+              (PublicSso.Enabled(config) && browser?.Scheme == PublicSso.Scheme)) || !AccountAdmission.IsUnified(config) ||
+            !config.GetValue<bool>(PandaAuthSessionApi.SharedLogoutEnabled) || mfa is null) return Forbid();
         var user = await CurrentAsync();
-        if (user is null || user.Id != browser.Subject) return Forbid();
+        if (user is null || browser is null || user.Id != browser.Subject) return Forbid();
         if (input?.ExpectedOthers is not { Length: > 0 } expected) return BadRequest();
         if (RateGate(user.Id) is { } limited) return limited;
 
@@ -42,7 +43,8 @@ public sealed partial class MfaController
             ? await challenges.ConsumeAsync(id, DevicePurpose, user.Id, ct) : null;
         if (input.ChallengeId.HasValue && challenge is null) return Conflict();
 
-        var live = await directory.LiveSessionsAsync(user.Id, browser.Sid, ct);
+        var scoped = browser.Scheme == PublicSso.Scheme;
+        var live = await directory.LiveSessionsAsync(user.Id, browser.Sid, ct, scoped);
         if (live is null || live.Count != expected.Length + 1) return Conflict();
         var others = live.Select(s => SessionRevocationService.Describe(s, browser.Sid))
             .Where(s => !s.Current).Select(s => s.Selector).Order(StringComparer.Ordinal).ToArray();
@@ -76,7 +78,7 @@ public sealed partial class MfaController
         else if (!(await sessions.CheckPasswordSignInAsync(user, input.CurrentPassword, lockoutOnFailure: true)).Succeeded)
             return Forbid();
         if (clock.GetUtcNow() >= challenge.ExpiresAt ||
-            !await directory.RevokeConfirmedOthersAsync(user.Id, browser.Sid, others, ct)) return Conflict();
+            !await directory.RevokeConfirmedOthersAsync(user.Id, browser.Sid, others, ct, scoped)) return Conflict();
         if (notices is not null) await notices.SendAsync(user, AccountNotice.OtherDevicesSignedOut);
         return NoContent();
     }

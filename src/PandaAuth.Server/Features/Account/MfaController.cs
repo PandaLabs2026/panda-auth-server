@@ -423,7 +423,7 @@ public sealed partial class MfaController(
     public IActionResult HostedSecuritySession()
     {
         var session = HostedSecurityHandoff.Current(HttpContext);
-        return Ok(new { session.Subject, session.Location, PublicAccounts = session.Scheme == LoginSessionService.PublicScheme });
+        return Ok(new { session.Subject, session.Location, PublicAccounts = LoginSessionService.IsPublic(session.Scheme) });
     }
 
     private Task<PandaUser?> CurrentAsync() => users.GetUserAsync(User);

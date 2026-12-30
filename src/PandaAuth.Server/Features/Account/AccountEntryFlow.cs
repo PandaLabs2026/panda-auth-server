@@ -39,7 +39,8 @@ internal sealed record AccountEntryPolicy(string ClientId, string RedirectUri, s
             address.UserInfo.Length != 0 || address.Query.Length != 0 || address.Fragment.Length != 0)
             return null;
         var email = AccountEmailLogin.Required(config, client);
-        if (mode == "Shared" && (!email || !context.RequestServices.GetRequiredService<LoginSessionService>().AccountSsoEnabled))
+        if (mode == "Shared" && (!email || (!PublicSso.Includes(config, client) &&
+            !context.RequestServices.GetRequiredService<LoginSessionService>().AccountSsoEnabled)))
             return null;
         return new(client!, redirect, name, mode == "Shared", email);
     }
@@ -105,7 +106,8 @@ internal sealed class AccountEntryFlow
 
     internal bool Valid(HttpContext context) =>
         Policy == AccountEntryPolicy.Read(context) && (Policy.Email
-            ? EmailLoginContinuation.Read(context, Continuation) == new EmailLoginContinuation(ReturnUrl, AccountAudience.Public, Policy.ClientId)
+            ? EmailLoginContinuation.Read(context, Continuation) is { Audience: AccountAudience.Public } login &&
+                login.ReturnUrl == ReturnUrl && login.ClientId == Policy.ClientId
             : PublicLoginContinuation.Read(context, Continuation) == ReturnUrl);
 
     internal static async Task<IActionResult> StartAsync(HttpContext context, OpenIddictRequest request,
@@ -124,7 +126,8 @@ internal sealed class AccountEntryFlow
         if (register)
         {
             var intent = new PublicRegistrationIntent(Guid.NewGuid(), policy.ClientId, request.Nonce!,
-                PublicRegistrationController.HashState(request.State!), returnUrl, false);
+                PublicRegistrationController.HashState(request.State!), returnUrl, false,
+                PublicSso.Includes(context.RequestServices.GetService<IConfiguration>(), policy.ClientId));
             flow.Registration = context.RequestServices.GetRequiredService<IDataProtectionProvider>()
                 .CreateProtector(PublicRegistrationController.IntentPurpose).ToTimeLimitedDataProtector()
                 .Protect(JsonSerializer.Serialize(intent), AccountEntryStore.Lifetime);
@@ -166,7 +169,8 @@ internal sealed class AccountEntryFlow
                 flow.ReturnUrl != returnUrl || !flow.Valid(context) ||
                 context.RequestServices.GetRequiredService<TimeProvider>().GetUtcNow() >= until ||
                 TicketSerializer.Default.Deserialize(data) is not { } ticket ||
-                ticket.AuthenticationScheme != LoginSessionService.PublicScheme) return null;
+                ticket.AuthenticationScheme != (PublicSso.Includes(context.RequestServices.GetService<IConfiguration>(), flow.Policy.ClientId)
+                    ? PublicSso.Scheme : LoginSessionService.PublicScheme)) return null;
             if (flow.Policy.Shared && (!ambient.Succeeded ||
                 ambient.Principal!.FindFirstValue(PandaAuthClaims.SsoSessionId) != ticket.Principal.FindFirstValue(PandaAuthClaims.SsoSessionId)))
                 return null;
