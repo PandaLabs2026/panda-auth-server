@@ -181,12 +181,14 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
     internal async Task<JsonElement> IssueAsync(HttpClient browser, string clientId, string scopes = "openid roles offline_access",
         Func<Task>? beforeExchange = null, HttpStatusCode expected = HttpStatusCode.OK, Uri? callbackUri = null,
         string userName = "security-admin", bool silent = false, bool publicClient = false, HttpClient? tokenClient = null,
-        bool requireFreshLogin = false)
+        bool requireFreshLogin = false, string nonce = "security-nonce")
     {
-        var redirectUri = callbackUri?.AbsoluteUri ?? "http://localhost/callback";
+        // Preserve the registered native callback. AbsoluteUri appends a slash after the host.
+        var redirectUri = clientId == "pandy-mobile" && callbackUri is not null
+            ? callbackUri.OriginalString : callbackUri?.AbsoluteUri ?? "http://localhost/callback";
         var authorize = "/connect/authorize?client_id=" + Uri.EscapeDataString(clientId) +
             "&redirect_uri=" + Uri.EscapeDataString(redirectUri) + "&response_type=code&scope=" + Uri.EscapeDataString(scopes) +
-            "&state=security-state&nonce=security-nonce&code_challenge_method=S256&code_challenge=" +
+            "&state=security-state&nonce=" + Uri.EscapeDataString(nonce) + "&code_challenge_method=S256&code_challenge=" +
             Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(SHA256.HashData(Encoding.ASCII.GetBytes(Verifier)));
         Uri callback;
         if (silent)
@@ -229,6 +231,13 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         };
         var continuation = Regex.Match(html, "name=\"Continuation\"[^>]*value=\"([^\"]+)\"");
         if (continuation.Success) fields["Continuation"] = WebUtility.HtmlDecode(continuation.Groups[1].Value);
+        else if (followLoginReturn)
+        {
+            // Submit the server-rendered target. Reposting the original max_age=0 loops back to login.
+            var target = Regex.Match(html, "name=\"ReturnUrl\"[^>]*value=\"([^\"]+)\"");
+            Assert.True(target.Success);
+            fields["ReturnUrl"] = WebUtility.HtmlDecode(target.Groups[1].Value);
+        }
         using var form = new FormUrlEncodedContent(fields);
         var action = Regex.Match(html, """<form[^>]*action="(/account/(?:public/)?login(?:/email)?)"(?=[ >])""");
         Assert.True(action.Success, "Expected a local login form.");
@@ -264,7 +273,9 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
         }
         if (followLoginReturn)
         {
-            Assert.StartsWith("/account/login", challenge.Headers.Location!.OriginalString);
+            var loginUri = new Uri(browser.BaseAddress!, challenge.Headers.Location!);
+            Assert.Equal(browser.BaseAddress!.GetLeftPart(UriPartial.Authority), loginUri.GetLeftPart(UriPartial.Authority));
+            Assert.Equal("/account/login", loginUri.AbsolutePath);
             Assert.DoesNotContain("max_age=0", login.Headers.Location!.OriginalString);
             authorize = login.Headers.Location.OriginalString;
         }

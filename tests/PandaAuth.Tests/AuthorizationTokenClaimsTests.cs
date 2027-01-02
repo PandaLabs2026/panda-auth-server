@@ -1,3 +1,6 @@
+using Microsoft.AspNetCore.Http;
+using PandaAuth.Server.Configuration;
+using PandaAuth.Server.Infrastructure.Persistence;
 using System.Security.Claims;
 using Microsoft.Extensions.Configuration;
 using PandaAuth.Server.Infrastructure.Security.Mfa;
@@ -85,6 +88,47 @@ public class AuthorizationTokenClaimsTests
             await TestUserStoreHost.AuthenticatedPrincipalAsync(provider, user));
 
         Assert.Contains("fleet-api", principal.GetResources());
+    }
+
+    [Theory]
+    [InlineData("localhost", false, true)]
+    [InlineData("t0042-auth.pandacloud.cc", true, false)]
+    [InlineData("t0042-auth.pandacloud.cc", true, true)]
+    public async Task PandyTenantReceiptRequiresBothHostAndResource(string host, bool tenant, bool email)
+    {
+        // In-memory only. Never resolve or contact the example tenant hostname.
+        using var provider = TestUserStoreHost.Create();
+        var options = new TenantRoutingOptions
+        {
+            Enabled = true,
+            Bindings = [new() { TenantId = "t0042", Product = TenantProduct.PandaAuth,
+                Zone = "", RouteRevision = 7, State = TenantRouteState.Ready }]
+        };
+        var http = new DefaultHttpContext();
+        http.Request.Scheme = "https";
+        http.Request.Host = new HostString(host);
+        var accessor = (TenantContextAccessor)provider.GetRequiredService<ITenantContextAccessor>();
+        var scopes = provider.GetRequiredService<IOpenIddictScopeManager>();
+        await scopes.CreateAsync(new OpenIddictScopeDescriptor
+        {
+            Name = Scopes.Email, Resources = { FirstPartyClients.PandyServer }
+        });
+        var user = await SeedUserWithRolesAsync(provider, "user");
+        var controller = TestUserStoreHost.CreateAuthorizationController(provider);
+        ClaimsPrincipal? result = null;
+        var middleware = new TenantHostMiddleware(async _ =>
+        {
+            result = await controller.CreatePrincipalAsync(user,
+                email ? [Scopes.OpenId, Scopes.Email] : [Scopes.OpenId],
+                await TestUserStoreHost.AuthenticatedPrincipalAsync(provider, user),
+                client: FirstPartyClients.PandyMobile);
+        });
+        await middleware.InvokeAsync(http, new TenantHostResolver(options), accessor, options);
+        Assert.NotNull(result);
+        Assert.Equal(tenant ? "t0042" : null, result.GetClaim(PandaAuthClaims.TenantId));
+        Assert.Equal(tenant ? host : null, result.GetClaim(PandaAuthClaims.TenantHost));
+        Assert.Equal(email, result.GetResources().Contains(FirstPartyClients.PandyServer));
+        Assert.False(result.HasScope(Scopes.OfflineAccess));
     }
 
     [Fact]
