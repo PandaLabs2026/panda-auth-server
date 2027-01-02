@@ -181,14 +181,14 @@ internal sealed class SecurityProtocolFixture : IAsyncDisposable
     internal async Task<JsonElement> IssueAsync(HttpClient browser, string clientId, string scopes = "openid roles offline_access",
         Func<Task>? beforeExchange = null, HttpStatusCode expected = HttpStatusCode.OK, Uri? callbackUri = null,
         string userName = "security-admin", bool silent = false, bool publicClient = false, HttpClient? tokenClient = null,
-        bool requireFreshLogin = false)
+        bool requireFreshLogin = false, string nonce = "security-nonce")
     {
         // Preserve the registered native callback. AbsoluteUri appends a slash after the host.
         var redirectUri = clientId == "pandy-mobile" && callbackUri is not null
             ? callbackUri.OriginalString : callbackUri?.AbsoluteUri ?? "http://localhost/callback";
         var authorize = "/connect/authorize?client_id=" + Uri.EscapeDataString(clientId) +
             "&redirect_uri=" + Uri.EscapeDataString(redirectUri) + "&response_type=code&scope=" + Uri.EscapeDataString(scopes) +
-            "&state=security-state&nonce=security-nonce&code_challenge_method=S256&code_challenge=" +
+            "&state=security-state&nonce=" + Uri.EscapeDataString(nonce) + "&code_challenge_method=S256&code_challenge=" +
             Microsoft.IdentityModel.Tokens.Base64UrlEncoder.Encode(SHA256.HashData(Encoding.ASCII.GetBytes(Verifier)));
         Uri callback;
         if (silent)
